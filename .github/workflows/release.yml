@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-release:
-    name: Build Ready-to-Upload OpenQTO.zip & Python Package
+    name: Verify & Publish OpenQTO Release
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -21,19 +21,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Run verification tests & build package
+      - name: Run verification tests & build Python package
         run: |
           python -m pip install --upgrade pip build pytest
           python -m pip install -e ".[dev]"
           pytest
           python -m build
-
-      - name: Build single-click OpenQTO.zip for ChatGPT / Claude / Gemini users
-        run: |
-          TAG="${GITHUB_REF_NAME}"
-          mkdir -p release_stage/OpenQTO
-          cp -r openqto skills pyproject.toml README.md README.ar.md LICENSE NOTICE TRADEMARKS.md AGENTS.md CLAUDE.md GEMINI.md .claude-plugin gemini-extension.json release_stage/OpenQTO/
-          (cd release_stage && zip -r "../dist/OpenQTO.zip" OpenQTO && zip -r "../dist/OpenQTO_${TAG}.zip" OpenQTO)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
