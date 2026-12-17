@@ -4,10 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqto"
-version = "1.0.0"
-description = "Open-source deterministic 2D CAD (DWG/DXF) & 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine with Engineer-in-the-Loop (EITL) AI Skill & MCP Server"
+version = "0.0.1"
+description = "Prompt-first, accurate Quantity Take-Off (QTO) for AutoCAD (DWG/DXF) & BIM (IFC) inside ChatGPT, Claude, Gemini, or any AI"
 readme = "README.md"
-license = {text = "Apache-2.0"}
+license = "Apache-2.0"
 requires-python = ">=3.10"
 authors = [
     {name = "Kareem Safwat"},
@@ -18,25 +18,11 @@ keywords = [
     "quantity-surveying",
     "bim",
     "ifc",
-    "ifcopenshell",
     "autocad",
     "dwg",
     "dxf",
-    "ezdxf",
     "contech",
-    "mcp",
-]
-classifiers = [
-    "Development Status :: 5 - Production/Stable",
-    "Intended Audience :: Developers",
-    "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: Apache Software License",
-    "Operating System :: OS Independent",
-    "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
-    "Topic :: Scientific/Engineering",
+    "ai-skill",
 ]
 dependencies = [
     "ezdxf>=1.3.0",
@@ -47,13 +33,15 @@ dependencies = [
     "Pillow>=10.0.0",
     "numpy>=1.24.0",
     "scipy>=1.11.0",
-    "psutil>=5.9.0",
-    "mcp>=1.0.0",
 ]
 
 [project.optional-dependencies]
+mcp = [
+    "mcp>=1.0.0",
+]
 dev = [
     "pytest>=8.0.0",
+    "psutil>=5.9.0",
 ]
 
 [project.urls]
@@ -64,12 +52,10 @@ Issues = "https://github.com/kareem-sf/openqto/issues"
 [project.scripts]
 openqto = "openqto.cli:main"
 openqto-mcp = "openqto.mcp_server:main"
-qto = "openqto.cli:main"
-qto-mcp = "openqto.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["openqto*", "qto_engine*"]
+include = ["openqto*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

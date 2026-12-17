@@ -30,10 +30,7 @@ class BaseQTOAdapter(ABC):
 
 
 def create_adapter(paths: Sequence[str | Path], cache_dir: Path | None = None) -> BaseQTOAdapter:
-    """Routes input file(s) to DXFAdapter or IFCAdapter based on extension."""
-    from .dxf_adapter import DXFAdapter
-    from .ifc_adapter import IFCAdapter
-
+    """Routes input file(s) to DXFAdapter or IFCAdapter lazily based on extension."""
     resolved = [Path(p).resolve() for p in paths]
     if not resolved:
         raise ValueError("At least one input CAD/BIM file path is required.")
@@ -43,8 +40,12 @@ def create_adapter(paths: Sequence[str | Path], cache_dir: Path | None = None) -
 
     exts = {p.suffix.lower() for p in resolved}
     if exts <= {".ifc"}:
+        from .ifc_adapter import IFCAdapter
+
         return IFCAdapter(resolved)
     if len(resolved) == 1 and exts <= {".dwg", ".dxf"}:
+        from .dxf_adapter import DXFAdapter
+
         return DXFAdapter(resolved[0], cache_dir=cache_dir)
     raise ValueError(
         f"Unsupported input combination: {[p.name for p in resolved]}. "

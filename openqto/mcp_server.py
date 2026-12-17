@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from .adapters import DXFAdapter, create_adapter
+from .adapters import create_adapter
 from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
 from .excel_renderer import render_single_sheet_qto_excel
 from .models import EITLGateError
@@ -42,7 +42,7 @@ def build_mcp_server() -> Any:
     def qto_disambiguate_layers(file_path: str, layers: list[str], out_dir: str) -> dict[str, Any]:
         """Render overview + zoomed context PNGs and extract nearby text/block proximity for cryptic CAD layers."""
         adapter = create_adapter([file_path])
-        if not isinstance(adapter, DXFAdapter):
+        if adapter.__class__.__name__ != "DXFAdapter":
             return {"status": "ERROR", "message": "Visual layer disambiguation is only applicable to DWG/DXF files."}
         renders = [render_layer_disambiguation(adapter, lyr, Path(out_dir).resolve()) for lyr in layers]
         return {"status": "OK", "renders": renders}

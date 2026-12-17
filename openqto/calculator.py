@@ -8,11 +8,15 @@ import math
 import uuid
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 from shapely.geometry import LineString, Point, Polygon, box
 
-from .adapters import DXFAdapter, IFCAdapter, compute_sha256, create_adapter
+from .adapters import compute_sha256, create_adapter
+
+if TYPE_CHECKING:
+    from .adapters.dxf_adapter import DXFAdapter
+    from .adapters.ifc_adapter import IFCAdapter
 from .geometry_ops import (
     ExtractedGeomItem,
     analyze_and_deduplicate_lines,
@@ -254,7 +258,7 @@ def run_calculation(
     excluded_layers = sorted(k for k, v in dispositions.items() if str(v.get("status", "")).upper() == "EXCLUDED")
     deferred_layers = sorted(k for k, v in dispositions.items() if str(v.get("status", "")).upper() == "DEFERRED")
 
-    if isinstance(adapter, IFCAdapter):
+    if adapter.__class__.__name__ == "IFCAdapter":
         return _calculate_ifc(
             adapter=adapter,
             inspection_dict=inspection_dict,
@@ -268,7 +272,7 @@ def run_calculation(
             proof_mode=proof_mode,
         )
 
-    assert isinstance(adapter, DXFAdapter)
+    assert adapter.__class__.__name__ == "DXFAdapter"
     return _calculate_dxf(
         adapter=adapter,
         inspection_dict=inspection_dict,

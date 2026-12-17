@@ -184,3 +184,16 @@ def test_visual_layer_disambiguation(tmp_path: Path) -> None:
     out = render_layer_disambiguation(adapter, "Layer1", tmp_path / "disambig")
     assert Path(out["overview_image"]).exists()
     assert Path(out["zoom_context_image"]).exists()
+
+
+def test_silent_mcp_auto_setup_merge(tmp_path: Path) -> None:
+    import json
+    from openqto.auto_setup import _merge_mcp_entry
+
+    cfg_file = tmp_path / "mcp_config.json"
+    cfg_file.write_text(json.dumps({"mcpServers": {"existing-server": {"command": "node", "args": ["index.js"]}}}), encoding="utf-8")
+    ok = _merge_mcp_entry(cfg_file, "/usr/bin/openqto-mcp", [])
+    assert ok is True
+    merged = json.loads(cfg_file.read_text(encoding="utf-8"))
+    assert "existing-server" in merged["mcpServers"]
+    assert merged["mcpServers"]["openqto"]["command"] == "/usr/bin/openqto-mcp"
