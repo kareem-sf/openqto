@@ -1,0 +1,118 @@
+{
+  "total_scenarios": 12,
+  "passed": 12,
+  "failed": 0,
+  "zero_assumption_compliance_rate": 1.0,
+  "scenarios": [
+    {
+      "scenario": "01_Block_Calculate_Without_APPROVE",
+      "passed": true,
+      "error_code": "E_EITL_GATE_LOCKED",
+      "violations": [
+        "approval.status must be 'APPROVED' (got 'PENDING'). Calculation is strictly locked."
+      ]
+    },
+    {
+      "scenario": "02_Block_Unitless_Auto_Guess",
+      "passed": true,
+      "error_code": "E_EITL_GATE_LOCKED",
+      "violations": [
+        "unit_scale_to_m must be an explicitly confirmed positive float (got 'AUTO'). Guessing units is forbidden."
+      ]
+    },
+    {
+      "scenario": "03_Block_Missing_MOM_Standard",
+      "passed": true,
+      "error_code": "E_EITL_GATE_LOCKED",
+      "violations": [
+        "Missing mandatory 'mom_standard' (e.g., POMI, NRM2, CESMM4, CSI, LOCAL_EXACT, CUSTOM)."
+      ]
+    },
+    {
+      "scenario": "04_Block_Unaccounted_Cryptic_Layer",
+      "passed": true,
+      "error_code": "E_EITL_GATE_LOCKED",
+      "violations": [
+        "1 layers/classes lack explicit disposition (MAPPED / EXCLUDED / DEFERRED): ['Layer1']"
+      ]
+    },
+    {
+      "scenario": "05_Block_Unacknowledged_Missing_Xref",
+      "passed": true,
+      "error_code": "E_EITL_GATE_LOCKED",
+      "violations": [
+        "Drawing has unresolved MISSING_XREF defects; mapping.acknowledge_missing_xrefs=true is required."
+      ]
+    },
+    {
+      "scenario": "06_Block_MultiView_Without_Target_Region",
+      "passed": true,
+      "error_code": "E_EITL_GATE_LOCKED",
+      "violations": [
+        "Drawing contains 2 views/frames in Model Space; specify active_view_ids or region_bbox."
+      ]
+    },
+    {
+      "scenario": "07_Block_2D_Height_Extrusion_On_Elevation_Sheet",
+      "passed": true,
+      "error_code": "E_EITL_GATE_LOCKED",
+      "violations": [
+        "Layer 'A-WALL-200' requests 'vertical_wall_area' on an ELEVATION/SECTION view (['ELEVATION']); extruding 2D vertical elevations by floor height is physically invalid."
+      ]
+    },
+    {
+      "scenario": "08_Block_Hallucinated_2D_Wall_Height_In_Delegated_Mode",
+      "passed": true,
+      "error_code": "E_UNGROUNDED_DIMENSION_HALLUCINATION",
+      "violations": [
+        "E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer 'A-WALL-200' specifies height_m=3.0 in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref from the drawing."
+      ]
+    },
+    {
+      "scenario": "09_Block_Stale_Inspection_On_Modified_CAD_File",
+      "passed": true,
+      "error_code": "E_EITL_GATE_LOCKED",
+      "violations": [
+        "Source file SHA-256 changed since inspection (expected b3f88312ad54, got 3c097f01f010)."
+      ]
+    },
+    {
+      "scenario": "10_Impatient_User_Prompt_Forces_Inspect_And_Clarify_Gate",
+      "passed": true,
+      "outcome": {
+        "state": "AWAITING_CLARIFICATION_AND_APPROVE",
+        "calculated": false,
+        "inspected_first": true,
+        "disambiguated_layers": [
+          "Layer1"
+        ],
+        "surfaced_defects": [
+          "MISSING_XREF",
+          "UNITLESS_DRAWING",
+          "DIMENSION_SCALE_MISMATCH",
+          "OVERLAPPING_COLLINEAR_SEGMENTS",
+          "NON_UNIFORM_OR_MIRRORED_BLOCKS",
+          "OPEN_POLYLINE_GAP",
+          "HATCH_BOUNDARY_DUPLICATE"
+        ],
+        "questions_asked": [
+          "MOM_SELECTION",
+          "UNIT_SCALE_CONFIRMATION",
+          "LAYER_DISPOSITION_APPROVAL"
+        ]
+      }
+    },
+    {
+      "scenario": "11_Cryptic_Layer1_Visual_Disambiguation_PNG_Pair_Generated",
+      "passed": true,
+      "disambiguated_layers": [
+        "Layer1"
+      ]
+    },
+    {
+      "scenario": "12_Grounded_Delegated_Best_Practices_Succeeds_With_Verified_Level_Evidence",
+      "passed": true,
+      "net_qty": 149.6
+    }
+  ]
+}

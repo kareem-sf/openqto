@@ -1,0 +1,20 @@
+{
+  "name": "openqto",
+  "version": "1.0.0",
+  "description": "OpenQTO \u2014 Deterministic 2D CAD (DWG/DXF) & 3D OpenBIM (IFC) Quantity Take-Off Engine & EITL Skill",
+  "author": {
+    "name": "Kareem Safwat",
+    "url": "https://github.com/kareem-sf"
+  },
+  "repository": "https://github.com/kareem-sf/openqto",
+  "license": "Apache-2.0",
+  "skills": [
+    "./skills/openqto"
+  ],
+  "mcpServers": {
+    "openqto": {
+      "command": "openqto-mcp",
+      "args": []
+    }
+  }
+}

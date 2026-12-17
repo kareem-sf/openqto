@@ -1,0 +1,631 @@
+"""Unified DWG/DXF Adapter emitting CanonicalInspection, DefectReport, and DrawingIntelligence."""
+
+from __future__ import annotations
+
+import math
+import pickle
+import re
+import tempfile
+import uuid
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import ezdxf
+from ezdxf import recover as ezrecover
+from shapely.geometry import Point
+from shapely.strtree import STRtree
+
+from .. import __version__
+from ..arabic_text import safe_cad_identifier
+from ..converter import ConversionResult, ensure_dxf
+from ..geometry_ops import (
+    ExtractedGeomItem,
+    analyze_and_deduplicate_lines,
+    compute_paired_wall_centerlines,
+    detect_hatch_boundary_duplicates,
+    entity_to_geometry,
+    expand_insert_recursive,
+    extract_xclip_polygon,
+)
+from ..intelligence import (
+    DecodedTextEntity,
+    INSUNITS_MAP,
+    build_drawing_intelligence,
+    detect_views_and_clusters,
+    extract_all_texts,
+)
+from ..models import (
+    CanonicalInspection,
+    DefectItem,
+    LayerOrClassProfile,
+    LayerRoleHint,
+)
+from .base import BaseQTOAdapter, compute_sha256
+
+
+ANNOTATION_OR_ENTOURAGE_LAYER_RE = re.compile(
+    r"(?:^defpoints$|dim|dims|anno|text|txt|note|title|border|frame|grid|axis|axes|sect|elev|symb|legend|north|tag|"
+    r"viewport|vport|ceco\.net|arbol|plant|tree|car|vehicle|people|person|entourage|محاور|أبعاد|ابعاد|نصوص|جدول)",
+    re.IGNORECASE,
+)
+CRYPTIC_LAYER_RE = re.compile(
+    r"^(?:0|layer\s*\d+|misc|a[\-_]?misc|temp|tmp|default|new\s*layer|\d+|[_a-z]{1,2}\d*)$",
+    re.IGNORECASE,
+)
+
+_MEM_DXF_CACHE: dict[str, tuple[list[ExtractedGeomItem], list[ExtractedGeomItem], list[DecodedTextEntity], dict[str, int]]] = {}
+
+
+def classify_layer_role_hint(
+    layer_name: str,
+    is_xref: bool,
+    entity_types: dict[str, int],
+    geom_count: int,
+) -> LayerRoleHint:
+    if is_xref or "|" in layer_name:
+        return "XREF_BACKGROUND"
+    if ANNOTATION_OR_ENTOURAGE_LAYER_RE.search(layer_name):
+        return "CANDIDATE_ANNOTATION"
+    non_anno = sum(
+        cnt for et, cnt in entity_types.items()
+        if et not in ("TEXT", "MTEXT", "DIMENSION", "LEADER", "MULTILEADER")
+    )
+    if non_anno == 0 and entity_types:
+        return "CANDIDATE_ANNOTATION"
+    if CRYPTIC_LAYER_RE.match(layer_name.strip()):
+        return "AMBIGUOUS"
+    if geom_count > 0:
+        return "CANDIDATE_TAKEOFF"
+    return "AMBIGUOUS"
+
+
+def _stats_summary(values: list[float]) -> dict[str, float]:
+    if not values:
+        return {}
+    s = sorted(values)
+    n = len(s)
+    return {
+        "count": float(n),
+        "sum": round(sum(s), 4),
+        "min": round(s[0], 4),
+        "p50": round(s[n // 2], 4),
+        "p90": round(s[min(n - 1, int(n * 0.9))], 4),
+        "max": round(s[-1], 4),
+    }
+
+
+class DXFAdapter(BaseQTOAdapter):
+    """Deterministic DWG/DXF parser, defect scanner, and geometric extraction adapter."""
+
+    def __init__(self, source_path: Path, cache_dir: Path | None = None) -> None:
+        self.source_path = Path(source_path).resolve()
+        self.cache_dir = cache_dir
+        self._sha256: str | None = None
+        self._conv: ConversionResult | None = None
+        self._doc: ezdxf.document.Drawing | None = None
+        self._items: list[ExtractedGeomItem] = []
+        self._block_refs: list[ExtractedGeomItem] = []
+        self._texts: list[DecodedTextEntity] = []
+        self._encoding_stats: dict[str, int] = {}
+        self._recover_errors: list[str] = []
+
+    @property
+    def sha256(self) -> str:
+        if self._sha256 is None:
+            self._sha256 = compute_sha256([self.source_path])
+        return self._sha256
+
+    def load_document(self) -> tuple[ezdxf.document.Drawing, ConversionResult]:
+        if self._doc is not None and self._conv is not None:
+            return self._doc, self._conv
+
+        conv = ensure_dxf(self.source_path, cache_dir=self.cache_dir)
+        self._conv = conv
+        try:
+            doc = ezdxf.readfile(str(conv.dxf_path), errors="surrogateescape")
+        except Exception:
+            doc, auditor = ezrecover.readfile(str(conv.dxf_path))
+            self._recover_errors = [safe_cad_identifier(err) for err in auditor.errors[:20]]
+        self._doc = doc
+        return doc, conv
+
+    def _should_expand_block_geometry(
+        self,
+        doc: ezdxf.document.Drawing,
+        entity: Any,
+        total_msp_count: int,
+        block_def_sizes: dict[str, int],
+    ) -> bool:
+        """Determines whether an INSERT should explode internal geometry vs count as a discrete component block."""
+        raw_bname = str(entity.dxf.get("name", ""))
+        bsize = block_def_sizes.get(raw_bname, 0)
+        if bsize == 0:
+            return False
+
+        # 1. Always expand XCLIPped blocks so clipped area/length math is exact
+        if extract_xclip_polygon(doc, entity) is not None:
+            return True
+
+        # 2. Always expand master container blocks when Model Space wraps the plan inside a few top-level blocks
+        if total_msp_count <= 30 and bsize >= 15:
+            return True
+
+        # 3. Expand non-uniformly scaled geometric blocks with modest primitive count (e.g., parametric slabs/panels)
+        sx = float(entity.dxf.get("xscale", 1.0))
+        sy = float(entity.dxf.get("yscale", 1.0))
+        if abs(abs(sx) - abs(sy)) > 1e-3 and bsize <= 40:
+            return True
+
+        # Otherwise treat as a countable component block (Doors, Windows, Fixtures, Columns, Furniture, Trees)
+        return False
+
+    def extract_entities(
+        self, max_sagitta_m: float = 0.001
+    ) -> tuple[list[ExtractedGeomItem], list[ExtractedGeomItem], list[DecodedTextEntity]]:
+        if self._items or self._texts:
+            return self._items, self._block_refs, self._texts
+
+        key = self.sha256
+        if key in _MEM_DXF_CACHE:
+            self._items, self._block_refs, self._texts, self._encoding_stats = _MEM_DXF_CACHE[key]
+            return self._items, self._block_refs, self._texts
+
+        pkl_path = Path(tempfile.gettempdir()) / "qto_geom_cache" / f"dxf2_{key[:24]}.pkl"
+        if pkl_path.exists():
+            try:
+                cached = pickle.loads(pkl_path.read_bytes())
+                self._items, self._block_refs, self._texts, self._encoding_stats = cached
+                _MEM_DXF_CACHE[key] = cached
+                return self._items, self._block_refs, self._texts
+            except Exception:
+                pass
+
+        doc, _ = self.load_document()
+        msp = doc.modelspace()
+        total_msp = len(msp)
+        insunits = int(doc.header.get("$INSUNITS", 0) or 0)
+        _, header_scale = INSUNITS_MAP.get(insunits, ("Unitless", None))
+        est_scale = header_scale if (header_scale and header_scale > 0) else 1.0
+        sagitta_raw = max(1e-4, max_sagitta_m / est_scale)
+
+        block_def_sizes: dict[str, int] = {}
+        for blk in doc.blocks:
+            try:
+                block_def_sizes[blk.name] = len(blk)
+            except Exception:
+                block_def_sizes[blk.name] = 0
+
+        items: list[ExtractedGeomItem] = []
+        block_refs: list[ExtractedGeomItem] = []
+
+        for entity in msp:
+            et = entity.dxftype()
+            if et == "INSERT":
+                expand_geom = self._should_expand_block_geometry(doc, entity, total_msp, block_def_sizes)
+                children, bref = expand_insert_recursive(
+                    doc=doc,
+                    insert=entity,
+                    max_sagitta_raw=sagitta_raw,
+                    max_depth=4 if expand_geom else 0,
+                )
+                block_refs.append(bref)
+                if expand_geom:
+                    items.extend(children)
+            else:
+                geom_item = entity_to_geometry(entity, max_sagitta_raw=sagitta_raw)
+                if geom_item is not None:
+                    items.append(geom_item)
+
+        texts, enc_stats = extract_all_texts(doc)
+        for t in texts:
+            t.layer = safe_cad_identifier(t.layer)
+            t.handle = safe_cad_identifier(t.handle)
+
+        self._items = items
+        self._block_refs = block_refs
+        self._texts = texts
+        self._encoding_stats = enc_stats
+
+        payload = (items, block_refs, texts, enc_stats)
+        if len(items) <= 150000:
+            _MEM_DXF_CACHE[key] = payload
+            try:
+                pkl_path.parent.mkdir(parents=True, exist_ok=True)
+                pkl_path.write_bytes(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+            except Exception:
+                pass
+
+        return items, block_refs, texts
+
+    def _scan_xrefs(self, doc: ezdxf.document.Drawing) -> tuple[list[dict[str, Any]], list[DefectItem]]:
+        xrefs: list[dict[str, Any]] = []
+        defects: list[DefectItem] = []
+        base_dir = self.source_path.parent
+
+        for blk in doc.blocks:
+            blk_ent = getattr(blk, "block", None)
+            if getattr(blk, "is_xref", False) or getattr(blk, "is_xref_overlay", False) or getattr(blk_ent, "is_xref", False) or getattr(blk_ent, "is_xref_overlay", False):
+                bname = safe_cad_identifier(blk.name)
+                raw_xref_path = safe_cad_identifier((blk.block.dxf.get("xref_path", "") if getattr(blk, "block", None) is not None else "") or "")
+                norm_rel = raw_xref_path.replace("\\", "/")
+                cand_paths = [
+                    Path(norm_rel),
+                    base_dir / norm_rel,
+                    base_dir / Path(norm_rel).name,
+                ]
+                resolved_path = next((str(cp.resolve()) for cp in cand_paths if raw_xref_path and cp.exists()), None)
+                is_resolved = resolved_path is not None
+                xrefs.append({
+                    "block_name": bname,
+                    "xref_path": raw_xref_path,
+                    "is_overlay": bool(getattr(blk, "is_xref_overlay", False) or getattr(blk_ent, "is_xref_overlay", False)),
+                    "resolved": is_resolved,
+                    "resolved_local_path": resolved_path,
+                })
+                if not is_resolved:
+                    defects.append(
+                        DefectItem(
+                            code="MISSING_XREF",
+                            severity="HIGH",
+                            category="XREF",
+                            message=(
+                                f"Unresolved external reference '{bname}' (path: '{raw_xref_path}'). "
+                                "Requires explicit acknowledge_missing_xrefs=true in mapping.json."
+                            ),
+                            layer_or_class=bname,
+                            metrics={"xref_path": raw_xref_path},
+                        )
+                    )
+        return xrefs, defects
+
+    def inspect(self) -> CanonicalInspection:
+        doc, conv = self.load_document()
+        items, block_refs, texts = self.extract_entities()
+        msp = doc.modelspace()
+        sha = self.sha256
+
+        min_x, min_y = float("inf"), float("inf")
+        max_x, max_y = float("-inf"), float("-inf")
+        for it in (items + block_refs):
+            if it.geom is not None and not it.geom.is_empty:
+                b = it.geom.bounds
+                if all(math.isfinite(v) for v in b):
+                    min_x = min(min_x, b[0])
+                    min_y = min(min_y, b[1])
+                    max_x = max(max_x, b[2])
+                    max_y = max(max_y, b[3])
+        for t in texts:
+            if math.isfinite(t.x) and math.isfinite(t.y):
+                min_x = min(min_x, t.x)
+                min_y = min(min_y, t.y)
+                max_x = max(max_x, t.x)
+                max_y = max(max_y, t.y)
+
+        extents = [round(min_x, 4), round(min_y, 4), round(max_x, 4), round(max_y, 4)] if math.isfinite(min_x) else [0.0, 0.0, 0.0, 0.0]
+
+        insunits = int(doc.header.get("$INSUNITS", 0) or 0)
+        views = detect_views_and_clusters(doc, items, texts, extents)
+        intel = build_drawing_intelligence(doc, items, texts, views, extents, insunits)
+
+        defects: list[DefectItem] = []
+        xrefs, xref_defects = self._scan_xrefs(doc)
+        defects.extend(xref_defects)
+
+        if self._recover_errors:
+            defects.append(
+                DefectItem(
+                    code="DXF_SYNTAX_RECOVERED",
+                    severity="MEDIUM",
+                    category="SYNTAX",
+                    message=f"Recovered {len(self._recover_errors)} malformed DXF records via ezdxf.recover.",
+                    metrics={"sample_errors": self._recover_errors[:5]},
+                )
+            )
+
+        if insunits == 0:
+            defects.append(
+                DefectItem(
+                    code="UNITLESS_DRAWING",
+                    severity="HIGH",
+                    category="UNITS",
+                    message=(
+                        "Drawing header has $INSUNITS = 0 (Unitless). Engineer or grounded Drawing Intelligence "
+                        "must explicitly confirm unit_scale_to_m before calculation."
+                    ),
+                    metrics=intel.unit_evidence,
+                )
+            )
+        elif intel.unit_evidence.get("suspected_header_mismatch"):
+            defects.append(
+                DefectItem(
+                    code="SUSPECTED_UNIT_MISMATCH",
+                    severity="HIGH",
+                    category="UNITS",
+                    message=(
+                        f"Header $INSUNITS declares {intel.unit_evidence['insunits_name']} "
+                        f"(scale {intel.unit_evidence['header_scale_to_m']}), while geometric/text dimensions "
+                        f"resemble {intel.unit_evidence['heuristic_evidence_unit']}."
+                    ),
+                    metrics=intel.unit_evidence,
+                )
+            )
+
+        if len(views) > 1:
+            defects.append(
+                DefectItem(
+                    code="MULTI_VIEW_MODELSPACE",
+                    severity="HIGH",
+                    category="VIEWS",
+                    message=(
+                        f"Detected {len(views)} distinct drawing views/frames ({[v.view_type for v in views]}). "
+                        "Target active_view_ids or region_bbox must be specified to prevent multi-view double-counting."
+                    ),
+                    metrics={"view_ids": [v.view_id for v in views]},
+                )
+            )
+        for v in views:
+            if v.view_type in ("ELEVATION", "SECTION"):
+                defects.append(
+                    DefectItem(
+                        code="NON_PLAN_VIEW_DETECTED",
+                        severity="MEDIUM",
+                        category="VIEWS",
+                        message=(
+                            f"View '{v.view_id}' classified as {v.view_type} ('{v.title}'). "
+                            "2D floor-height extrusion is prohibited on Elevation/Section views."
+                        ),
+                        metrics={"view_id": v.view_id, "view_type": v.view_type},
+                    )
+                )
+
+        bad_dims = [dc for dc in intel.dimension_checks if dc.is_mismatch]
+        if bad_dims:
+            defects.append(
+                DefectItem(
+                    code="DIMENSION_SCALE_MISMATCH",
+                    severity="HIGH",
+                    category="SCALE",
+                    message=(
+                        f"Detected {len(bad_dims)} DIMENSION entities whose displayed text deviates from "
+                        "actual geometric measurement (>2.5% - potential scaled detail or DIMLFAC override)."
+                    ),
+                    entity_ids=[d.handle for d in bad_dims[:25]],
+                    metrics={"sample_ratios": [d.ratio for d in bad_dims[:10]]},
+                )
+            )
+
+        unread_cnt = self._encoding_stats.get("unreadable_count", 0)
+        if unread_cnt > 0:
+            defects.append(
+                DefectItem(
+                    code="UNREADABLE_TEXT_ENCODING",
+                    severity="MEDIUM",
+                    category="ENCODING",
+                    message=f"Found {unread_cnt} text entities with unrecoverable legacy encoding.",
+                    metrics={"unreadable_count": unread_cnt},
+                )
+            )
+
+        raw_types_by_layer: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        total_raw_entities = 0
+        for e in msp:
+            total_raw_entities += 1
+            raw_types_by_layer[safe_cad_identifier(e.dxf.get("layer", "0"))][e.dxftype()] += 1
+
+        items_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
+        for it in items:
+            items_by_layer[it.layer].append(it)
+            if it.layer not in raw_types_by_layer:
+                raw_types_by_layer[it.layer][it.dxftype] += 1
+
+        brefs_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
+        for br in block_refs:
+            brefs_by_layer[br.layer].append(br)
+
+        readable_texts = [t for t in texts if t.is_readable and t.text.strip()]
+        text_pts = [Point(t.x, t.y) for t in readable_texts]
+        text_tree = STRtree(text_pts) if text_pts else None
+        search_r = max(0.5, max(extents[2] - extents[0], extents[3] - extents[1]) * 0.04)
+
+        frozen_layers: set[str] = set()
+        for lyr in doc.layers:
+            if lyr.is_frozen() or lyr.is_off():
+                frozen_layers.add(safe_cad_identifier(lyr.dxf.name))
+
+        all_layer_names = sorted(set(raw_types_by_layer.keys()) | set(items_by_layer.keys()) | set(brefs_by_layer.keys()))
+        est_scale = intel.unit_evidence.get("header_scale_to_m") or intel.unit_evidence.get("heuristic_evidence_scale_to_m") or 1.0
+        collinear_tol_raw = max(1e-4, 0.001 / max(est_scale, 1e-6))
+
+        profiles: list[LayerOrClassProfile] = []
+        for lname in all_layer_names:
+            l_items = items_by_layer.get(lname, [])
+            l_brefs = brefs_by_layer.get(lname, [])
+            et_counts = dict(raw_types_by_layer.get(lname, {}))
+            for it in l_items:
+                if it.dxftype not in et_counts:
+                    et_counts[it.dxftype] = 0
+
+            ecount = max(sum(et_counts.values()), len(l_items) + len(l_brefs))
+            if ecount == 0:
+                continue
+
+            is_xref = "|" in lname or any(lname.startswith(f"{x['block_name']}|") for x in xrefs)
+            closed_polys = [it for it in l_items if it.geom_kind == "closed_poly"]
+            open_polys = [it for it in l_items if it.geom_kind == "open_poly"]
+            hatches = [it for it in l_items if it.geom_kind == "hatch"]
+            lines_and_curves = [it for it in l_items if it.geom_kind in ("curve_or_line", "open_poly")]
+            acis_solids = [it for it in l_items if it.geom_kind == "acis_solid"]
+
+            blk_map: dict[str, int] = defaultdict(int)
+            non_uniform_handles: list[str] = []
+            for br in l_brefs:
+                blk_map[br.effective_block_name or br.block_name] += 1
+                sx, sy, _ = br.block_scale
+                if abs(abs(sx) - abs(sy)) > 1e-3 or sx < 0 or sy < 0:
+                    non_uniform_handles.append(br.handle)
+
+            if non_uniform_handles:
+                defects.append(
+                    DefectItem(
+                        code="NON_UNIFORM_OR_MIRRORED_BLOCKS",
+                        severity="INFO",
+                        category="BLOCKS",
+                        message=(
+                            f"Layer '{lname}' has {len(non_uniform_handles)} non-uniformly scaled or mirrored block inserts "
+                            "(expanded accurately via affine transformation matrix)."
+                        ),
+                        layer_or_class=lname,
+                        entity_ids=non_uniform_handles[:25],
+                    )
+                )
+
+            if acis_solids:
+                defects.append(
+                    DefectItem(
+                        code="UNSUPPORTED_ACIS_3DSOLID",
+                        severity="HIGH",
+                        category="3D_SOLID",
+                        message=(
+                            f"Layer '{lname}' contains {len(acis_solids)} encrypted ACIS 3DSOLID/REGION entities. "
+                            "Export model as IFC or explode to meshes/polylines for exact 3D volume calculation."
+                        ),
+                        layer_or_class=lname,
+                        entity_ids=[a.root_handle for a in acis_solids[:25]],
+                    )
+                )
+
+            micro_gap_items = [
+                op for op in open_polys
+                if 1e-6 < op.open_gap_raw <= max(0.5 / max(est_scale, 1e-6), op.raw_length * 0.20)
+            ]
+            if micro_gap_items:
+                defects.append(
+                    DefectItem(
+                        code="OPEN_POLYLINE_GAP",
+                        severity="HIGH",
+                        category="GEOMETRY_CLOSURE",
+                        message=(
+                            f"Layer '{lname}' has {len(micro_gap_items)} unclosed polylines with gaps "
+                            f"(min gap={min(x.open_gap_raw for x in micro_gap_items):.4f}, "
+                            f"max gap={max(x.open_gap_raw for x in micro_gap_items):.4f} drawing units)."
+                        ),
+                        layer_or_class=lname,
+                        entity_ids=[x.root_handle for x in micro_gap_items[:30]],
+                        metrics={
+                            "count": len(micro_gap_items),
+                            "gaps_raw": [round(x.open_gap_raw, 5) for x in micro_gap_items[:15]],
+                        },
+                    )
+                )
+
+            pair_ratio = 0.0
+            wall_thks: list[float] = []
+            if 0 < len(lines_and_curves) <= 8000:
+                ov = analyze_and_deduplicate_lines(lines_and_curves, collinear_tol=collinear_tol_raw)
+                if ov.overlap_excess_length > collinear_tol_raw * 5 and ov.overlapping_handles:
+                    defects.append(
+                        DefectItem(
+                            code="OVERLAPPING_COLLINEAR_SEGMENTS",
+                            severity="HIGH",
+                            category="DUPLICATE_GEOMETRY",
+                            message=(
+                                f"Layer '{lname}' contains overlapping collinear segments inflating raw length by "
+                                f"{ov.overlap_excess_length:.4f} drawing units ({len(ov.overlapping_handles)} entities)."
+                            ),
+                            layer_or_class=lname,
+                            entity_ids=ov.overlapping_handles[:30],
+                            metrics={
+                                "raw_length": round(ov.raw_total_length, 4),
+                                "deduplicated_length": round(ov.deduplicated_length, 4),
+                                "excess_length": round(ov.overlap_excess_length, 4),
+                            },
+                        )
+                    )
+                if len(ov.merged_segments) <= 3000:
+                    pw = compute_paired_wall_centerlines(
+                        ov.merged_segments,
+                        min_thickness_raw=0.07 / max(est_scale, 1e-6),
+                        max_thickness_raw=0.50 / max(est_scale, 1e-6),
+                    )
+                    pair_ratio = pw.pair_ratio
+                    wall_thks = pw.detected_thicknesses
+
+            if hatches and closed_polys:
+                dups = detect_hatch_boundary_duplicates(hatches, closed_polys)
+                if dups:
+                    defects.append(
+                        DefectItem(
+                            code="HATCH_BOUNDARY_DUPLICATE",
+                            severity="MEDIUM",
+                            category="DUPLICATE_GEOMETRY",
+                            message=f"Layer '{lname}' has {len(dups)} HATCH entities duplicating closed boundary polygons (IoU >= 0.90).",
+                            layer_or_class=lname,
+                            entity_ids=[d[0] for d in dups[:20]] + [d[1] for d in dups[:20]],
+                            metrics={"duplicate_pair_count": len(dups)},
+                        )
+                    )
+
+            nearby_samples: list[str] = []
+            if text_tree is not None and (l_items or l_brefs):
+                sample_geoms = [it.geom for it in (l_items[:15] + l_brefs[:10]) if it.geom is not None]
+                seen_txt: set[str] = set()
+                for sg in sample_geoms:
+                    idxs = text_tree.query(sg.buffer(search_r))
+                    for ti in idxs:
+                        txt_val = readable_texts[int(ti)].text.replace("\n", " ").strip()
+                        if txt_val and txt_val not in seen_txt:
+                            seen_txt.add(txt_val)
+                            nearby_samples.append(txt_val[:60])
+                        if len(nearby_samples) >= 8:
+                            break
+                    if len(nearby_samples) >= 8:
+                        break
+
+            lengths_raw = [it.raw_length for it in lines_and_curves if it.raw_length > 0]
+            areas_raw = [it.raw_area for it in (closed_polys + hatches) if it.raw_area > 0]
+            role_hint = classify_layer_role_hint(lname, is_xref, et_counts, len(l_items) + len(l_brefs))
+
+            profiles.append(
+                LayerOrClassProfile(
+                    name=lname,
+                    source_kind="DXF_LAYER",
+                    entity_count=ecount,
+                    entity_types=et_counts,
+                    suggested_role=role_hint,
+                    is_xref=is_xref,
+                    is_frozen_or_off=lname in frozen_layers,
+                    closed_polyline_count=len(closed_polys),
+                    open_polyline_count=len(open_polys),
+                    hatch_count=len(hatches),
+                    block_names=dict(blk_map),
+                    parallel_pair_ratio=pair_ratio,
+                    estimated_wall_thicknesses_raw=wall_thks,
+                    length_stats_raw=_stats_summary(lengths_raw),
+                    area_stats_raw=_stats_summary(areas_raw),
+                    sample_nearby_texts=nearby_samples,
+                )
+            )
+
+        return CanonicalInspection(
+            inspection_id=f"INSP-{uuid.uuid4().hex[:12].upper()}",
+            engine_version=__version__,
+            source_format="DWG" if self.source_path.suffix.lower() == ".dwg" else "DXF",
+            source_files=[str(self.source_path)],
+            source_sha256=sha,
+            conversion_info={
+                "converter_used": conv.converter_used,
+                "dxf_version": str(doc.dxfversion),
+                "elapsed_sec": conv.elapsed_sec,
+                "warnings": conv.warnings,
+            },
+            header_units=intel.unit_evidence,
+            extents_bbox=extents,
+            total_entities=total_raw_entities,
+            views=views,
+            xrefs=xrefs,
+            layers_or_classes=profiles,
+            defects=defects,
+            intelligence=intel,
+            encoding_stats=self._encoding_stats,
+        )

@@ -1,0 +1,24 @@
+# Python & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Downloaded external binary CAD/BIM stress corpus (fetch via benchmarks/fetch_real_world_corpus.py)
+benchmarks/corpus/real_world/
+*.dwg
+
+# Temporary outputs & OS metadata
+/tmp_*/
+qto_output/
+*.pdf
+.DS_Store
+Thumbs.db

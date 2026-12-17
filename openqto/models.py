@@ -1,0 +1,266 @@
+"""Canonical deterministic data models and EITL contracts for QTO Engine."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+
+DefectSeverity = Literal["BLOCKER", "HIGH", "MEDIUM", "INFO"]
+LayerRoleHint = Literal["CANDIDATE_TAKEOFF", "CANDIDATE_ANNOTATION", "XREF_BACKGROUND", "AMBIGUOUS"]
+LayerDisposition = Literal["MAPPED", "EXCLUDED", "DEFERRED"]
+ViewType = Literal["PLAN", "ELEVATION", "SECTION", "DETAIL", "SCHEDULE", "MODEL_3D", "UNKNOWN"]
+MeasurementMode = Literal[
+    "raw_length",
+    "paired_centerline_length",
+    "closed_polygon_area",
+    "hatch_area",
+    "vertical_wall_area",
+    "volume_extruded",
+    "block_count",
+    "ifc_net_volume",
+    "ifc_net_area",
+    "ifc_length",
+    "ifc_count",
+]
+ApprovalMode = Literal["STRICT_EITL", "DELEGATED_BEST_PRACTICES"]
+VisualProofMode = Literal["embedded_summary", "per_zone_crops", "links_only"]
+
+
+class EITLGateError(RuntimeError):
+    """Raised when the deterministic engine blocks execution due to an EITL contract violation."""
+
+    def __init__(self, code: str, message: str, violations: list[str] | None = None) -> None:
+        super().__init__(f"[{code}] {message}")
+        self.code = code
+        self.message = message
+        self.violations = violations or []
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": "LOCKED",
+            "error_code": self.code,
+            "message": self.message,
+            "violations": self.violations,
+        }
+
+
+@dataclass
+class BBox2D:
+    min_x: float
+    min_y: float
+    max_x: float
+    max_y: float
+
+    @property
+    def width(self) -> float:
+        return max(0.0, self.max_x - self.min_x)
+
+    @property
+    def height(self) -> float:
+        return max(0.0, self.max_y - self.min_y)
+
+    def to_list(self) -> list[float]:
+        return [round(self.min_x, 4), round(self.min_y, 4), round(self.max_x, 4), round(self.max_y, 4)]
+
+
+@dataclass
+class DefectItem:
+    code: str
+    severity: DefectSeverity
+    category: str
+    message: str
+    layer_or_class: str = ""
+    entity_ids: list[str] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ViewCluster:
+    view_id: str
+    view_type: ViewType
+    title: str
+    bbox: list[float]
+    entity_count: int
+    detected_from: str  # "viewport", "title_frame", "spatial_cluster", "ifc_storey"
+    evidence_texts: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SpotLevelItem:
+    raw_text: str
+    elevation_value: float
+    level_tag: str  # FFL, SSL, TOS, BOS, IL, GL, DATUM
+    position: list[float]
+    view_id: str = ""
+    layer: str = ""
+
+
+@dataclass
+class ExtractedSchedule:
+    schedule_id: str
+    title: str
+    schedule_type: str  # DOOR_WINDOW, FINISH, STRUCTURAL, MEP, GENERIC
+    headers: list[str]
+    rows: list[dict[str, str]]
+    bbox: list[float]
+    source_kind: str  # ACAD_TABLE or GRID_LINES_TEXT
+
+
+@dataclass
+class GridAxisSystem:
+    vertical_axes: list[dict[str, Any]] = field(default_factory=list)   # [{"label": "A", "x": 0.0}, ...]
+    horizontal_axes: list[dict[str, Any]] = field(default_factory=list) # [{"label": "1", "y": 0.0}, ...]
+
+
+@dataclass
+class RoomZoneItem:
+    room_id: str
+    name: str
+    bbox: list[float]
+    area_raw: float
+    perimeter_raw: float
+    centroid: list[float]
+    layer: str = ""
+
+
+@dataclass
+class DimensionSanityItem:
+    handle: str
+    layer: str
+    displayed_value: float
+    measured_distance: float
+    ratio: float
+    is_mismatch: bool
+
+
+@dataclass
+class DrawingIntelligence:
+    spot_levels: list[SpotLevelItem] = field(default_factory=list)
+    inferred_level_deltas: list[dict[str, Any]] = field(default_factory=list)
+    schedules: list[ExtractedSchedule] = field(default_factory=list)
+    grid_system: GridAxisSystem = field(default_factory=GridAxisSystem)
+    rooms: list[RoomZoneItem] = field(default_factory=list)
+    inline_callouts: list[dict[str, Any]] = field(default_factory=list)
+    dimension_checks: list[DimensionSanityItem] = field(default_factory=list)
+    unit_evidence: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LayerOrClassProfile:
+    name: str
+    source_kind: Literal["DXF_LAYER", "IFC_CLASS_TYPE"]
+    entity_count: int
+    entity_types: dict[str, int]
+    suggested_role: LayerRoleHint
+    is_xref: bool = False
+    is_frozen_or_off: bool = False
+    closed_polyline_count: int = 0
+    open_polyline_count: int = 0
+    hatch_count: int = 0
+    block_names: dict[str, int] = field(default_factory=dict)
+    parallel_pair_ratio: float = 0.0
+    estimated_wall_thicknesses_raw: list[float] = field(default_factory=list)
+    length_stats_raw: dict[str, float] = field(default_factory=dict)
+    area_stats_raw: dict[str, float] = field(default_factory=dict)
+    sample_nearby_texts: list[str] = field(default_factory=list)
+    storeys: list[str] = field(default_factory=list)
+    has_qto_pset: bool = False
+
+
+@dataclass
+class CanonicalInspection:
+    inspection_id: str
+    engine_version: str
+    source_format: Literal["DWG", "DXF", "IFC", "IFC_FEDERATED"]
+    source_files: list[str]
+    source_sha256: str
+    conversion_info: dict[str, Any]
+    header_units: dict[str, Any]
+    extents_bbox: list[float]
+    total_entities: int
+    views: list[ViewCluster]
+    xrefs: list[dict[str, Any]]
+    layers_or_classes: list[LayerOrClassProfile]
+    defects: list[DefectItem]
+    intelligence: DrawingIntelligence
+    encoding_stats: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class QTOEntityRow:
+    row_id: str
+    group_key: str
+    group_title: str
+    code: str
+    discipline: str
+    location_storey: str
+    grid_ref: str
+    room_ref: str
+    layer_or_class: str
+    entity_handle_or_id: str
+    entity_type: str
+    measurement_mode: str
+    count: float
+    length_m: float
+    width_or_thk_m: float
+    height_m: float
+    gross_qty: float
+    deduction_qty: float
+    net_qty: float
+    unit: str
+    dimension_source: str
+    decision_source: str
+    bbox_m: list[float] = field(default_factory=list)
+    proof_image_rel: str = ""
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class QTOGroupSummary:
+    group_key: str
+    code: str
+    title: str
+    discipline: str
+    location_storey: str
+    layer_or_class: str
+    measurement_mode: str
+    unit: str
+    item_count: int
+    gross_total: float
+    deduction_total: float
+    net_total: float
+    dimension_source: str
+    decision_source: str
+    proof_images: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class QTOResult:
+    calculation_id: str
+    source_files: list[str]
+    source_sha256: str
+    inspection_sha256: str
+    mom_standard: str
+    mom_rules_applied: dict[str, Any]
+    coding_system: str
+    approval_mode: ApprovalMode
+    unit_scale_to_m: float
+    groups: list[QTOGroupSummary]
+    ledger_rows: list[QTOEntityRow]
+    quarantined_defects: list[DefectItem]
+    excluded_layers: list[str]
+    deferred_layers: list[str]
+    audit_metadata: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)

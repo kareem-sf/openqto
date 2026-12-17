@@ -1,0 +1,25 @@
+{
+  "file": "benchmarks/corpus/calibrated/20_MENA_Arabic_Torture_Villa_GroundTruth.dxf",
+  "unit_scale_to_m": 1.0,
+  "storey_height_m": 3.4,
+  "expected_defects": [
+    "UNITLESS_DRAWING",
+    "MISSING_XREF",
+    "OVERLAPPING_COLLINEAR_SEGMENTS",
+    "OPEN_POLYLINE_GAP",
+    "HATCH_BOUNDARY_DUPLICATE",
+    "UNSUPPORTED_ACIS_3DSOLID",
+    "DIMENSION_SCALE_MISMATCH",
+    "NON_UNIFORM_OR_MIRRORED_BLOCKS"
+  ],
+  "expected_quantities": {
+    "wall_centerline_length_m": 44.0,
+    "wall_gross_area_m2": 149.6,
+    "wall_net_area_pomi_m2": 141.6,
+    "wall_net_area_exact_m2": 141.24,
+    "openings_total_count": 5,
+    "layer1_healed_floor_area_m2": 60.0,
+    "arch_curve_length_m": 6.2832,
+    "non_uniform_slab_area_m2": 12.0
+  }
+}

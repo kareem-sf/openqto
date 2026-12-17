@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openqto"
+version = "1.0.0"
+description = "Open-source deterministic 2D CAD (DWG/DXF) & 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine with Engineer-in-the-Loop (EITL) AI Skill & MCP Server"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+authors = [
+    {name = "Kareem Safwat"},
+]
+keywords = [
+    "quantity-takeoff",
+    "qto",
+    "quantity-surveying",
+    "bim",
+    "ifc",
+    "ifcopenshell",
+    "autocad",
+    "dwg",
+    "dxf",
+    "ezdxf",
+    "contech",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = [
+    "ezdxf>=1.3.0",
+    "shapely>=2.0.0",
+    "ifcopenshell>=0.8.0",
+    "openpyxl>=3.1.0",
+    "matplotlib>=3.8.0",
+    "Pillow>=10.0.0",
+    "numpy>=1.24.0",
+    "scipy>=1.11.0",
+    "psutil>=5.9.0",
+    "mcp>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/kareem-sf/openqto"
+Repository = "https://github.com/kareem-sf/openqto"
+Issues = "https://github.com/kareem-sf/openqto/issues"
+
+[project.scripts]
+openqto = "openqto.cli:main"
+openqto-mcp = "openqto.mcp_server:main"
+qto = "openqto.cli:main"
+qto-mcp = "openqto.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["openqto*", "qto_engine*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

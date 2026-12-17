@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Wheel, Source Dist & Portable Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build Python wheel & sdist and run test suite
+        run: |
+          python -m pip install --upgrade pip build pytest
+          python -m pip install -e .
+          pytest
+          python -m build
+
+      - name: Package cross-platform portable OpenQTO archive
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p release_stage/openqto
+          cp -r openqto qto_engine scripts skills benchmarks tests pyproject.toml README.md LICENSE NOTICE TRADEMARKS.md AGENTS.md CLAUDE.md GEMINI.md .claude-plugin gemini-extension.json release_stage/openqto/
+          (cd release_stage && zip -r "../dist/OpenQTO_${TAG}_Portable.zip" openqto)
+          tar -C release_stage -czf "dist/OpenQTO_${TAG}_Portable.tar.gz" openqto
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

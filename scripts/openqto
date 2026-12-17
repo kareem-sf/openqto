@@ -1,0 +1,19 @@
+#!/usr/bin/env sh
+set -eu
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+ENGINE_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+OPENQTO_HOME="${OPENQTO_HOME:-$HOME/.local/share/openqto}"
+VENV_BIN="$OPENQTO_HOME/venv/bin/openqto"
+export PATH="$HOME/.local/bin:$OPENQTO_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$HOME/.local/lib:${LD_LIBRARY_PATH:-}"
+
+if [ -x "$VENV_BIN" ]; then
+    exec "$VENV_BIN" "$@"
+fi
+
+if command -v python3 >/dev/null 2>&1 && PYTHONPATH="$ENGINE_ROOT:${PYTHONPATH:-}" python3 -c "import openqto, ezdxf, shapely, ifcopenshell, openpyxl" >/dev/null 2>&1; then
+    exec env PYTHONPATH="$ENGINE_ROOT:${PYTHONPATH:-}" python3 -m openqto.cli "$@"
+fi
+
+sh "$SCRIPT_DIR/bootstrap.sh" >&2
+exec "$VENV_BIN" "$@"
