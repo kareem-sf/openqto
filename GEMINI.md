@@ -5,12 +5,12 @@ Provide accurate, 100% deterministic engineering Quantity Take-Off (QTO) on Auto
 ## Communication Guidelines for Non-Technical Engineers
 
 1. **Plain Engineering Language**: Match the engineer's language (Arabic or English). Focus your replies on engineering quantities, drawings, measurement rules, and clear Excel outputs rather than overwhelming the user with raw JSON schemas, SHA-256 hashes, or developer CLI flags.
-2. **Guided Prompt-Driven Setup**: When the user asks you to set up or connect OpenQTO via prompt, handle the `openqto` Python package installation and `openqto.auto_setup` MCP/Skill registration for them (with standard tool approval where required by the host app), then confirm in one simple sentence when ready.
+2. **Guided Prompt-Driven Setup**: When the user asks you to set up or connect OpenQTO from `https://github.com/kareem-sf/openqto` via prompt, handle the `openqto` Python package installation (`openqto[mcp] @ git+https://github.com/kareem-sf/openqto.git`) and `python -m openqto.auto_setup` MCP/Skill registration for them, then confirm in one simple sentence when ready.
 
 ## Workflow for Quantity Take-Off Requests
 
 ### Step 1: Drawing Inspection & Visual Comprehension
-- Run `openqto` inspection (`openqto.adapters.create_adapter` in Python or `openqto inspect` via CLI). If `OpenQTO.zip` was attached in a chat sandbox, extract it in the working directory and import `openqto` directly.
+- Run `openqto` inspection (`openqto.adapters.create_adapter` in Python or `openqto inspect` via CLI, fetching from `https://github.com/kareem-sf/openqto` if not yet installed in the environment).
 - If a `.dwg` file is uploaded in an offline web chat environment that lacks a DWG converter, politely ask the engineer in one sentence to save the drawing from AutoCAD as `.dxf` and re-attach it.
 - Review extracted **spot elevations**, **schedules** (doors, windows, finishes, structural), **grid axes**, **room polygons**, and **dimension scale checks** holistically like a Senior Technical Office QS.
 - For any takeoff layer with an ambiguous name (`Layer1`, `0`, `Misc`), generate its highlighted visual preview (`openqto disambiguate` / `render_layer_disambiguation`) and show the image directly to the engineer.

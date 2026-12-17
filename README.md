@@ -2,32 +2,29 @@
 
 **English** | **[العربية](README.ar.md)**
 
-**OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)** and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, or any AI assistant — 100% by writing normal prompts.**
+**OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)** and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, or any AI assistant — purely by writing normal prompts.**
 
-No coding. No terminal. No commands. No settings files. No expensive QTO software licenses.
+No coding. No downloads. No terminal. No commands. No settings files. No expensive QTO software licenses.
 
-## 1. Use Immediately in ChatGPT, Claude, or Gemini (Web & Mobile)
+## 1. Connect Once (MCP & Skill) — One Prompt Only
 
-1. Click **[Download OpenQTO.zip](https://github.com/kareem-sf/openqto/releases/latest/download/OpenQTO.zip)** (one click — leave it zipped as is).
-2. Attach **`OpenQTO.zip`** + your drawing (**`.dxf`**, **`.ifc`**, or **`.dwg`**) in **ChatGPT**, **Claude**, or **Gemini**.
-3. Type **"Take off this drawing"**, or paste:
+Open your AI assistant (**Claude**, **ChatGPT**, **Gemini**, **Cursor**, **Windsurf**, **Antigravity**, or **Codex**) and paste this single prompt once:
 
 ```text
-Use the attached OpenQTO file to take off my drawing and give me a clean Quantity Take-Off (QTO) Excel sheet with visual proof snapshots. Ask me simple engineering questions first if anything needs confirmation.
+Set up and connect OpenQTO from https://github.com/kareem-sf/openqto for me—install what you need and connect its MCP and skill automatically without asking me to run any commands—then tell me when you are ready for my drawings.
 ```
 
-> **Save It Once Forever:** Upload `OpenQTO.zip` once inside a **ChatGPT Project** or **Claude Project**. After that, just drop any drawing whenever you want and write two words: **`Take off this drawing`**.
-> *(Tip for Web Chat: If you are using a browser-only chat like ChatGPT Web that has no internet converter for `.dwg`, save your AutoCAD file as `.dxf` first and drop it in.)*
+Your AI handles installation, MCP connection, and skill setup automatically. From then on, just attach any `.dwg`, `.dxf`, or `.ifc` file and ask for your take-off in plain words.
 
-## 2. Connect Permanently (MCP & Skill) in Any AI App — Also Just One Prompt
+## 2. Or Take Off Any Drawing Immediately in One Prompt
 
-If you use an AI desktop app (such as **Claude Desktop / Cowork**, **Gemini**, **Cursor**, **Windsurf**, or **Antigravity**), you don't need to edit settings or connect MCP manually either. Just paste this single prompt once:
+Attach your drawing (**`.dwg`**, **`.dxf`**, or **`.ifc`**) in your AI chat and paste:
 
 ```text
-Set up and connect OpenQTO from https://github.com/kareem-sf/openqto permanently for me—install everything and connect its MCP and skill automatically in the background without asking me to run any commands—then tell me when you are ready for my drawings.
+Use OpenQTO (https://github.com/kareem-sf/openqto) to inspect my attached drawing and create an accurate Quantity Take-Off (QTO) Excel sheet with visual proof snapshots. Ask me simple engineering questions first if anything needs confirmation.
 ```
 
-Your AI sets up everything silently in the background (including full `.dwg`, `.dxf`, and `.ifc` support). From that moment on, just drop any file in chat and talk naturally.
+> **Tip for Daily Projects:** Paste the sentence above into your **ChatGPT Project Instructions** or **Claude Project Instructions** once. After that, whenever you drop a drawing into that project, all you have to write is two words: **`Take off this drawing`**.
 
 ## Everyday Prompts You Can Write
 
