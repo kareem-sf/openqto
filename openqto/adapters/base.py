@@ -1,0 +1,52 @@
+"""Abstract base port and factory for unified QTO CAD/BIM adapters."""
+
+from __future__ import annotations
+
+import hashlib
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Sequence
+
+from ..models import CanonicalInspection
+
+
+def compute_sha256(paths: Sequence[Path]) -> str:
+    """Computes a deterministic combined SHA-256 digest across one or more source files."""
+    h = hashlib.sha256()
+    for p in sorted(Path(x).resolve() for x in paths):
+        h.update(p.name.encode("utf-8"))
+        with p.open("rb") as f:
+            while chunk := f.read(1024 * 1024):
+                h.update(chunk)
+    return h.hexdigest()
+
+
+class BaseQTOAdapter(ABC):
+    """Unified port implemented by both DXFAdapter and IFCAdapter."""
+
+    @abstractmethod
+    def inspect(self) -> CanonicalInspection:
+        """Runs deterministic pre-flight inspection, defect analysis, and intelligence extraction."""
+
+
+def create_adapter(paths: Sequence[str | Path], cache_dir: Path | None = None) -> BaseQTOAdapter:
+    """Routes input file(s) to DXFAdapter or IFCAdapter based on extension."""
+    from .dxf_adapter import DXFAdapter
+    from .ifc_adapter import IFCAdapter
+
+    resolved = [Path(p).resolve() for p in paths]
+    if not resolved:
+        raise ValueError("At least one input CAD/BIM file path is required.")
+    for p in resolved:
+        if not p.exists():
+            raise FileNotFoundError(f"Source file not found: {p}")
+
+    exts = {p.suffix.lower() for p in resolved}
+    if exts <= {".ifc"}:
+        return IFCAdapter(resolved)
+    if len(resolved) == 1 and exts <= {".dwg", ".dxf"}:
+        return DXFAdapter(resolved[0], cache_dir=cache_dir)
+    raise ValueError(
+        f"Unsupported input combination: {[p.name for p in resolved]}. "
+        "Provide a single .dwg/.dxf file or one or more .ifc files."
+    )

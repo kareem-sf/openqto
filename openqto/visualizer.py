@@ -1,0 +1,598 @@
+"""Deterministic High-Contrast Visual Layer Disambiguator and Per-Quantity Visual Proof Renderer."""
+
+from __future__ import annotations
+
+import math
+import re
+from pathlib import Path
+from typing import Any, Sequence
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
+from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon, box
+from shapely.strtree import STRtree
+
+from .adapters.dxf_adapter import DXFAdapter
+from .adapters.ifc_adapter import ExtractedIFCElement
+from .geometry_ops import ExtractedGeomItem
+from .intelligence import DecodedTextEntity
+from .models import QTOEntityRow, QTOGroupSummary, VisualProofMode
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_\-]+", "_", name.strip())
+    return cleaned.strip("_")[:60] or "layer"
+
+
+def _iter_xy_lines(geom: Any) -> list[list[tuple[float, float]]]:
+    """Extracts 2D polyline coordinate sequences from any Shapely geometry for fast LineCollection plotting."""
+    if geom is None or geom.is_empty:
+        return []
+    gtype = geom.geom_type
+    if gtype == "LineString":
+        return [[(float(x), float(y)) for x, y in geom.coords]]
+    if gtype == "MultiLineString":
+        out = []
+        for sub in geom.geoms:
+            out.append([(float(x), float(y)) for x, y in sub.coords])
+        return out
+    if gtype == "Polygon":
+        out = [[(float(x), float(y)) for x, y in geom.exterior.coords]]
+        for interior in geom.interiors:
+            out.append([(float(x), float(y)) for x, y in interior.coords])
+        return out
+    if gtype == "MultiPolygon":
+        out = []
+        for poly in geom.geoms:
+            out.extend(_iter_xy_lines(poly))
+        return out
+    if gtype == "GeometryCollection":
+        out = []
+        for sub in geom.geoms:
+            out.extend(_iter_xy_lines(sub))
+        return out
+    return []
+
+
+def _find_densest_cluster_bbox(geoms: Sequence[Any], canvas_bbox: list[float]) -> list[float]:
+    """Finds a focused zoom window around the highest-density spatial cluster of target entities."""
+    valid_bounds = [g.bounds for g in geoms if g is not None and not g.is_empty]
+    if not valid_bounds:
+        return canvas_bbox
+
+    if len(valid_bounds) <= 4:
+        minx = min(b[0] for b in valid_bounds)
+        miny = min(b[1] for b in valid_bounds)
+        maxx = max(b[2] for b in valid_bounds)
+        maxy = max(b[3] for b in valid_bounds)
+    else:
+        # Grid density voting (6x6 grid over target layer extent)
+        tminx = min(b[0] for b in valid_bounds)
+        tminy = min(b[1] for b in valid_bounds)
+        tmaxx = max(b[2] for b in valid_bounds)
+        tmaxy = max(b[3] for b in valid_bounds)
+        tw = max(1e-3, tmaxx - tminx)
+        th = max(1e-3, tmaxy - tminy)
+        nx, ny = 5, 5
+        best_count = -1
+        best_box = [tminx, tminy, tmaxx, tmaxy]
+        for ix in range(nx):
+            for iy in range(ny):
+                wx0 = tminx + (ix / nx) * tw
+                wy0 = tminy + (iy / ny) * th
+                wx1 = tminx + min(1.0, (ix + 2) / nx) * tw
+                wy1 = tminy + min(1.0, (iy + 2) / ny) * th
+                cnt = sum(
+                    1 for b in valid_bounds
+                    if not (b[2] < wx0 or b[0] > wx1 or b[3] < wy0 or b[1] > wy1)
+                )
+                if cnt > best_count:
+                    best_count = cnt
+                    best_box = [wx0, wy0, wx1, wy1]
+        minx, miny, maxx, maxy = best_box
+
+    cw = max(1e-3, canvas_bbox[2] - canvas_bbox[0])
+    ch = max(1e-3, canvas_bbox[3] - canvas_bbox[1])
+    w = max(maxx - minx, cw * 0.08)
+    h = max(maxy - miny, ch * 0.08)
+    pad_x = w * 0.25
+    pad_y = h * 0.25
+    cx, cy = (minx + maxx) * 0.5, (miny + maxy) * 0.5
+    return [
+        round(cx - w * 0.5 - pad_x, 4),
+        round(cy - h * 0.5 - pad_y, 4),
+        round(cx + w * 0.5 + pad_x, 4),
+        round(cy + h * 0.5 + pad_y, 4),
+    ]
+
+
+def render_layer_disambiguation(
+    adapter: DXFAdapter,
+    target_layer: str,
+    out_dir: Path,
+) -> dict[str, Any]:
+    """Generates overview + high-DPI zoom PNG renders and spatial proximity JSON for an unknown CAD layer."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    items, block_refs, texts = adapter.extract_entities()
+
+    bg_lines: list[list[tuple[float, float]]] = []
+    fg_lines: list[list[tuple[float, float]]] = []
+    fg_polys: list[Polygon] = []
+    fg_points: list[tuple[float, float]] = []
+    fg_geoms: list[Any] = []
+
+    for it in items:
+        if it.geom is None or it.geom.is_empty:
+            continue
+        seqs = _iter_xy_lines(it.geom)
+        if it.layer == target_layer:
+            fg_lines.extend(seqs)
+            fg_geoms.append(it.geom)
+            if isinstance(it.geom, Polygon):
+                fg_polys.append(it.geom)
+            elif isinstance(it.geom, MultiPolygon):
+                fg_polys.extend(list(it.geom.geoms))
+        else:
+            bg_lines.extend(seqs)
+
+    for br in block_refs:
+        if br.geom is None:
+            continue
+        pt = (float(br.geom.x), float(br.geom.y))
+        if br.layer == target_layer:
+            fg_points.append(pt)
+            fg_geoms.append(br.geom)
+
+    if not fg_geoms:
+        raise ValueError(f"Layer '{target_layer}' has no renderable geometric entities.")
+
+    all_bounds = [it.geom.bounds for it in items if it.geom is not None and not it.geom.is_empty]
+    if all_bounds:
+        canvas_bbox = [
+            min(b[0] for b in all_bounds),
+            min(b[1] for b in all_bounds),
+            max(b[2] for b in all_bounds),
+            max(b[3] for b in all_bounds),
+        ]
+    else:
+        tb = [g.bounds for g in fg_geoms]
+        canvas_bbox = [min(b[0] for b in tb), min(b[1] for b in tb), max(b[2] for b in tb), max(b[3] for b in tb)]
+
+    zoom_bbox = _find_densest_cluster_bbox(fg_geoms, canvas_bbox)
+    safe_name = _safe_filename(target_layer)
+    overview_path = (out_dir / f"{safe_name}_overview.png").resolve()
+    zoom_path = (out_dir / f"{safe_name}_zoom_context.png").resolve()
+
+    # Proximity context extraction (nearest readable texts + touching/nearby blocks)
+    readable_texts = [t for t in texts if t.is_readable and t.text.strip()]
+    nearby_texts_info: list[dict[str, Any]] = []
+    if readable_texts:
+        t_pts = [Point(t.x, t.y) for t in readable_texts]
+        t_tree = STRtree(t_pts)
+        union_fg = fg_geoms[0] if len(fg_geoms) == 1 else box(*zoom_bbox)
+        cand_idxs = t_tree.query(union_fg.buffer(max(zoom_bbox[2] - zoom_bbox[0], 1.0)))
+        scored: list[tuple[float, DecodedTextEntity]] = []
+        for idx in cand_idxs:
+            te = readable_texts[int(idx)]
+            pt = Point(te.x, te.y)
+            d = min(g.distance(pt) for g in fg_geoms[:80])
+            scored.append((d, te))
+        scored.sort(key=lambda x: x[0])
+        seen_labels: set[str] = set()
+        for dist, te in scored:
+            clean_lbl = te.text.replace("\n", " ").strip()
+            if clean_lbl in seen_labels:
+                continue
+            seen_labels.add(clean_lbl)
+            nearby_texts_info.append({
+                "text": clean_lbl[:80],
+                "layer": te.layer,
+                "distance_raw": round(dist, 4),
+                "position": [round(te.x, 3), round(te.y, 3)],
+            })
+            if len(nearby_texts_info) >= 10:
+                break
+
+    nearby_blocks: dict[str, int] = {}
+    z_box_geom = box(*zoom_bbox)
+    other_brefs_in_zoom: list[tuple[float, float, str]] = []
+    for br in block_refs:
+        if br.geom is None:
+            continue
+        bname = br.effective_block_name or br.block_name
+        if z_box_geom.contains(br.geom):
+            nearby_blocks[bname] = nearby_blocks.get(bname, 0) + 1
+            if br.layer != target_layer:
+                other_brefs_in_zoom.append((float(br.geom.x), float(br.geom.y), bname))
+
+    # 1. Render Overview PNG (15% dimmed base + bright #FF1E1E highlight + zoom callout frame)
+    fig, ax = plt.subplots(figsize=(10, 7.5), dpi=160)
+    fig.patch.set_facecolor("#FFFFFF")
+    ax.set_facecolor("#FFFFFF")
+    if bg_lines:
+        ax.add_collection(LineCollection(bg_lines, colors="#64748B", linewidths=0.45, alpha=0.15))
+    for poly in fg_polys[:500]:
+        xs, ys = poly.exterior.xy
+        ax.fill(xs, ys, facecolor="#FF1E1E", alpha=0.22, zorder=3)
+    if fg_lines:
+        ax.add_collection(LineCollection(fg_lines, colors="#FF1E1E", linewidths=1.8, alpha=0.95, zorder=4))
+    if fg_points:
+        px = [p[0] for p in fg_points]
+        py = [p[1] for p in fg_points]
+        ax.scatter(px, py, c="#FF1E1E", s=36, marker="o", zorder=5)
+
+    # Zoom indicator box
+    z_rect = mpatches.Rectangle(
+        (zoom_bbox[0], zoom_bbox[1]),
+        zoom_bbox[2] - zoom_bbox[0],
+        zoom_bbox[3] - zoom_bbox[1],
+        fill=False,
+        edgecolor="#0044CC",
+        linestyle="--",
+        linewidth=1.3,
+        zorder=6,
+    )
+    ax.add_patch(z_rect)
+    pad_w = max(1e-3, (canvas_bbox[2] - canvas_bbox[0]) * 0.04)
+    pad_h = max(1e-3, (canvas_bbox[3] - canvas_bbox[1]) * 0.04)
+    ax.set_xlim(canvas_bbox[0] - pad_w, canvas_bbox[2] + pad_w)
+    ax.set_ylim(canvas_bbox[1] - pad_h, canvas_bbox[3] + pad_h)
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_title(f"Layer Disambiguation Overview: '{target_layer}' (Red = Target, Dashed Blue = Zoom Crop)", fontsize=10, fontweight="bold")
+    ax.grid(True, linestyle=":", alpha=0.25)
+    fig.tight_layout()
+    fig.savefig(str(overview_path), dpi=160)
+    plt.close(fig)
+
+    # 2. Render High-DPI Zoom Context PNG (Target Red + Nearby Text Blue + Nearby Blocks Amber)
+    fig2, ax2 = plt.subplots(figsize=(10, 7.5), dpi=200)
+    fig2.patch.set_facecolor("#FFFFFF")
+    ax2.set_facecolor("#FFFFFF")
+    if bg_lines:
+        ax2.add_collection(LineCollection(bg_lines, colors="#475569", linewidths=0.65, alpha=0.20))
+    for poly in fg_polys[:500]:
+        if poly.intersects(z_box_geom):
+            xs, ys = poly.exterior.xy
+            ax2.fill(xs, ys, facecolor="#FF1E1E", alpha=0.25, zorder=3)
+    if fg_lines:
+        ax2.add_collection(LineCollection(fg_lines, colors="#FF1E1E", linewidths=2.2, alpha=0.98, zorder=4))
+    if fg_points:
+        px = [p[0] for p in fg_points if zoom_bbox[0] <= p[0] <= zoom_bbox[2] and zoom_bbox[1] <= p[1] <= zoom_bbox[3]]
+        py = [p[1] for p in fg_points if zoom_bbox[0] <= p[0] <= zoom_bbox[2] and zoom_bbox[1] <= p[1] <= zoom_bbox[3]]
+        if px:
+            ax2.scatter(px, py, c="#FF1E1E", s=55, marker="o", zorder=5, label=f"Target ({target_layer})")
+
+    # Nearby blocks in amber
+    if other_brefs_in_zoom:
+        bx = [b[0] for b in other_brefs_in_zoom[:40]]
+        by = [b[1] for b in other_brefs_in_zoom[:40]]
+        ax2.scatter(bx, by, c="#D97706", s=45, marker="s", alpha=0.85, zorder=5, label="Adjacent Blocks")
+
+    # Nearby texts in dark blue
+    texts_in_zoom = [
+        t for t in readable_texts
+        if zoom_bbox[0] <= t.x <= zoom_bbox[2] and zoom_bbox[1] <= t.y <= zoom_bbox[3]
+    ][:28]
+    for te in texts_in_zoom:
+        lbl = te.text.replace("\n", " ").strip()[:32]
+        ax2.annotate(
+            lbl,
+            (te.x, te.y),
+            fontsize=7.5,
+            color="#0044CC",
+            fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.15", fc="#EFF6FF", ec="#93C5FD", alpha=0.88),
+            zorder=6,
+        )
+
+    ax2.set_xlim(zoom_bbox[0], zoom_bbox[2])
+    ax2.set_ylim(zoom_bbox[1], zoom_bbox[3])
+    ax2.set_aspect("equal", adjustable="box")
+    ax2.set_title(f"Zoomed Proximity Context: '{target_layer}' (Red=Target, Blue=Text, Amber=Blocks)", fontsize=10, fontweight="bold")
+    ax2.grid(True, linestyle=":", alpha=0.3)
+    fig2.tight_layout()
+    fig2.savefig(str(zoom_path), dpi=200)
+    plt.close(fig2)
+
+    return {
+        "layer": target_layer,
+        "overview_image": str(overview_path),
+        "zoom_context_image": str(zoom_path),
+        "zoom_bbox": zoom_bbox,
+        "target_entity_count": len(fg_geoms),
+        "nearby_texts": nearby_texts_info,
+        "nearby_blocks_in_cluster": nearby_blocks,
+    }
+
+
+def render_dxf_quantity_proofs(
+    all_items: Sequence[ExtractedGeomItem],
+    groups: list[QTOGroupSummary],
+    ledger_rows: list[QTOEntityRow],
+    unit_scale_to_m: float,
+    out_dir: Path,
+    proof_mode: VisualProofMode = "embedded_summary",
+    deducted_geoms_by_group: dict[str, list[Any]] | None = None,
+) -> None:
+    """Generates annotated visual proof PNGs per QTO group showing exact measured CAD entities & handles."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bg_lines_m: list[list[tuple[float, float]]] = []
+    all_bounds_m: list[tuple[float, float, float, float]] = []
+
+    item_by_handle: dict[str, list[ExtractedGeomItem]] = {}
+    for it in all_items:
+        if it.geom is None or it.geom.is_empty:
+            continue
+        item_by_handle.setdefault(it.root_handle, []).append(it)
+        seqs = [
+            [(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq]
+            for seq in _iter_xy_lines(it.geom)
+        ]
+        bg_lines_m.extend(seqs)
+        b = it.geom.bounds
+        all_bounds_m.append((b[0] * unit_scale_to_m, b[1] * unit_scale_to_m, b[2] * unit_scale_to_m, b[3] * unit_scale_to_m))
+
+    if not all_bounds_m:
+        return
+
+    c_bbox = [
+        min(b[0] for b in all_bounds_m),
+        min(b[1] for b in all_bounds_m),
+        max(b[2] for b in all_bounds_m),
+        max(b[3] for b in all_bounds_m),
+    ]
+
+    rows_by_group: dict[str, list[QTOEntityRow]] = {}
+    for r in ledger_rows:
+        rows_by_group.setdefault(r.group_key, []).append(r)
+
+    for grp in groups:
+        g_rows = rows_by_group.get(grp.group_key, [])
+        if not g_rows:
+            continue
+
+        fg_lines: list[list[tuple[float, float]]] = []
+        fg_polys: list[list[tuple[float, float]]] = []
+        fg_pts: list[tuple[float, float]] = []
+        callouts: list[tuple[float, float, str]] = []
+        g_bounds: list[list[float]] = []
+
+        for r in g_rows:
+            if len(r.bbox_m) == 4:
+                g_bounds.append(r.bbox_m)
+                cx = (r.bbox_m[0] + r.bbox_m[2]) * 0.5
+                cy = (r.bbox_m[1] + r.bbox_m[3]) * 0.5
+                callouts.append((cx, cy, f"#{r.entity_handle_or_id} ({r.net_qty:.2f} {r.unit})"))
+
+            raw_h = r.entity_handle_or_id.split(",")[0].strip()
+            matched_items = item_by_handle.get(raw_h, [])
+            for mit in matched_items:
+                if mit.geom is None:
+                    continue
+                if mit.geom.geom_type == "Point":
+                    fg_pts.append((float(mit.geom.x) * unit_scale_to_m, float(mit.geom.y) * unit_scale_to_m))
+                else:
+                    seqs = [
+                        [(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq]
+                        for seq in _iter_xy_lines(mit.geom)
+                    ]
+                    fg_lines.extend(seqs)
+                    if mit.geom.geom_type == "Polygon":
+                        fg_polys.append([(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in mit.geom.exterior.coords])
+
+        safe_g = _safe_filename(grp.group_key)
+        proof_file = out_dir / f"proof_{safe_g}.png"
+
+        fig, ax = plt.subplots(figsize=(9.5, 6.8), dpi=180)
+        fig.patch.set_facecolor("#FFFFFF")
+        ax.set_facecolor("#FFFFFF")
+
+        if bg_lines_m:
+            ax.add_collection(LineCollection(bg_lines_m, colors="#64748B", linewidths=0.45, alpha=0.16))
+        for p_ring in fg_polys[:400]:
+            xs = [p[0] for p in p_ring]
+            ys = [p[1] for p in p_ring]
+            ax.fill(xs, ys, facecolor="#059669", alpha=0.22, zorder=3)
+        if fg_lines:
+            ax.add_collection(LineCollection(fg_lines, colors="#DC2626", linewidths=2.0, alpha=0.95, zorder=4))
+        if fg_pts:
+            ax.scatter([p[0] for p in fg_pts], [p[1] for p in fg_pts], c="#DC2626", s=42, marker="o", zorder=5)
+
+        # Deducted openings highlight in orange
+        if deducted_geoms_by_group and grp.group_key in deducted_geoms_by_group:
+            ded_pts = []
+            for dg in deducted_geoms_by_group[grp.group_key]:
+                if dg is not None and not dg.is_empty:
+                    c = dg.centroid
+                    ded_pts.append((c.x * unit_scale_to_m, c.y * unit_scale_to_m))
+            if ded_pts:
+                ax.scatter([p[0] for p in ded_pts], [p[1] for p in ded_pts], c="#EA580C", s=55, marker="x", linewidths=1.8, zorder=6)
+
+        # Sample up to 14 non-overlapping handle callouts so image stays crisp & readable
+        step = max(1, len(callouts) // 12)
+        for cx, cy, lbl in callouts[::step][:12]:
+            ax.annotate(
+                lbl,
+                (cx, cy),
+                fontsize=6.8,
+                color="#1E293B",
+                fontweight="bold",
+                bbox=dict(boxstyle="round,pad=0.15", fc="#FEF9C3", ec="#CA8A04", alpha=0.88),
+                zorder=7,
+            )
+
+        if g_bounds:
+            gx0 = min(b[0] for b in g_bounds)
+            gy0 = min(b[1] for b in g_bounds)
+            gx1 = max(b[2] for b in g_bounds)
+            gy1 = max(b[3] for b in g_bounds)
+            gw = max(1.0, gx1 - gx0)
+            gh = max(1.0, gy1 - gy0)
+            ax.set_xlim(gx0 - gw * 0.18, gx1 + gw * 0.18)
+            ax.set_ylim(gy0 - gh * 0.18, gy1 + gh * 0.18)
+        else:
+            ax.set_xlim(c_bbox[0], c_bbox[2])
+            ax.set_ylim(c_bbox[1], c_bbox[3])
+
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.set_xlabel("X (m)", fontsize=8)
+        ax.set_ylabel("Y (m)", fontsize=8)
+        ax.set_title(
+            f"QTO Visual Proof: {grp.title} | Net = {grp.net_total:,.2f} {grp.unit} ({grp.item_count} items)",
+            fontsize=9.5,
+            fontweight="bold",
+        )
+        ax.grid(True, linestyle=":", alpha=0.28)
+        fig.tight_layout()
+        fig.savefig(str(proof_file), dpi=180)
+        plt.close(fig)
+
+        rel_p = proof_file.name
+        grp.proof_images = [str(proof_file.resolve())]
+        for r in g_rows:
+            r.proof_image_rel = rel_p
+
+        # Optional Per-Zone high-res crops when requested
+        if proof_mode == "per_zone_crops" and len(g_rows) >= 4 and g_bounds:
+            by_grid: dict[str, list[QTOEntityRow]] = {}
+            for r in g_rows:
+                by_grid.setdefault(r.grid_ref or r.room_ref or "Main", []).append(r)
+            if len(by_grid) > 1:
+                for z_idx, (z_name, z_rows) in enumerate(list(by_grid.items())[:6], start=1):
+                    zb = [r.bbox_m for r in z_rows if len(r.bbox_m) == 4]
+                    if not zb:
+                        continue
+                    z_file = out_dir / f"proof_{safe_g}_zone_{z_idx}.png"
+                    figz, axz = plt.subplots(figsize=(7.5, 5.5), dpi=180)
+                    if bg_lines_m:
+                        axz.add_collection(LineCollection(bg_lines_m, colors="#64748B", linewidths=0.5, alpha=0.18))
+                    if fg_lines:
+                        axz.add_collection(LineCollection(fg_lines, colors="#DC2626", linewidths=2.2, alpha=0.98))
+                    for r in z_rows[:12]:
+                        if len(r.bbox_m) == 4:
+                            axz.annotate(
+                                f"#{r.entity_handle_or_id}: {r.net_qty:.2f} {r.unit}",
+                                ((r.bbox_m[0] + r.bbox_m[2]) * 0.5, (r.bbox_m[1] + r.bbox_m[3]) * 0.5),
+                                fontsize=7,
+                                bbox=dict(boxstyle="round,pad=0.15", fc="#FEF9C3", ec="#CA8A04", alpha=0.9),
+                            )
+                    zx0, zy0 = min(b[0] for b in zb), min(b[1] for b in zb)
+                    zx1, zy1 = max(b[2] for b in zb), max(b[3] for b in zb)
+                    zw, zh = max(0.8, zx1 - zx0), max(0.8, zy1 - zy0)
+                    axz.set_xlim(zx0 - zw * 0.25, zx1 + zw * 0.25)
+                    axz.set_ylim(zy0 - zh * 0.25, zy1 + zh * 0.25)
+                    axz.set_aspect("equal", adjustable="datalim")
+                    axz.set_title(f"{grp.title} — Zone: {z_name}", fontsize=9, fontweight="bold")
+                    figz.tight_layout()
+                    figz.savefig(str(z_file), dpi=180)
+                    plt.close(figz)
+                    grp.proof_images.append(str(z_file.resolve()))
+                    for r in z_rows:
+                        r.proof_image_rel = z_file.name
+
+
+def render_ifc_quantity_proofs(
+    all_elements: Sequence[ExtractedIFCElement],
+    groups: list[QTOGroupSummary],
+    ledger_rows: list[QTOEntityRow],
+    out_dir: Path,
+) -> None:
+    """Generates dual 2D Plan Footprint + 3D Isometric Wireframe visual proof PNGs for IFC BIM QTO groups."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    el_by_gid = {el.global_id: el for el in all_elements if el.has_geometry}
+    if not el_by_gid:
+        return
+
+    bg_boxes_2d: list[list[tuple[float, float]]] = []
+    for el in el_by_gid.values():
+        if len(el.verts_2d) >= 3:
+            ring = list(el.verts_2d) + [el.verts_2d[0]]
+            bg_boxes_2d.append(ring)
+
+    rows_by_group: dict[str, list[QTOEntityRow]] = {}
+    for r in ledger_rows:
+        rows_by_group.setdefault(r.group_key, []).append(r)
+
+    for grp in groups:
+        g_rows = rows_by_group.get(grp.group_key, [])
+        if not g_rows:
+            continue
+        target_els = [el_by_gid[r.entity_handle_or_id] for r in g_rows if r.entity_handle_or_id in el_by_gid]
+        if not target_els:
+            continue
+
+        safe_g = _safe_filename(grp.group_key)
+        proof_file = out_dir / f"proof_ifc_{safe_g}.png"
+
+        fig = plt.figure(figsize=(11, 5.2), dpi=170)
+        fig.patch.set_facecolor("#FFFFFF")
+
+        # Left Panel: 2D Plan Cut
+        ax1 = fig.add_subplot(1, 2, 1)
+        if bg_boxes_2d:
+            ax1.add_collection(LineCollection(bg_boxes_2d, colors="#64748B", linewidths=0.5, alpha=0.18))
+        fg_2d = [list(el.verts_2d) + [el.verts_2d[0]] for el in target_els if len(el.verts_2d) >= 3]
+        for ring in fg_2d[:300]:
+            ax1.fill([p[0] for p in ring], [p[1] for p in ring], facecolor="#DC2626", alpha=0.30)
+        if fg_2d:
+            ax1.add_collection(LineCollection(fg_2d, colors="#DC2626", linewidths=1.8, alpha=0.95))
+
+        step = max(1, len(target_els) // 8)
+        for el in target_els[::step][:8]:
+            cx = (el.bbox_3d_m[0] + el.bbox_3d_m[3]) * 0.5
+            cy = (el.bbox_3d_m[1] + el.bbox_3d_m[4]) * 0.5
+            ax1.annotate(
+                el.global_id[:8],
+                (cx, cy),
+                fontsize=6.5,
+                bbox=dict(boxstyle="round,pad=0.12", fc="#FEF9C3", ec="#CA8A04", alpha=0.88),
+            )
+        ax1.set_aspect("equal", adjustable="datalim")
+        ax1.set_title(f"2D Plan Projection ({grp.location_storey})", fontsize=9, fontweight="bold")
+        ax1.set_xlabel("X (m)", fontsize=8)
+        ax1.set_ylabel("Y (m)", fontsize=8)
+        ax1.grid(True, linestyle=":", alpha=0.25)
+
+        # Right Panel: 3D Isometric Element Box Highlight
+        ax2 = fig.add_subplot(1, 2, 2, projection="3d")
+        # Plot subtle context bounding corners
+        all_v = list(el_by_gid.values())
+        ax2.scatter(
+            [(e.bbox_3d_m[0] + e.bbox_3d_m[3]) * 0.5 for e in all_v[::max(1, len(all_v)//250)]],
+            [(e.bbox_3d_m[1] + e.bbox_3d_m[4]) * 0.5 for e in all_v[::max(1, len(all_v)//250)]],
+            [(e.bbox_3d_m[2] + e.bbox_3d_m[5]) * 0.5 for e in all_v[::max(1, len(all_v)//250)]],
+            c="#94A3B8",
+            s=4,
+            alpha=0.18,
+        )
+        for el in target_els[:180]:
+            x0, y0, z0, x1, y1, z1 = el.bbox_3d_m
+            edges = [
+                [(x0, y0, z0), (x1, y0, z0)], [(x1, y0, z0), (x1, y1, z0)],
+                [(x1, y1, z0), (x0, y1, z0)], [(x0, y1, z0), (x0, y0, z0)],
+                [(x0, y0, z1), (x1, y0, z1)], [(x1, y0, z1), (x1, y1, z1)],
+                [(x1, y1, z1), (x0, y1, z1)], [(x0, y1, z1), (x0, y0, z1)],
+                [(x0, y0, z0), (x0, y0, z1)], [(x1, y0, z0), (x1, y0, z1)],
+                [(x1, y1, z0), (x1, y1, z1)], [(x0, y1, z0), (x0, y1, z1)],
+            ]
+            for p_a, p_b in edges:
+                ax2.plot([p_a[0], p_b[0]], [p_a[1], p_b[1]], [p_a[2], p_b[2]], color="#DC2626", linewidth=0.9, alpha=0.85)
+
+        ax2.set_title("3D Spatial BIM Locator", fontsize=9, fontweight="bold")
+        ax2.tick_params(labelsize=6.5)
+
+        fig.suptitle(
+            f"IFC Visual Proof: {grp.title} | Net = {grp.net_total:,.2f} {grp.unit} ({grp.item_count} elements)",
+            fontsize=10,
+            fontweight="bold",
+        )
+        fig.tight_layout()
+        fig.savefig(str(proof_file), dpi=170)
+        plt.close(fig)
+
+        grp.proof_images = [str(proof_file.resolve())]
+        for r in g_rows:
+            r.proof_image_rel = proof_file.name

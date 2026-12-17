@@ -1,0 +1,160 @@
+{
+  "calibrated_ground_truth": {
+    "calibrated_checks": [
+      {
+        "check": "Double-Line Wall Centerline Length (m) [5m overlap removed]",
+        "actual": 44.0,
+        "expected": 44.0,
+        "abs_error": 0.0,
+        "passed": true
+      },
+      {
+        "check": "Extracted Spot-Level Storey Height Delta (m)",
+        "actual": 3.4,
+        "expected": 3.4,
+        "abs_error": 0.0,
+        "passed": true
+      },
+      {
+        "check": "Wall Gross Elevation Area (m2)",
+        "actual": 149.6,
+        "expected": 149.6,
+        "abs_error": 0.0,
+        "passed": true
+      },
+      {
+        "check": "Wall Net Area under POMI (>=0.50m2 opening rule, V1 skipped)",
+        "actual": 141.6,
+        "expected": 141.6,
+        "abs_error": 0.0,
+        "passed": true
+      },
+      {
+        "check": "Wall Net Area under LOCAL_EXACT (all openings deducted)",
+        "actual": 141.24,
+        "expected": 141.24,
+        "abs_error": 0.0,
+        "passed": true
+      },
+      {
+        "check": "Dynamic Block (*U11->D1) + W1 + V1 Total Count",
+        "actual": 5.0,
+        "expected": 5.0,
+        "abs_error": 0.0,
+        "passed": true
+      },
+      {
+        "check": "Layer1 Area (Hatch deduplicated + 3mm gap healed + 150mm quarantined)",
+        "actual": 60.0,
+        "expected": 60.0,
+        "abs_error": 0.0,
+        "passed": true
+      },
+      {
+        "check": "Semicircular Arc Sagitta<=1mm Length (m)",
+        "actual": 6.2832,
+        "expected": 6.2832,
+        "abs_error": 0.0,
+        "passed": true
+      },
+      {
+        "check": "Non-Uniform Scaled (2.0x1.5) Block Slab Area (m2)",
+        "actual": 12.0,
+        "expected": 12.0,
+        "abs_error": 0.0,
+        "passed": true
+      }
+    ],
+    "all_quantities_exact": true,
+    "defect_detection": {
+      "expected": [
+        "DIMENSION_SCALE_MISMATCH",
+        "HATCH_BOUNDARY_DUPLICATE",
+        "MISSING_XREF",
+        "NON_UNIFORM_OR_MIRRORED_BLOCKS",
+        "OPEN_POLYLINE_GAP",
+        "OVERLAPPING_COLLINEAR_SEGMENTS",
+        "UNITLESS_DRAWING",
+        "UNSUPPORTED_ACIS_3DSOLID"
+      ],
+      "detected": [
+        "DIMENSION_SCALE_MISMATCH",
+        "HATCH_BOUNDARY_DUPLICATE",
+        "MISSING_XREF",
+        "NON_UNIFORM_OR_MIRRORED_BLOCKS",
+        "OPEN_POLYLINE_GAP",
+        "OVERLAPPING_COLLINEAR_SEGMENTS",
+        "UNITLESS_DRAWING"
+      ],
+      "tp": 7,
+      "fp": 0,
+      "fn": 1,
+      "precision": 1.0,
+      "recall": 0.875,
+      "f1": 0.9333
+    }
+  },
+  "real_world_independent_audits": [
+    {
+      "file": "03_AC20_FZK_Haus_IFC4.ifc",
+      "target": "IfcSlab Net Volume (m3) & Count",
+      "independent_count": 4,
+      "engine_count": 4,
+      "independent_qty": 76.9916,
+      "engine_qty": 76.9916,
+      "abs_error": 1e-05,
+      "passed": true
+    },
+    {
+      "file": "04_Duplex_Apartment_IFC2x3.ifc",
+      "target": "IfcWallStandardCase Net Volume (m3) & Count",
+      "independent_count": 56,
+      "engine_count": 56,
+      "independent_qty": 182.091,
+      "engine_qty": 182.0905,
+      "abs_error": 0.00053,
+      "passed": true
+    },
+    {
+      "file": "02_Parking_Structure_RC_IFC2x3.ifc",
+      "target": "IfcColumn Net Volume (m3) & Count",
+      "independent_count": 140,
+      "engine_count": 140,
+      "independent_qty": 885.6995,
+      "engine_qty": 885.7001,
+      "abs_error": 0.00064,
+      "passed": true
+    },
+    {
+      "file": "06_bSMART_Infra_Plumbing_IFC43.ifc",
+      "target": "IfcPipeSegment Net Volume (m3) & Count",
+      "independent_count": 24,
+      "engine_count": 24,
+      "independent_qty": 6.8152,
+      "engine_qty": 6.816,
+      "abs_error": 0.00078,
+      "passed": true
+    },
+    {
+      "file": "10_Commercial_Office_Master_Plan_Schedules.dwg",
+      "target": "Layer 'I-DOORS' Door Block Count (No.)",
+      "independent_count": 70,
+      "engine_count": 70,
+      "independent_qty": 70.0,
+      "engine_qty": 70.0,
+      "abs_error": 0.0,
+      "passed": true
+    },
+    {
+      "file": "17_Residential_House_2D_3D_Solids.dwg",
+      "target": "Real-World ACIS 3DSOLID Trap Detection (105 solids)",
+      "independent_count": 105,
+      "engine_count": 105,
+      "independent_qty": 105.0,
+      "engine_qty": 105.0,
+      "abs_error": 0.0,
+      "passed": true
+    }
+  ],
+  "all_passed": true
+}

@@ -1,0 +1,211 @@
+[
+  {
+    "local_name": "01_AC20_Institute_MultiStorey_IFC4.ifc",
+    "category": "BIM_IFC4_HEAVY",
+    "url": "https://raw.githubusercontent.com/ProfRino/IFCtoFDS/main/examples/AC20-Institute-Var-2.ifc",
+    "source_repo": "https://github.com/ProfRino/IFCtoFDS",
+    "notes": "Multi-storey university institute building (IFC4, UTF-8 German rooms, complex wall/slab openings)",
+    "local_path": "benchmarks/corpus/real_world/01_AC20_Institute_MultiStorey_IFC4.ifc",
+    "size_bytes": 10786515,
+    "sha256": "a06b9cf1922cc0a1e200719189054510dd3e1d188292325f66614f7c1fdb37b4",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "02_Parking_Structure_RC_IFC2x3.ifc",
+    "category": "BIM_IFC2X3_STRUCTURAL",
+    "url": "https://raw.githubusercontent.com/datadrivenconstruction/cad2data-Revit-IFC-DWG/main/Sample_Projects/Ifc2x3_Parking_sample.ifc",
+    "source_repo": "https://github.com/datadrivenconstruction/cad2data-Revit-IFC-DWG",
+    "notes": "Multi-storey reinforced concrete parking garage (columns, beams, slabs, ramps, footings)",
+    "local_path": "benchmarks/corpus/real_world/02_Parking_Structure_RC_IFC2x3.ifc",
+    "size_bytes": 6297895,
+    "sha256": "85230ef2f8e2fdc3ff19256f624a51498f6247335946fc1587283cc8b05245a5",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "03_AC20_FZK_Haus_IFC4.ifc",
+    "category": "BIM_IFC4_RESIDENTIAL",
+    "url": "https://raw.githubusercontent.com/ProfRino/IFCtoFDS/main/examples/AC20-FZK-Haus.ifc",
+    "source_repo": "https://github.com/ProfRino/IFCtoFDS",
+    "notes": "KIT/buildingSMART 2-storey house with pitched roof, gable walls, doors/windows & BaseQuantities",
+    "local_path": "benchmarks/corpus/real_world/03_AC20_FZK_Haus_IFC4.ifc",
+    "size_bytes": 2526544,
+    "sha256": "ea6f04eaf92fac4d7ad0038bc3d2dfea4c094dd3f516ecc33c50bf1835ca108d",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "04_Duplex_Apartment_IFC2x3.ifc",
+    "category": "BIM_IFC2X3_RESIDENTIAL",
+    "url": "https://raw.githubusercontent.com/ProfRino/IFCtoFDS/main/examples/IfcOpenShell-Duplex.ifc",
+    "source_repo": "https://github.com/ProfRino/IFCtoFDS",
+    "notes": "buildingSMART Duplex Apartment model (multi-storey walls, slabs, footings, doors, windows)",
+    "local_path": "benchmarks/corpus/real_world/04_Duplex_Apartment_IFC2x3.ifc",
+    "size_bytes": 1628616,
+    "sha256": "fae59356c2f6f0c16d7127dc7d24b816faca3728f6838d91cc523206ec85c72d",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "05_bSMART_Infra_Bridge_IFC43.ifc",
+    "category": "BIM_IFC43_INFRA",
+    "url": "https://raw.githubusercontent.com/buildingSMART/Sample-Test-Files/main/IFC%204.3.2.0%20%28IFC%204.3%20ADD2%29/Simple-Scene/Infra-Bridge.ifc",
+    "source_repo": "https://github.com/buildingSMART/Sample-Test-Files",
+    "notes": "Official buildingSMART IFC4.3 ADD2 civil bridge infrastructure model",
+    "local_path": "benchmarks/corpus/real_world/05_bSMART_Infra_Bridge_IFC43.ifc",
+    "size_bytes": 1739554,
+    "sha256": "97e84cb93e07bfbedbc1bdc57aef161f4998e09accd77175dd0561af2ab4ffab",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "06_bSMART_Infra_Plumbing_IFC43.ifc",
+    "category": "BIM_IFC43_MEP",
+    "url": "https://raw.githubusercontent.com/buildingSMART/Sample-Test-Files/main/IFC%204.3.2.0%20%28IFC%204.3%20ADD2%29/Simple-Scene/Infra-Plumbing.ifc",
+    "source_repo": "https://github.com/buildingSMART/Sample-Test-Files",
+    "notes": "Official buildingSMART IFC4.3 ADD2 plumbing utility pipework model",
+    "local_path": "benchmarks/corpus/real_world/06_bSMART_Infra_Plumbing_IFC43.ifc",
+    "size_bytes": 350835,
+    "sha256": "a6ac7a0f4c80c91f04a1a66b73899be064f9c3992b2e886c92f0e3145c0ca50f",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "07_bSMART_Fed_Building_Arch_IFC4.ifc",
+    "category": "BIM_IFC4_FEDERATED",
+    "url": "https://raw.githubusercontent.com/buildingSMART/Sample-Test-Files/main/IFC%204.0.2.1%20%28IFC%204%20ADD2%20TC1%29/Simple-Scene/Building-Architecture.ifc",
+    "source_repo": "https://github.com/buildingSMART/Sample-Test-Files",
+    "notes": "Official buildingSMART federated discipline 1/3: Building Architecture (IFC4)",
+    "local_path": "benchmarks/corpus/real_world/07_bSMART_Fed_Building_Arch_IFC4.ifc",
+    "size_bytes": 142325,
+    "sha256": "8790a1e193e82b8e7e7f337ec2633cd40f2120590317a1443503a25b079e2e80",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "08_bSMART_Fed_Building_Str_IFC4.ifc",
+    "category": "BIM_IFC4_FEDERATED",
+    "url": "https://raw.githubusercontent.com/buildingSMART/Sample-Test-Files/main/IFC%204.0.2.1%20%28IFC%204%20ADD2%20TC1%29/Simple-Scene/Building-Structural.ifc",
+    "source_repo": "https://github.com/buildingSMART/Sample-Test-Files",
+    "notes": "Official buildingSMART federated discipline 2/3: Building Structural (IFC4)",
+    "local_path": "benchmarks/corpus/real_world/08_bSMART_Fed_Building_Str_IFC4.ifc",
+    "size_bytes": 185185,
+    "sha256": "903b5a005901397aa2b235daf6a60f46c099eae286cb01c815abf0a341707432",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "09_bSMART_Fed_Building_Hvac_IFC4.ifc",
+    "category": "BIM_IFC4_FEDERATED",
+    "url": "https://raw.githubusercontent.com/buildingSMART/Sample-Test-Files/main/IFC%204.0.2.1%20%28IFC%204%20ADD2%20TC1%29/Simple-Scene/Building-Hvac.ifc",
+    "source_repo": "https://github.com/buildingSMART/Sample-Test-Files",
+    "notes": "Official buildingSMART federated discipline 3/3: Building HVAC MEP (IFC4)",
+    "local_path": "benchmarks/corpus/real_world/09_bSMART_Fed_Building_Hvac_IFC4.ifc",
+    "size_bytes": 111375,
+    "sha256": "2c17ecad2b0fbd3335420ee42ba48963b5a395294e86bcdcfc786ee559f9a344",
+    "magic_header": "ISO-10303-21; HEADER"
+  },
+  {
+    "local_name": "10_Commercial_Office_Master_Plan_Schedules.dwg",
+    "category": "CAD_DWG_HEAVY_ARCH",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/architectural/Floor-Plan-Master-Schedule-Legend.dwg",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "notes": "Heavy 21 MB commercial office architectural master floor plan + opening schedules + legend",
+    "local_path": "benchmarks/corpus/real_world/10_Commercial_Office_Master_Plan_Schedules.dwg",
+    "size_bytes": 21804009,
+    "sha256": "6ef4e90e3211c2b4da01589d6943f55dad775039fc7badacffba6a78f4d1ab55",
+    "magic_header": "AC1032\u0000\u0000\u0000\u0000\u0000\u0000\u0003\u00c0\u0001\u0000\u0000!\u0000\u001e"
+  },
+  {
+    "local_name": "11_Commercial_MEP_Gas_Distribution_Plan.dwg",
+    "category": "CAD_DWG_HEAVY_MEP",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/mep/Gas-Supply-Distribution-Plan.dwg",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "notes": "Heavy 19.5 MB commercial MEP gas & utility piping distribution layout",
+    "local_path": "benchmarks/corpus/real_world/11_Commercial_MEP_Gas_Distribution_Plan.dwg",
+    "size_bytes": 19936066,
+    "sha256": "964211a686e14a6c2017e9e6647e628c658f3770cf06d4c2b02ca92c093a111b",
+    "magic_header": "AC1032\u0000\u0000\u0000\u0000\u0000\u0000\u0003\u00c0\u0001\u0000\u0000!\u0000\u001e"
+  },
+  {
+    "local_name": "12_Commercial_Cross_Sections_AB.dwg",
+    "category": "CAD_DWG_SECTION",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/architectural/Cross-Sections-A-B.dwg",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "notes": "4 MB architectural/structural longitudinal & transversal cross-sections",
+    "local_path": "benchmarks/corpus/real_world/12_Commercial_Cross_Sections_AB.dwg",
+    "size_bytes": 4084925,
+    "sha256": "4ddcf6cb851182bb5558d8d702f8a36f3c3aa778c48ee36e2e554d8428721e8e",
+    "magic_header": "AC1032\u0000\u0000\u0000\u0000\u0000\u0000\u0003\u00c0\u0001\u0000\u0000!\u0000\u001e"
+  },
+  {
+    "local_name": "13_Commercial_Front_Elevation.dwg",
+    "category": "CAD_DWG_ELEVATION",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/architectural/Front-Elevation.dwg",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "notes": "3.7 MB commercial building front facade elevation sheet",
+    "local_path": "benchmarks/corpus/real_world/13_Commercial_Front_Elevation.dwg",
+    "size_bytes": 3800177,
+    "sha256": "9941032e2b575c6f905ecf74c0e5270eb44f64406f1126ece015e6804bf61b49",
+    "magic_header": "AC1032\u0000\u0000\u0000\u0000\u0000\u0000\u0003\u00c0\u0001\u0000\u0000!\u0000\u001e"
+  },
+  {
+    "local_name": "14_Lab07_Architectural_Working_Plan.dwg",
+    "category": "CAD_DWG_ARCH_WORKING",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/coursework-labs/Lab-07-Architectural-Plan-Layout.dwg",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "notes": "Architectural working floor plan with rooms, walls, and window schedule",
+    "local_path": "benchmarks/corpus/real_world/14_Lab07_Architectural_Working_Plan.dwg",
+    "size_bytes": 130228,
+    "sha256": "06d5abaead9e123e0f91e527370b7a7a89e238611d7325e5f75233000a215e51",
+    "magic_header": "AC1027\u0000\u0000\u0000\u0000\u0000\b\u0003\u00c0\u0001\u0000\u0000\u001f\b\u001e"
+  },
+  {
+    "local_name": "15_Lab06_Multi_Views_Canvas.dwg",
+    "category": "CAD_DWG_MULTIVIEW",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/coursework-labs/Lab-06-Multi-Views.dwg",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "notes": "Multi-view orthographic projections drawn inside a single Model Space",
+    "local_path": "benchmarks/corpus/real_world/15_Lab06_Multi_Views_Canvas.dwg",
+    "size_bytes": 68567,
+    "sha256": "3756329f8604592408be83852d46895a5ae1b2f74367a05016c60bfb5d1590ae",
+    "magic_header": "AC1027\u0000\u0000\u0000\u0000\u0000\b\u0003\u00c0\u0001\u0000\u0000\u001f\b\u001e"
+  },
+  {
+    "local_name": "16_Lab01_Structural_Foundation_Footings.dwg",
+    "category": "CAD_DWG_STRUCTURAL",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/coursework-labs/Lab-01-Foundation-Drafting-Task1.dwg",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "notes": "Structural isolated footings & reinforcement drafting",
+    "local_path": "benchmarks/corpus/real_world/16_Lab01_Structural_Foundation_Footings.dwg",
+    "size_bytes": 59736,
+    "sha256": "874e7e7685c962b21411d07ed687bdfb0d434eb210c55ac486f1a12af97f413a",
+    "magic_header": "AC1032\u0000\u0000\u0000\u0000\u0000\u0000\u0003\u00c0\u0001\u0000\u0000!\u0000\u001e"
+  },
+  {
+    "local_name": "17_Residential_House_2D_3D_Solids.dwg",
+    "category": "CAD_DWG_3DSOLIDS",
+    "url": "https://raw.githubusercontent.com/ArmansHub/CSE200-Autocad-MiniProject/main/house.auto.dwg",
+    "source_repo": "https://github.com/ArmansHub/CSE200-Autocad-MiniProject",
+    "notes": "Residential house combining 2D floor plan drafting and 3D CAD solids",
+    "local_path": "benchmarks/corpus/real_world/17_Residential_House_2D_3D_Solids.dwg",
+    "size_bytes": 683744,
+    "sha256": "53c4f6dbf16bae7d48fd7b3a52be9a60577330f39f8b3fe6bb414e029efada48",
+    "magic_header": "AC1021\u0000\u0000\u0000\u0000\u00002\u0003 \u0000\u0000!\u00ff\u001e\u0000"
+  },
+  {
+    "local_name": "18_CCWI_MultiLayer_Floorplan.dxf",
+    "category": "CAD_DXF_ARCH",
+    "url": "https://raw.githubusercontent.com/CCWI/building-plan-viewer/main/docs/floorplan.dxf",
+    "source_repo": "https://github.com/CCWI/building-plan-viewer",
+    "notes": "968 KB native multi-layer architectural building floor plan DXF",
+    "local_path": "benchmarks/corpus/real_world/18_CCWI_MultiLayer_Floorplan.dxf",
+    "size_bytes": 991043,
+    "sha256": "609471ab3c06b66111508aebc202edfa9e1b146715545bf81c8664c399afadb4",
+    "magic_header": "  0 SECTION   2 HEAD"
+  },
+  {
+    "local_name": "19_Legacy_Door_Assembly_Heavy.dxf",
+    "category": "CAD_DXF_LEGACY_DENSE",
+    "url": "https://raw.githubusercontent.com/mhintz1980/cad-migration-tool/main/test_data/samples/old/legacy_door_01.dxf",
+    "source_repo": "https://github.com/mhintz1980/cad-migration-tool",
+    "notes": "1.26 MB dense legacy-standard CAD assembly DXF with blocks, dimensions, and legacy layers",
+    "local_path": "benchmarks/corpus/real_world/19_Legacy_Door_Assembly_Heavy.dxf",
+    "size_bytes": 1288471,
+    "sha256": "4e4eddfd2408a9e06a5e71b14cf43c025e8f559f3e759b00da92ca2e07648134",
+    "magic_header": "  0 SECTION   2 HEAD"
+  }
+]

@@ -1,0 +1,170 @@
+"""JSON-first CLI entrypoint for the Deterministic QTO Engine."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Sequence
+
+from .adapters import DXFAdapter, create_adapter
+from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
+from .excel_renderer import render_single_sheet_qto_excel
+from .models import EITLGateError
+from .visualizer import render_layer_disambiguation
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    adapter = create_adapter(args.files, cache_dir=Path(args.cache_dir) if args.cache_dir else None)
+    inspection = adapter.inspect()
+    payload = inspection.to_dict()
+    payload["inspection_sha256"] = compute_inspection_hash(payload)
+
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    if args.out:
+        out_p = Path(args.out).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(text, encoding="utf-8")
+        print(json.dumps({
+            "status": "OK",
+            "inspection_id": inspection.inspection_id,
+            "source_format": inspection.source_format,
+            "source_sha256": inspection.source_sha256,
+            "inspection_sha256": payload["inspection_sha256"],
+            "total_entities": inspection.total_entities,
+            "layers_or_classes_count": len(inspection.layers_or_classes),
+            "defects_count": len(inspection.defects),
+            "views_count": len(inspection.views),
+            "inspection_json": str(out_p),
+        }, ensure_ascii=False, indent=2))
+    else:
+        print(text)
+    return 0
+
+
+def _cmd_disambiguate(args: argparse.Namespace) -> int:
+    adapter = create_adapter([args.file], cache_dir=Path(args.cache_dir) if args.cache_dir else None)
+    if not isinstance(adapter, DXFAdapter):
+        print(json.dumps({"status": "ERROR", "message": "Layer visual disambiguation applies to DWG/DXF files."}))
+        return 1
+    out_dir = Path(args.out_dir).resolve()
+    results = []
+    for lyr in args.layer:
+        res = render_layer_disambiguation(adapter, target_layer=lyr, out_dir=out_dir)
+        results.append(res)
+    print(json.dumps({"status": "OK", "renders": results}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
+    mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
+    src_paths = [Path(p) for p in args.files] if args.files else None
+    try:
+        res = validate_mapping_contract(insp, mapping, actual_source_paths=src_paths)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    except EITLGateError as gate_err:
+        print(json.dumps(gate_err.to_dict(), ensure_ascii=False, indent=2))
+        return 2
+
+
+def _cmd_calculate(args: argparse.Namespace) -> int:
+    insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
+    mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    proofs_dir = out_dir / "proofs"
+
+    try:
+        qto_res = run_calculation(
+            source_paths=args.files,
+            inspection_dict=insp,
+            mapping=mapping,
+            proofs_dir=proofs_dir,
+            cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+        )
+    except EITLGateError as gate_err:
+        print(json.dumps(gate_err.to_dict(), ensure_ascii=False, indent=2))
+        return 2
+
+    qto_json_path = out_dir / "qto_result.json"
+    qto_json_path.write_text(json.dumps(qto_res.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    sheet_spec = None
+    if args.sheet_spec:
+        sheet_spec = json.loads(Path(args.sheet_spec).read_text(encoding="utf-8"))
+    elif isinstance(mapping.get("sheet_spec"), dict):
+        sheet_spec = mapping["sheet_spec"]
+
+    excel_out = Path(args.excel_out).resolve() if args.excel_out else (out_dir / "QTO_Takeoff.xlsx")
+    excel_info = render_single_sheet_qto_excel(
+        result=qto_res,
+        out_xlsx_path=excel_out,
+        sheet_spec=sheet_spec,
+        proofs_dir=proofs_dir,
+    )
+
+    print(json.dumps({
+        "status": "OK",
+        "calculation_id": qto_res.calculation_id,
+        "mom_standard": qto_res.mom_standard,
+        "approval_mode": qto_res.approval_mode,
+        "groups_count": len(qto_res.groups),
+        "ledger_rows_count": len(qto_res.ledger_rows),
+        "quarantined_defects_count": len(qto_res.quarantined_defects),
+        "qto_result_json": str(qto_json_path),
+        "excel": excel_info,
+    }, ensure_ascii=False, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="openqto", description="OpenQTO — Deterministic CAD (DWG/DXF) & OpenBIM (IFC) Quantity Take-Off Engine")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    p_insp = sub.add_parser("inspect", help="Inspect DWG/DXF or IFC file(s) and emit canonical JSON + defect report")
+    p_insp.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, or .ifc file(s)")
+    p_insp.add_argument("-o", "--out", help="Output path for canonical inspection JSON")
+    p_insp.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
+    p_insp.set_defaults(func=_cmd_inspect)
+
+    p_dis = sub.add_parser("disambiguate", help="Render high-contrast overview + zoom PNGs for ambiguous CAD layer(s)")
+    p_dis.add_argument("file", help="Path to .dwg or .dxf file")
+    p_dis.add_argument("-l", "--layer", action="append", required=True, help="Target layer name (repeatable)")
+    p_dis.add_argument("-d", "--out-dir", required=True, help="Output directory for PNG renders")
+    p_dis.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
+    p_dis.set_defaults(func=_cmd_disambiguate)
+
+    p_val = sub.add_parser("validate", help="Validate mapping.json against the Hard Engine Lock Gate")
+    p_val.add_argument("--inspection", required=True, help="Path to inspection.json")
+    p_val.add_argument("--mapping", required=True, help="Path to mapping.json")
+    p_val.add_argument("--files", nargs="*", help="Optional live source file(s) to verify SHA-256")
+    p_val.set_defaults(func=_cmd_validate)
+
+    p_calc = sub.add_parser("calculate", help="Run locked deterministic QTO calculation and generate Single-Sheet Excel")
+    p_calc.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, or .ifc file(s)")
+    p_calc.add_argument("--inspection", required=True, help="Path to inspection.json")
+    p_calc.add_argument("--mapping", required=True, help="Path to approved mapping.json")
+    p_calc.add_argument("--out-dir", required=True, help="Output directory for QTO JSON, visual proofs, and Excel")
+    p_calc.add_argument("--sheet-spec", help="Optional AI-authored DynamicSheetSpec JSON for custom Excel columns/header")
+    p_calc.add_argument("--excel-out", help="Optional custom output path for the single-sheet .xlsx file")
+    p_calc.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
+    p_calc.set_defaults(func=_cmd_calculate)
+
+    return p
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except Exception as exc:
+        print(json.dumps({"status": "ERROR", "error": type(exc).__name__, "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
