@@ -1,7 +1,21 @@
-"""Unified CAD (DWG/DXF) and BIM (IFC) adapters."""
+"""Unified CAD (DWG/DXF) and BIM (IFC) adapters with lazy format loading."""
 
-from .base import compute_sha256, create_adapter
-from .dxf_adapter import DXFAdapter
-from .ifc_adapter import IFCAdapter
+from __future__ import annotations
 
-__all__ = ["DXFAdapter", "IFCAdapter", "compute_sha256", "create_adapter"]
+from typing import Any
+
+from .base import BaseQTOAdapter, compute_sha256, create_adapter
+
+__all__ = ["BaseQTOAdapter", "DXFAdapter", "IFCAdapter", "compute_sha256", "create_adapter"]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "DXFAdapter":
+        from .dxf_adapter import DXFAdapter
+
+        return DXFAdapter
+    if name == "IFCAdapter":
+        from .ifc_adapter import IFCAdapter
+
+        return IFCAdapter
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

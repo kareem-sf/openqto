@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .adapters import DXFAdapter, create_adapter
+from .adapters import create_adapter
 from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
 from .excel_renderer import render_single_sheet_qto_excel
 from .models import EITLGateError
@@ -45,7 +45,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_disambiguate(args: argparse.Namespace) -> int:
     adapter = create_adapter([args.file], cache_dir=Path(args.cache_dir) if args.cache_dir else None)
-    if not isinstance(adapter, DXFAdapter):
+    if adapter.__class__.__name__ != "DXFAdapter":
         print(json.dumps({"status": "ERROR", "message": "Layer visual disambiguation applies to DWG/DXF files."}))
         return 1
     out_dir = Path(args.out_dir).resolve()

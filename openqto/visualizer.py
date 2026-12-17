@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from pathlib import Path
-from typing import Any, Sequence
+from typing import TYPE_CHECKING, Any, Sequence
 
 import matplotlib
 matplotlib.use("Agg")
@@ -15,8 +15,9 @@ from matplotlib.collections import LineCollection
 from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon, box
 from shapely.strtree import STRtree
 
-from .adapters.dxf_adapter import DXFAdapter
-from .adapters.ifc_adapter import ExtractedIFCElement
+if TYPE_CHECKING:
+    from .adapters.dxf_adapter import DXFAdapter
+    from .adapters.ifc_adapter import ExtractedIFCElement
 from .geometry_ops import ExtractedGeomItem
 from .intelligence import DecodedTextEntity
 from .models import QTOEntityRow, QTOGroupSummary, VisualProofMode

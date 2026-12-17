@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build-release:
-    name: Build Wheel, Source Dist & Portable Bundle
+    name: Build Ready-to-Upload OpenQTO.zip & Python Package
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -21,20 +21,19 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Build Python wheel & sdist and run test suite
+      - name: Run verification tests & build package
         run: |
           python -m pip install --upgrade pip build pytest
-          python -m pip install -e .
+          python -m pip install -e ".[dev]"
           pytest
           python -m build
 
-      - name: Package cross-platform portable OpenQTO archive
+      - name: Build single-click OpenQTO.zip for ChatGPT / Claude / Gemini users
         run: |
           TAG="${GITHUB_REF_NAME}"
-          mkdir -p release_stage/openqto
-          cp -r openqto qto_engine scripts skills benchmarks tests pyproject.toml README.md LICENSE NOTICE TRADEMARKS.md AGENTS.md CLAUDE.md GEMINI.md .claude-plugin gemini-extension.json release_stage/openqto/
-          (cd release_stage && zip -r "../dist/OpenQTO_${TAG}_Portable.zip" openqto)
-          tar -C release_stage -czf "dist/OpenQTO_${TAG}_Portable.tar.gz" openqto
+          mkdir -p release_stage/OpenQTO
+          cp -r openqto skills pyproject.toml README.md README.ar.md LICENSE NOTICE TRADEMARKS.md AGENTS.md CLAUDE.md GEMINI.md .claude-plugin gemini-extension.json release_stage/OpenQTO/
+          (cd release_stage && zip -r "../dist/OpenQTO.zip" OpenQTO && zip -r "../dist/OpenQTO_${TAG}.zip" OpenQTO)
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

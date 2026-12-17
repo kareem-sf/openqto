@@ -1,12 +1,6 @@
 {
   "name": "openqto",
-  "version": "1.0.0",
-  "description": "OpenQTO \u2014 Deterministic 2D CAD (DWG/DXF) & 3D OpenBIM (IFC) Quantity Take-Off Engine & EITL Skill",
-  "contextFileName": "GEMINI.md",
-  "mcpServers": {
-    "openqto": {
-      "command": "openqto-mcp",
-      "args": []
-    }
-  }
+  "version": "0.0.1",
+  "description": "OpenQTO \u2014 Prompt-first CAD (DWG/DXF) & BIM (IFC) Quantity Take-Off for Engineers",
+  "contextFileName": "GEMINI.md"
 }
