@@ -1,6 +1,6 @@
 <div dir="rtl">
 
-# OpenQTO (`v0.0.1`)
+# <picture><source media="(prefers-color-scheme: dark)" srcset="assets/openqto-logo-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/openqto-logo.svg"><img alt="OpenQTO Logo" src="assets/openqto-logo.svg" width="36" height="36" valign="middle"></picture> OpenQTO (`v0.0.1`)
 
 **[English](README.md)** | **العربية**
 
