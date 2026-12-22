@@ -18,8 +18,8 @@ Consumer chat apps run Python inside an offline sandbox (they cannot install pac
 
 1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (do not unzip it).
 2. **Upload it once** in your AI app:
-   - **ChatGPT (Web / Desktop):** Sidebar → **Plugins** → **Skills** tab → **Add** → **Upload from your computer** → select `openqto-skill.zip`.
-   - **Claude (Web / Desktop, all plans including Free):** Make sure **Settings → Capabilities → Code execution** is ON → **Customize** → **Skills** → **+** → **Upload a skill** → select `openqto-skill.zip`.
+   - **ChatGPT (Web / Desktop — Plus, Pro, Team, or Enterprise recommended):** Sidebar → **Plugins** → **Skills** tab → **Add** → **Upload from your computer** → select `openqto-skill.zip`. *(Note: The **ChatGPT Free plan** may stop mid-run with `"I can't do more advanced data analysis right now"` due to OpenAI's daily Code Interpreter analysis quota.)*
+   - **Claude (Web / Desktop — all plans including Free):** Make sure **Settings → Capabilities → Code execution** is ON → **Customize** → **Skills** → **+** → **Upload a skill** → select `openqto-skill.zip`. *(Verified completing the full take-off and delivering `QTO_Package.zip` on the **Claude Free plan**.)*
    - **Gemini (Web / Enterprise):** **Skills** → **+** → **Upload skill** → select `openqto-skill.zip`.
    - *(Tip: If your account does not show a Skills tab yet, upload `openqto-skill.zip` once into a **ChatGPT Project** or **Claude Project** as a Project File.)*
 3. **Start taking off with plain prompts:** Attach any **`.dwg`**, **`.dxf`**, or **`.ifc`** drawing and write:
@@ -43,11 +43,12 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 
 ## Platform & Format Matrix
 
-| Platform | Setup | `.dxf` | `.dwg` | `.ifc` (Revit / BIM) |
+| Platform | Setup & Plan Notes | `.dxf` | `.dwg` | `.ifc` (Revit / BIM) |
 |---|---|---|---|---|
-| **ChatGPT / Claude** (Web & Desktop) | Upload `openqto-skill.zip` once | Full offline engine | Automatic (`cadkit-wasm` built-in) | Full counts, dimensions & `Qto_*` *(tip: enable `Export base quantities` in Revit for 3D volumes)* |
+| **Claude** (Web & Desktop) | Upload `openqto-skill.zip` once *(works end-to-end on **Free**, Pro, Max & Team)* | Full offline engine | Automatic (`cadkit-wasm` built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` *(tip: enable `Export base quantities` in Revit for 3D volumes)* |
+| **ChatGPT** (Web & Desktop) | Upload `openqto-skill.zip` once *(**Plus / Pro / Team** recommended; Free plan may hit daily data-analysis limit mid-run)* | Full offline engine | Automatic (`cadkit-wasm` built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` |
 | **Gemini** (Web & Apps) | Upload `openqto-skill.zip` once | Full offline engine | Automatic if Node.js available, otherwise 1-line `Save As DXF` prompt | Full counts, dimensions & `Qto_*` |
-| **Cursor / Antigravity / Claude Code / Codex / Gemini CLI** | One prompt (no `git` or PyPI needed) | Full local engine | Automatic (`pycadkit` / ODA built-in) | Full 3D BRep mesh (`ifcopenshell`) + lightweight fallback |
+| **Cursor / Antigravity / Claude Code / Codex / Gemini CLI** | One prompt (no `git` or PyPI needed) | Full local engine | Automatic (`pycadkit` / ODA built-in + entity-loss audit) | Full 3D BRep mesh (`ifcopenshell`) + lightweight fallback |
 
 ---
 
@@ -67,7 +68,7 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
   - Classic Technical Office style: plain white cells, pure black text, light-grey header row, collapsible `[+/-]` item groups, **live Excel formulas** (`=ROUND` and `=SUBTOTAL`), and tight dynamic row heights with zero cut-off text.
   - Pure physical QTO (`m`, `m²`, `m³`, `No.`), free of commercial BOQ pricing clutter or unrequested waste percentages.
   - Delivered as a portable `QTO_Package.zip` (`QTO_Takeoff.xlsx` + `proofs/` with working relative hyperlinks) plus key visual proof images shown directly in chat.
-- **Built-In Drafting Safeguards:** Automatically handles double-line walls without counting twice, curved arches, dynamic blocks, 3D BIM door/window void deductions, scale (`DIMLFAC`) traps, duplicate overlapping lines, and corrupted Arabic AutoCAD text.
+- **Built-In Drafting & Conversion Safeguards:** Automatically handles double-line walls without counting twice, full-perimeter wall & healed-polygon visual proofs, curved arches, dynamic blocks, 3D BIM door/window void deductions, scale (`DIMLFAC`) traps, duplicate overlapping lines, corrupted Arabic AutoCAD text, and pre/post `.dwg` conversion entity-loss auditing (`DWG_CONVERSION_ENTITY_LOSS` — reporting any unsupported DWG objects such as `3DSOLID`, `REGION`, `ACAD_TABLE`, `MULTILEADER`, `MLINE`, or `WIPEOUT` in one plain line so nothing is ever dropped silently).
 
 <details>
 <summary>For AI Assistants & Maintainers</summary>

@@ -387,9 +387,23 @@ def _calculate_dxf(
                 scheduled_openings.append((br.geom, bname, w_m, h_m, br.handle))
 
     quarantined: list[DefectItem] = []
+    for raw_def in inspection_dict.get("defects", []):
+        if isinstance(raw_def, dict) and raw_def.get("code") == "DWG_CONVERSION_ENTITY_LOSS":
+            quarantined.append(
+                DefectItem(
+                    code="DWG_CONVERSION_ENTITY_LOSS",
+                    severity="HIGH",
+                    category=str(raw_def.get("category") or "CONVERSION"),
+                    message=str(raw_def.get("message") or ""),
+                    layer_or_class=str(raw_def.get("layer_or_class") or ""),
+                    entity_ids=list(raw_def.get("entity_ids") or []),
+                    metrics=dict(raw_def.get("metrics") or {}),
+                )
+            )
     ledger_rows: list[QTOEntityRow] = []
     groups: list[QTOGroupSummary] = []
     deducted_geoms_by_group: dict[str, list[Any]] = defaultdict(list)
+    measured_geoms_by_group: dict[str, list[Any]] = defaultdict(list)
     consumed_opening_handles: set[str] = set()
 
     collinear_tol_raw = max(1e-4, 0.001 / unit_scale)
@@ -436,6 +450,8 @@ def _calculate_dxf(
                 if target_blocks and bname not in target_blocks:
                     continue
                 raw_b = list(br.geom.bounds) if br.geom else [0.0, 0.0, 0.0, 0.0]
+                if br.geom is not None:
+                    measured_geoms_by_group[group_key].append(br.geom)
                 group_rows.append(
                     QTOEntityRow(
                         row_id=f"R{row_seq:04d}",
@@ -488,6 +504,7 @@ def _calculate_dxf(
                         len_m = round(seg.length * unit_scale, 4)
                         if len_m <= 1e-5:
                             continue
+                        measured_geoms_by_group[group_key].append(seg)
                         raw_b = list(seg.bounds)
                         group_rows.append(
                             QTOEntityRow(
@@ -522,6 +539,8 @@ def _calculate_dxf(
                         len_m = round(it.raw_length * unit_scale, 4)
                         if len_m <= 1e-5:
                             continue
+                        if it.geom is not None:
+                            measured_geoms_by_group[group_key].append(it.geom)
                         raw_b = list(it.geom.bounds) if it.geom else [0.0] * 4
                         group_rows.append(
                             QTOEntityRow(
@@ -559,6 +578,8 @@ def _calculate_dxf(
                 base_segs = ov.merged_segments if dedup_overlaps else [
                     LineString(it.geom.coords) for it in line_candidates if isinstance(it.geom, LineString)
                 ]
+                wall_geoms = list(base_segs) if base_segs else [it.geom for it in line_candidates if it.geom is not None]
+                measured_geoms_by_group[group_key].extend(wall_geoms)
 
                 if use_pairing:
                     pw = compute_paired_wall_centerlines(
@@ -749,6 +770,8 @@ def _calculate_dxf(
                 perim_m = round(it.raw_length * unit_scale, 4)
                 if area_m2 <= 1e-6:
                     continue
+                if it.geom is not None:
+                    measured_geoms_by_group[group_key].append(it.geom)
                 gross_q = round(area_m2 * h_m, 4) if is_vol else area_m2
                 raw_b = list(it.geom.bounds) if it.geom else [0.0] * 4
                 group_rows.append(
@@ -811,6 +834,7 @@ def _calculate_dxf(
             out_dir=proofs_dir,
             proof_mode=proof_mode,
             deducted_geoms_by_group=deducted_geoms_by_group,
+            measured_geoms_by_group=measured_geoms_by_group,
         )
 
     return QTOResult(

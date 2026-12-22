@@ -1,16 +1,19 @@
-"""Cross-platform local DWG -> DXF converter chain (ODA -> LibreDWG dwg2dxf) with streaming DXF sanitizer."""
+"""Cross-platform local DWG -> DXF converter chain (ODA -> pycadkit -> cadkit-wasm -> LibreDWG) with entity-loss audit."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import platform
 import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 INT_GROUP_CODES = (
     set(range(60, 80))
@@ -40,6 +43,24 @@ SKIP_NON_GEOM_OBJECTS = {
     b"RAPIDRTRENDERSETTINGS",
     b"SUN",
 }
+_DXF_CHILD_SUBRECORDS = {"VERTEX", "ATTRIB", "SEQEND", "BLOCK", "ENDBLK"}
+_SIMPLE_CADKIT_KIND_TO_DXF = {
+    "point": "POINT",
+    "line": "LINE",
+    "circle": "CIRCLE",
+    "arc": "ARC",
+    "ellipse": "ELLIPSE",
+    "spline": "SPLINE",
+    "text": "TEXT",
+    "m_text": "MTEXT",
+    "insert": "INSERT",
+    "hatch": "HATCH",
+    "dimension": "DIMENSION",
+    "polygon": "HATCH",
+    "leader": "LEADER",
+    "image": "IMAGE",
+    "viewport": "VIEWPORT",
+}
 
 
 @dataclass
@@ -49,6 +70,214 @@ class ConversionResult:
     elapsed_sec: float
     warnings: list[str]
     is_temporary: bool
+    pre_entity_counts: dict[str, int] = field(default_factory=dict)
+    post_entity_counts: dict[str, int] = field(default_factory=dict)
+    dropped_entities: dict[str, int] = field(default_factory=dict)
+    dropped_block_entities: dict[str, int] = field(default_factory=dict)
+
+
+def _map_cadkit_entity_to_dxftypes(ent: dict[str, Any]) -> list[str]:
+    """Maps a parsed cadkit DWG entity record to its canonical DXF entity type name(s)."""
+    kind = ent.get("kind") or {}
+    ktype = str(kind.get("type") or "")
+    props = ent.get("props") or {}
+
+    if ktype == "group":
+        out: list[str] = []
+        for child in kind.get("children") or []:
+            if isinstance(child, dict):
+                out.extend(_map_cadkit_entity_to_dxftypes(child))
+        return out
+
+    if ktype == "unknown":
+        tname = str(kind.get("type_name") or "UNKNOWN")
+        for pfx in ("dwg.", "dxf.", "dgn."):
+            if tname.lower().startswith(pfx):
+                tname = tname[len(pfx):]
+                break
+        return [tname.upper()]
+
+    if ktype == "polyline":
+        if (
+            props.get("dwg.polyline_3d")
+            or props.get("dwg.polyline_2d")
+            or props.get("dxf.polyline_3d")
+            or props.get("dxf.polyline_2d")
+        ):
+            return ["POLYLINE"]
+        return ["LWPOLYLINE"]
+
+    if ktype == "mesh":
+        if (
+            props.get("dwg.polyface")
+            or props.get("dwg.polygon_mesh")
+            or props.get("dxf.polyface")
+            or props.get("dxf.polygon_mesh")
+        ):
+            return ["POLYLINE"]
+        return ["MESH"]
+
+    if ktype == "face":
+        ft = props.get("dwg.face_type") or props.get("dxf.face_type")
+        if ft:
+            return [str(ft).upper()]
+        return ["SOLID" if kind.get("filled") else "3DFACE"]
+
+    return [_SIMPLE_CADKIT_KIND_TO_DXF.get(ktype, ktype.upper() or "UNKNOWN")]
+
+
+def _extract_cadkit_pre_counts(doc: Any) -> tuple[dict[str, int], dict[str, int]]:
+    """Counts Model Space and non-anonymous Block entities by DXF type from a pycadkit Document."""
+    msp_counts: Counter[str] = Counter()
+    blk_counts: Counter[str] = Counter()
+    try:
+        models = list(getattr(doc, "models", []) or [])
+        design_models = [m for m in models if isinstance(m, dict) and m.get("kind") == "model"]
+        target_models = design_models[:1] if design_models else models[:1]
+        for m in target_models:
+            if not isinstance(m, dict):
+                continue
+            for ent in m.get("entities") or []:
+                if isinstance(ent, dict):
+                    for dt in _map_cadkit_entity_to_dxftypes(ent):
+                        msp_counts[dt] += 1
+
+        for blk in list(getattr(doc, "blocks", []) or []):
+            if not isinstance(blk, dict):
+                continue
+            bname = str(blk.get("name") or "")
+            if not bname or bname.startswith("*"):
+                continue
+            for ent in blk.get("entities") or []:
+                if isinstance(ent, dict):
+                    for dt in _map_cadkit_entity_to_dxftypes(ent):
+                        blk_counts[dt] += 1
+    except Exception:
+        pass
+    return dict(msp_counts), dict(blk_counts)
+
+
+def count_dxf_entities(dxf_path: Path) -> tuple[dict[str, int], dict[str, int]]:
+    """Streaming O(1)-RAM ASCII DXF counter returning (modelspace_entity_counts, non_anon_block_entity_counts)."""
+    msp_counts: Counter[str] = Counter()
+    blk_counts: Counter[str] = Counter()
+    in_entities = False
+    in_blocks = False
+    prev_was_section = False
+    in_named_block = False
+    awaiting_block_name = False
+    cur_ent_type: str | None = None
+    cur_pspace = 0
+
+    with dxf_path.open("rb") as f:
+        while True:
+            c_line = f.readline()
+            if not c_line:
+                break
+            v_line = f.readline()
+            if not v_line:
+                break
+
+            c_strip = c_line.strip()
+            if not c_strip:
+                continue
+            try:
+                code = int(c_strip)
+            except ValueError:
+                continue
+
+            val = v_line.strip().decode("latin-1", errors="replace")
+
+            if code == 0:
+                if in_entities and cur_ent_type and cur_pspace != 1 and cur_ent_type not in _DXF_CHILD_SUBRECORDS:
+                    msp_counts[cur_ent_type] += 1
+                cur_ent_type = None
+                cur_pspace = 0
+
+                if val == "SECTION":
+                    prev_was_section = True
+                elif val == "ENDSEC":
+                    in_entities = False
+                    in_blocks = False
+                    in_named_block = False
+                    awaiting_block_name = False
+                    prev_was_section = False
+                elif in_blocks:
+                    prev_was_section = False
+                    if val == "BLOCK":
+                        awaiting_block_name = True
+                        in_named_block = False
+                    elif val == "ENDBLK":
+                        awaiting_block_name = False
+                        in_named_block = False
+                    else:
+                        awaiting_block_name = False
+                        if in_named_block and val not in _DXF_CHILD_SUBRECORDS:
+                            blk_counts[val] += 1
+                elif in_entities:
+                    prev_was_section = False
+                    cur_ent_type = val
+                else:
+                    prev_was_section = False
+            elif code == 2 and prev_was_section:
+                prev_was_section = False
+                in_entities = val == "ENTITIES"
+                in_blocks = val == "BLOCKS"
+            elif code == 2 and in_blocks and awaiting_block_name:
+                awaiting_block_name = False
+                in_named_block = bool(val) and not val.startswith("*")
+            elif in_entities and code == 67:
+                try:
+                    cur_pspace = int(val)
+                except ValueError:
+                    pass
+
+    return dict(msp_counts), dict(blk_counts)
+
+
+def compute_dropped_entities(pre_counts: dict[str, int], post_counts: dict[str, int]) -> dict[str, int]:
+    """Computes dropped entity counts per DXF type ordered deterministically by (-count, type)."""
+    if not pre_counts:
+        return {}
+    diffs: list[tuple[str, int]] = []
+    for etype, pre_cnt in pre_counts.items():
+        lost = int(pre_cnt) - int(post_counts.get(etype, 0))
+        if lost > 0:
+            diffs.append((etype, lost))
+    diffs.sort(key=lambda kv: (-kv[1], kv[0]))
+    return dict(diffs)
+
+
+def format_dropped_entities_summary(dropped: dict[str, int]) -> str:
+    """Formats dropped entity counts as 'TYPE1 xN, TYPE2 xM' sorted by (-count, type)."""
+    ordered = sorted(dropped.items(), key=lambda kv: (-int(kv[1]), kv[0]))
+    return ", ".join(f"{et} x{cnt}" for et, cnt in ordered if cnt > 0)
+
+
+def build_entity_loss_message(
+    converter_used: str,
+    pre_counts: dict[str, int],
+    post_counts: dict[str, int],
+    dropped_msp: dict[str, int],
+    dropped_blk: dict[str, int] | None = None,
+) -> str:
+    """Builds a concise one-line engineering summary of all entity types lost during DWG -> DXF conversion."""
+    clean_conv = converter_used.replace("cached_sanitized_dxf:", "")
+    parts: list[str] = []
+    if dropped_msp:
+        pre_total = sum(pre_counts.values())
+        post_total = sum(post_counts.values())
+        lost_total = sum(dropped_msp.values())
+        parts.append(
+            f"DWG conversion ({clean_conv}) dropped {lost_total} of {pre_total} Model Space entities "
+            f"({post_total} kept) — Dropped: {format_dropped_entities_summary(dropped_msp)}."
+        )
+    if dropped_blk:
+        blk_lost = sum(dropped_blk.values())
+        prefix = "Also dropped" if parts else f"DWG conversion ({clean_conv}) dropped"
+        parts.append(f"{prefix} {blk_lost} block definition entities — Dropped: {format_dropped_entities_summary(dropped_blk)}.")
+    parts.append("Save as .dxf from AutoCAD if any dropped items carry takeoff quantities.")
+    return " ".join(parts)
 
 
 def sanitize_libredwg_dxf_inplace(raw_dxf: Path, clean_dxf: Path) -> int:
@@ -189,32 +418,41 @@ def _find_libredwg() -> tuple[str | None, dict[str, str]]:
     return None, env
 
 
-def _convert_via_pycadkit(src: Path, target_dxf: Path) -> tuple[bool, list[str]]:
+def _convert_via_pycadkit(
+    src: Path,
+    target_dxf: Path,
+) -> tuple[bool, list[str], dict[str, int], dict[str, int]]:
     """Converts DWG -> ASCII DXF directly in Python using pycadkit (MIT/Apache-2.0, zero external binaries)."""
     try:
         import cadkit  # type: ignore[import-not-found]
     except ImportError:
-        return False, []
+        return False, [], {}, {}
 
     try:
         doc = cadkit.read(str(src))
+        pre_msp, pre_blk = _extract_cadkit_pre_counts(doc)
         if hasattr(doc, "to_dxf_bytes"):
             raw_bytes = bytes(doc.to_dxf_bytes())
         else:
             raw_bytes = str(doc.to_dxf()).encode("utf-8")
         if len(raw_bytes) <= 128:
-            return False, ["pycadkit returned an empty DXF payload."]
+            return False, ["pycadkit returned an empty DXF payload."], {}, {}
         target_dxf.write_bytes(raw_bytes)
         warns: list[str] = []
         raw_warns = getattr(doc, "warnings", None)
         if callable(raw_warns):
             raw_warns = raw_warns()
-        if isinstance(raw_warns, (list, tuple)) and raw_warns:
-            warns.append(f"pycadkit reported {len(raw_warns)} DWG read warning(s) while converting to DXF.")
-        return True, warns
+        if isinstance(raw_warns, (list, tuple)):
+            non_entity_warns = [
+                w for w in raw_warns
+                if not (isinstance(w, dict) and w.get("code") == "dwg.unsupported_entity")
+            ]
+            if non_entity_warns:
+                warns.append(f"pycadkit reported {len(non_entity_warns)} DWG read warning(s) while converting to DXF.")
+        return True, warns, pre_msp, pre_blk
     except Exception as exc:
         target_dxf.unlink(missing_ok=True)
-        return False, [f"pycadkit DWG conversion skipped: {exc}"]
+        return False, [f"pycadkit DWG conversion skipped: {exc}"], {}, {}
 
 
 def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
@@ -234,6 +472,7 @@ def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
     pkg_dir = Path(__file__).resolve().parent
     candidates.extend([
         pkg_dir / "_cadkit_wasm" / "dwg2dxf.mjs",
+        pkg_dir.parent / "skills" / "openqto" / "scripts" / "dwg2dxf.mjs",
         pkg_dir.parent / "scripts" / "dwg2dxf.mjs",
         Path.cwd() / "scripts" / "dwg2dxf.mjs",
     ])
@@ -244,6 +483,67 @@ def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
         except OSError:
             continue
     return None
+
+
+def _probe_dwg_pre_counts(src: Path) -> tuple[dict[str, int], dict[str, int]]:
+    """Best-effort pre-conversion DWG entity count probe via pycadkit when external binary converters run."""
+    try:
+        import cadkit  # type: ignore[import-not-found]
+
+        doc = cadkit.read(str(src))
+        return _extract_cadkit_pre_counts(doc)
+    except Exception:
+        return {}, {}
+
+
+def _finalize_conversion_result(
+    target_dxf: Path,
+    target_meta: Path,
+    converter_used: str,
+    elapsed_sec: float,
+    warnings: list[str],
+    pre_msp: dict[str, int],
+    pre_blk: dict[str, int],
+) -> ConversionResult:
+    post_msp, post_blk = count_dxf_entities(target_dxf)
+    dropped_msp = compute_dropped_entities(pre_msp, post_msp)
+    dropped_blk = compute_dropped_entities(pre_blk, post_blk)
+
+    final_warnings = list(warnings)
+    if dropped_msp or dropped_blk:
+        final_warnings.append(
+            build_entity_loss_message(converter_used, pre_msp, post_msp, dropped_msp, dropped_blk)
+        )
+
+    try:
+        target_meta.write_text(
+            json.dumps(
+                {
+                    "converter_used": converter_used,
+                    "warnings": final_warnings,
+                    "pre_entity_counts": pre_msp,
+                    "post_entity_counts": post_msp,
+                    "dropped_entities": dropped_msp,
+                    "dropped_block_entities": dropped_blk,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+    return ConversionResult(
+        dxf_path=target_dxf,
+        converter_used=converter_used,
+        elapsed_sec=elapsed_sec,
+        warnings=final_warnings,
+        is_temporary=False,
+        pre_entity_counts=pre_msp,
+        post_entity_counts=post_msp,
+        dropped_entities=dropped_msp,
+        dropped_block_entities=dropped_blk,
+    )
 
 
 def _file_sha256(path: Path) -> str:
@@ -278,15 +578,25 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
     out_dir = cache_dir or (Path(tempfile.gettempdir()) / "qto_dwg_cache")
     out_dir.mkdir(parents=True, exist_ok=True)
     target_dxf = out_dir / f"{src.stem}_{sha}.dxf"
+    target_meta = out_dir / f"{src.stem}_{sha}.meta.json"
 
-    if target_dxf.exists() and target_dxf.stat().st_size > 128:
-        return ConversionResult(
-            dxf_path=target_dxf,
-            converter_used="cached_sanitized_dxf",
-            elapsed_sec=0.0,
-            warnings=[],
-            is_temporary=False,
-        )
+    if target_dxf.exists() and target_dxf.stat().st_size > 128 and target_meta.exists():
+        try:
+            meta = json.loads(target_meta.read_text(encoding="utf-8"))
+            orig_conv = str(meta.get("converter_used") or "cached")
+            return ConversionResult(
+                dxf_path=target_dxf,
+                converter_used=f"cached_sanitized_dxf:{orig_conv}",
+                elapsed_sec=0.0,
+                warnings=list(meta.get("warnings") or []),
+                is_temporary=False,
+                pre_entity_counts=dict(meta.get("pre_entity_counts") or {}),
+                post_entity_counts=dict(meta.get("post_entity_counts") or {}),
+                dropped_entities=dict(meta.get("dropped_entities") or {}),
+                dropped_block_entities=dict(meta.get("dropped_block_entities") or {}),
+            )
+        except Exception:
+            pass
 
     warnings: list[str] = []
     t0 = time.perf_counter()
@@ -308,33 +618,39 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
             produced = out_stage / f"{src.stem}.dxf"
             if proc.returncode == 0 and produced.exists() and produced.stat().st_size > 0:
                 shutil.move(str(produced), str(target_dxf))
-                return ConversionResult(
-                    dxf_path=target_dxf,
+                pre_msp, pre_blk = _probe_dwg_pre_counts(src)
+                return _finalize_conversion_result(
+                    target_dxf=target_dxf,
+                    target_meta=target_meta,
                     converter_used="ODAFileConverter",
                     elapsed_sec=round(time.perf_counter() - t0, 4),
                     warnings=warnings,
-                    is_temporary=False,
+                    pre_msp=pre_msp,
+                    pre_blk=pre_blk,
                 )
         warnings.append("ODAFileConverter failed; trying built-in cadkit converter.")
 
     # 2. Built-in Python Tier (zero external binaries): pycadkit
-    ok_pycadkit, pycadkit_warns = _convert_via_pycadkit(src, target_dxf)
+    ok_pycadkit, pycadkit_warns, pre_msp_py, pre_blk_py = _convert_via_pycadkit(src, target_dxf)
     warnings.extend(pycadkit_warns)
     if ok_pycadkit:
-        return ConversionResult(
-            dxf_path=target_dxf,
+        return _finalize_conversion_result(
+            target_dxf=target_dxf,
+            target_meta=target_meta,
             converter_used="pycadkit",
             elapsed_sec=round(time.perf_counter() - t0, 4),
             warnings=warnings,
-            is_temporary=False,
+            pre_msp=pre_msp_py,
+            pre_blk=pre_blk_py,
         )
 
     # 3. Built-in Offline Skill Tier (ChatGPT / Claude sandboxes): cadkit-wasm via Node.js
     wasm_runner = _find_cadkit_wasm_runner()
     if wasm_runner is not None:
         node_bin, runner_script = wasm_runner
+        wasm_report_tmp = out_dir / f"{src.stem}_{sha}_wasm_report.json"
         proc = subprocess.run(
-            [node_bin, str(runner_script), str(src), str(target_dxf)],
+            [node_bin, str(runner_script), str(src), str(target_dxf), str(wasm_report_tmp)],
             capture_output=True,
             text=True,
             timeout=120,
@@ -343,13 +659,31 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
         if proc.returncode == 0 and target_dxf.exists() and target_dxf.stat().st_size > 128:
             if proc.stderr.strip():
                 warnings.append(f"cadkit-wasm note: {proc.stderr.strip()[:240]}")
-            return ConversionResult(
-                dxf_path=target_dxf,
+            pre_msp_wasm: dict[str, int] = {}
+            pre_blk_wasm: dict[str, int] = {}
+            raw_rep_txt = ""
+            if wasm_report_tmp.exists():
+                raw_rep_txt = wasm_report_tmp.read_text(encoding="utf-8", errors="replace").strip()
+                wasm_report_tmp.unlink(missing_ok=True)
+            elif proc.stdout.strip():
+                raw_rep_txt = proc.stdout.strip().splitlines()[-1]
+            if raw_rep_txt:
+                try:
+                    rep_obj = json.loads(raw_rep_txt)
+                    pre_msp_wasm = {str(k): int(v) for k, v in (rep_obj.get("pre_entity_counts") or {}).items()}
+                    pre_blk_wasm = {str(k): int(v) for k, v in (rep_obj.get("pre_block_entity_counts") or {}).items()}
+                except Exception:
+                    pass
+            return _finalize_conversion_result(
+                target_dxf=target_dxf,
+                target_meta=target_meta,
                 converter_used="cadkit-wasm",
                 elapsed_sec=round(time.perf_counter() - t0, 4),
                 warnings=warnings,
-                is_temporary=False,
+                pre_msp=pre_msp_wasm,
+                pre_blk=pre_blk_wasm,
             )
+        wasm_report_tmp.unlink(missing_ok=True)
         target_dxf.unlink(missing_ok=True)
         warnings.append(f"cadkit-wasm conversion failed: {(proc.stderr or proc.stdout).strip()[:240]}")
 
@@ -360,16 +694,21 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
         cmd = [dwg2dxf_bin, "-y", "-o", str(raw_tmp), str(src)]
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120, check=False)
         if raw_tmp.exists() and raw_tmp.stat().st_size > 128:
+            pre_msp_ldwg, pre_blk_ldwg = _probe_dwg_pre_counts(src)
+            if not pre_msp_ldwg:
+                pre_msp_ldwg, pre_blk_ldwg = count_dxf_entities(raw_tmp)
             fixed_cnt = sanitize_libredwg_dxf_inplace(raw_tmp, target_dxf)
             warnings.append(
                 f"Converted via LibreDWG (dwg2dxf) + streaming DXF sanitizer ({fixed_cnt} non-geometric/malformed tags cleaned)."
             )
-            return ConversionResult(
-                dxf_path=target_dxf,
+            return _finalize_conversion_result(
+                target_dxf=target_dxf,
+                target_meta=target_meta,
                 converter_used="LibreDWG_dwg2dxf+sanitizer",
                 elapsed_sec=round(time.perf_counter() - t0, 4),
                 warnings=warnings,
-                is_temporary=False,
+                pre_msp=pre_msp_ldwg,
+                pre_blk=pre_blk_ldwg,
             )
         raw_tmp.unlink(missing_ok=True)
         warnings.append(

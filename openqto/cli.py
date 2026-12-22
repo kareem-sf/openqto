@@ -26,7 +26,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         out_p = Path(args.out).resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(text, encoding="utf-8")
-        print(json.dumps({
+        summary: dict[str, object] = {
             "status": "OK",
             "inspection_id": inspection.inspection_id,
             "source_format": inspection.source_format,
@@ -35,9 +35,14 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             "total_entities": inspection.total_entities,
             "layers_or_classes_count": len(inspection.layers_or_classes),
             "defects_count": len(inspection.defects),
+            "defect_codes": [d.code for d in inspection.defects],
             "views_count": len(inspection.views),
             "inspection_json": str(out_p),
-        }, ensure_ascii=False, indent=2))
+        }
+        conv_warns = inspection.conversion_info.get("warnings") or []
+        if conv_warns:
+            summary["conversion_warnings"] = conv_warns
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
         print(text)
     return 0

@@ -310,6 +310,35 @@ def render_layer_disambiguation(
     }
 
 
+def _collect_foreground_geom(
+    geom: Any,
+    fg_lines: list[list[tuple[float, float]]],
+    fg_polys: list[list[tuple[float, float]]],
+    fg_pts: list[tuple[float, float]],
+    unit_scale_to_m: float,
+) -> None:
+    if geom is None or geom.is_empty:
+        return
+    gtype = geom.geom_type
+    if gtype == "Point":
+        fg_pts.append((float(geom.x) * unit_scale_to_m, float(geom.y) * unit_scale_to_m))
+        return
+    seqs = [
+        [(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq]
+        for seq in _iter_xy_lines(geom)
+    ]
+    fg_lines.extend(seqs)
+    if gtype == "Polygon":
+        fg_polys.append([(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in geom.exterior.coords])
+    elif gtype == "MultiPolygon":
+        for poly in geom.geoms:
+            fg_polys.append([(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in poly.exterior.coords])
+    elif gtype == "GeometryCollection":
+        for sub in geom.geoms:
+            if sub.geom_type in ("Polygon", "MultiPolygon", "Point"):
+                _collect_foreground_geom(sub, fg_lines, fg_polys, fg_pts, unit_scale_to_m)
+
+
 def render_dxf_quantity_proofs(
     all_items: Sequence[ExtractedGeomItem],
     groups: list[QTOGroupSummary],
@@ -318,6 +347,7 @@ def render_dxf_quantity_proofs(
     out_dir: Path,
     proof_mode: VisualProofMode = "embedded_summary",
     deducted_geoms_by_group: dict[str, list[Any]] | None = None,
+    measured_geoms_by_group: dict[str, list[Any]] | None = None,
 ) -> None:
     """Generates annotated visual proof PNGs per QTO group showing exact measured CAD entities & handles."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -325,10 +355,20 @@ def render_dxf_quantity_proofs(
     all_bounds_m: list[tuple[float, float, float, float]] = []
 
     item_by_handle: dict[str, list[ExtractedGeomItem]] = {}
+    geom_item_by_handle: dict[str, list[ExtractedGeomItem]] = {}
+    bref_item_by_handle: dict[str, list[ExtractedGeomItem]] = {}
+    line_items_by_layer: dict[str, list[ExtractedGeomItem]] = {}
     for it in all_items:
         if it.geom is None or it.geom.is_empty:
             continue
         item_by_handle.setdefault(it.root_handle, []).append(it)
+        if it.geom_kind == "block_ref":
+            bref_item_by_handle.setdefault(it.handle, []).append(it)
+            bref_item_by_handle.setdefault(it.root_handle, []).append(it)
+        else:
+            geom_item_by_handle.setdefault(it.root_handle, []).append(it)
+            if it.geom_kind in ("curve_or_line", "open_poly", "closed_poly"):
+                line_items_by_layer.setdefault(it.layer, []).append(it)
         seqs = [
             [(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq]
             for seq in _iter_xy_lines(it.geom)
@@ -362,28 +402,62 @@ def render_dxf_quantity_proofs(
         callouts: list[tuple[float, float, str]] = []
         g_bounds: list[list[float]] = []
 
+        explicit_geoms = (
+            measured_geoms_by_group.get(grp.group_key)
+            if measured_geoms_by_group is not None
+            else None
+        )
+        if explicit_geoms:
+            for mg in explicit_geoms:
+                _collect_foreground_geom(mg, fg_lines, fg_polys, fg_pts, unit_scale_to_m)
+
+        seen_fallback_ids: set[int] = set()
         for r in g_rows:
             if len(r.bbox_m) == 4:
                 g_bounds.append(r.bbox_m)
                 cx = (r.bbox_m[0] + r.bbox_m[2]) * 0.5
                 cy = (r.bbox_m[1] + r.bbox_m[3]) * 0.5
-                callouts.append((cx, cy, f"#{r.entity_handle_or_id} ({r.net_qty:.2f} {r.unit})"))
-
-            raw_h = r.entity_handle_or_id.split(",")[0].strip()
-            matched_items = item_by_handle.get(raw_h, [])
-            for mit in matched_items:
-                if mit.geom is None:
-                    continue
-                if mit.geom.geom_type == "Point":
-                    fg_pts.append((float(mit.geom.x) * unit_scale_to_m, float(mit.geom.y) * unit_scale_to_m))
+                if r.measurement_mode in ("paired_centerline_length", "vertical_wall_area") or "," in r.entity_handle_or_id:
+                    lbl_txt = (
+                        f"{r.layer_or_class}: L={r.length_m:.2f} m | Net={r.net_qty:.2f} {r.unit}"
+                        if r.length_m > 0
+                        else f"{r.layer_or_class} ({r.net_qty:.2f} {r.unit})"
+                    )
                 else:
-                    seqs = [
-                        [(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq]
-                        for seq in _iter_xy_lines(mit.geom)
-                    ]
-                    fg_lines.extend(seqs)
-                    if mit.geom.geom_type == "Polygon":
-                        fg_polys.append([(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in mit.geom.exterior.coords])
+                    h_clean = r.entity_handle_or_id.lstrip("#")
+                    lbl_txt = f"#{h_clean} ({r.net_qty:.2f} {r.unit})"
+                callouts.append((cx, cy, lbl_txt))
+
+            if explicit_geoms:
+                continue
+
+            # Standalone fallback when measured_geoms_by_group is not passed:
+            # match all wall/dedup segments on the layer or every comma-separated handle (never just [0]).
+            matched_items: list[ExtractedGeomItem] = []
+            if (
+                r.measurement_mode in ("paired_centerline_length", "vertical_wall_area")
+                or r.entity_type in ("PAIRED_WALL_CENTERLINE", "WALL_ELEVATION_EXTRUSION", "DEDUP_SEGMENT")
+            ):
+                matched_items = line_items_by_layer.get(r.layer_or_class, [])
+            elif r.measurement_mode == "block_count":
+                for raw_h in r.entity_handle_or_id.split(","):
+                    h_key = raw_h.strip().lstrip("#")
+                    if h_key:
+                        matched_items.extend(bref_item_by_handle.get(h_key, []))
+            else:
+                for raw_h in r.entity_handle_or_id.split(","):
+                    h_key = raw_h.strip().lstrip("#")
+                    if h_key:
+                        matched_items.extend(
+                            geom_item_by_handle.get(h_key) or item_by_handle.get(h_key, [])
+                        )
+
+            for mit in matched_items:
+                obj_id = id(mit)
+                if obj_id in seen_fallback_ids:
+                    continue
+                seen_fallback_ids.add(obj_id)
+                _collect_foreground_geom(mit.geom, fg_lines, fg_polys, fg_pts, unit_scale_to_m)
 
         safe_g = _safe_filename(grp.group_key)
         proof_file = out_dir / f"proof_{safe_g}.png"
@@ -471,12 +545,16 @@ def render_dxf_quantity_proofs(
                     figz, axz = plt.subplots(figsize=(7.5, 5.5), dpi=180)
                     if bg_lines_m:
                         axz.add_collection(LineCollection(bg_lines_m, colors="#64748B", linewidths=0.5, alpha=0.18))
+                    for p_ring in fg_polys[:400]:
+                        axz.fill([p[0] for p in p_ring], [p[1] for p in p_ring], facecolor="#059669", alpha=0.22, zorder=3)
                     if fg_lines:
-                        axz.add_collection(LineCollection(fg_lines, colors="#DC2626", linewidths=2.2, alpha=0.98))
+                        axz.add_collection(LineCollection(fg_lines, colors="#DC2626", linewidths=2.2, alpha=0.98, zorder=4))
+                    if fg_pts:
+                        axz.scatter([p[0] for p in fg_pts], [p[1] for p in fg_pts], c="#DC2626", s=42, marker="o", zorder=5)
                     for r in z_rows[:12]:
                         if len(r.bbox_m) == 4:
                             axz.annotate(
-                                f"#{r.entity_handle_or_id}: {r.net_qty:.2f} {r.unit}",
+                                f"#{r.entity_handle_or_id.lstrip('#')}: {r.net_qty:.2f} {r.unit}",
                                 ((r.bbox_m[0] + r.bbox_m[2]) * 0.5, (r.bbox_m[1] + r.bbox_m[3]) * 0.5),
                                 fontsize=7,
                                 bbox={"boxstyle": "round,pad=0.15", "fc": "#FEF9C3", "ec": "#CA8A04", "alpha": 0.9},

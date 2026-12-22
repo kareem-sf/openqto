@@ -16,7 +16,7 @@ Provide accurate, 100% deterministic engineering Quantity Take-Off (QTO) on Auto
 
 ### Step 1: Drawing Inspection & Visual Comprehension
 - Run inspection (`python scripts/openqto_run.py inspect <file> -o inspection.json` in bundled Skill mode, or `openqto inspect <file> -o inspection.json` locally).
-- `.dwg` files convert automatically via ODA, `pycadkit`, `cadkit-wasm`, or LibreDWG. Only if conversion fails in a restricted runtime, politely ask the engineer in one sentence to save the drawing from AutoCAD as `.dxf` and re-attach it.
+- `.dwg` files convert automatically via ODA, `pycadkit`, `cadkit-wasm`, or LibreDWG. If `DWG_CONVERSION_ENTITY_LOSS` is reported during conversion, show the dropped entity types and counts to the engineer in one plain line (and suggest saving as `.dxf` from AutoCAD if any dropped items carry needed takeoff quantities). Only if conversion fails altogether in a restricted runtime, politely ask the engineer in one sentence to save the drawing from AutoCAD as `.dxf` and re-attach it.
 - For `.ifc` files read in lightweight mode without `ifcopenshell`, extract all available counts, dimensions, and `Qto_*` quantities, and clearly note any elements missing exported Base Quantities along with the one-line Revit tip (*IFC Export Setup → Property Sets → Export base quantities*).
 - Review extracted **spot elevations**, **schedules**, **grid axes**, **room polygons**, and **dimension scale checks** holistically like a Senior Technical Office QS.
 - For any takeoff layer with an ambiguous name (`Layer1`, `0`, `Misc`), generate its highlighted visual preview (`disambiguate`) and display the image directly to the engineer.

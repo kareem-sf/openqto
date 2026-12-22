@@ -280,3 +280,145 @@ def test_skill_md_frontmatter_limits_and_no_mcp() -> None:
     assert not (REPO_ROOT / "openqto" / "mcp_server.py").exists()
     assert not (REPO_ROOT / "openqto" / "auto_setup.py").exists()
 
+
+def test_dwg_conversion_entity_loss_detection_and_defect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ezdxf
+
+    import openqto.converter as conv_mod
+
+    # Simulate a 68-entity DWG converted into a 57-entity DXF (matching LibreDWG example_2018.dwg -> cadkit DXF)
+    fake_dwg = tmp_path / "example_2018_sim.dwg"
+    fake_dwg.write_bytes(b"AC1032_SIMULATED_DWG_PAYLOAD_" + b"X" * 256)
+
+    pre_msp = {
+        "LINE": 57,
+        "REGION": 2,
+        "WIPEOUT": 2,
+        "3DSOLID": 1,
+        "ARC_DIMENSION": 1,
+        "TOLERANCE": 1,
+        "ACAD_TABLE": 1,
+        "MULTILEADER": 1,
+        "MLINE": 1,
+        "LIGHT": 1,
+    }
+
+    def _fake_pycadkit(src: Path, target_dxf: Path) -> tuple[bool, list[str], dict[str, int], dict[str, int]]:
+        doc = ezdxf.new("R2018")
+        doc.header["$INSUNITS"] = 4  # mm
+        msp = doc.modelspace()
+        for i in range(57):
+            msp.add_line((float(i * 100), 0.0), (float(i * 100 + 80), 0.0), dxfattribs={"layer": "A-WALL"})
+        doc.saveas(str(target_dxf))
+        return True, [], dict(pre_msp), {}
+
+    monkeypatch.setattr(conv_mod, "_find_oda_converter", lambda: None)
+    monkeypatch.setattr(conv_mod, "_convert_via_pycadkit", _fake_pycadkit)
+
+    cache_dir = tmp_path / "dwg_cache"
+    adapter = create_adapter([fake_dwg], cache_dir=cache_dir)
+    insp = adapter.inspect().to_dict()
+    insp["inspection_sha256"] = compute_inspection_hash(insp)
+
+    cinfo = insp["conversion_info"]
+    assert cinfo["pre_conversion_entities"] == 68
+    assert cinfo["post_conversion_entities"] == 57
+    assert len(cinfo["warnings"]) >= 1
+    expected_dropped = {
+        "REGION": 2,
+        "WIPEOUT": 2,
+        "3DSOLID": 1,
+        "ACAD_TABLE": 1,
+        "ARC_DIMENSION": 1,
+        "LIGHT": 1,
+        "MLINE": 1,
+        "MULTILEADER": 1,
+        "TOLERANCE": 1,
+    }
+    assert cinfo["dropped_entity_types"] == expected_dropped
+    for et, cnt in expected_dropped.items():
+        assert f"{et} x{cnt}" in cinfo["warnings"][0]
+
+    loss_defects = [d for d in insp["defects"] if d["code"] == "DWG_CONVERSION_ENTITY_LOSS"]
+    assert len(loss_defects) == 1
+    assert loss_defects[0]["metrics"]["dropped_count"] == 11
+    assert loss_defects[0]["metrics"]["dropped_types"] == expected_dropped
+
+    # Verify cached re-inspection retains warnings and DWG_CONVERSION_ENTITY_LOSS via sidecar .meta.json
+    adapter_cached = create_adapter([fake_dwg], cache_dir=cache_dir)
+    insp_cached = adapter_cached.inspect().to_dict()
+    assert insp_cached["conversion_info"]["warnings"]
+    assert any(d["code"] == "DWG_CONVERSION_ENTITY_LOSS" for d in insp_cached["defects"])
+
+    # Verify calculation propagates DWG_CONVERSION_ENTITY_LOSS into quarantined_defects & Excel Audit Notes
+    mapping = {
+        "inspection_id": insp["inspection_id"],
+        "source_sha256": insp["source_sha256"],
+        "unit_scale_to_m": 0.001,
+        "mom_standard": "POMI",
+        "approval": {
+            "status": "APPROVED",
+            "mode": "STRICT_EITL",
+            "authorized_by": "QS",
+            "confirmation_statement": "APPROVED",
+        },
+        "dispositions": {
+            "A-WALL": {"status": "MAPPED", "measurement_mode": "raw_length", "title": "Walls"},
+        },
+    }
+    res = run_calculation([fake_dwg], insp, mapping, cache_dir=cache_dir)
+    assert any(qd.code == "DWG_CONVERSION_ENTITY_LOSS" for qd in res.quarantined_defects)
+
+
+def test_wall_and_healed_polygon_visual_proofs_render_all_segments(
+    calibrated_inspection: dict,
+    tmp_path: Path,
+) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from openqto.visualizer import render_dxf_quantity_proofs
+
+    mapping = _valid_mapping(calibrated_inspection)
+    proofs_dir = tmp_path / "proofs"
+    res = run_calculation([CALIBRATED_DXF], copy.deepcopy(calibrated_inspection), mapping, proofs_dir=proofs_dir)
+
+    by_code = {g.code: g for g in res.groups}
+    wall_png = Path(by_code["04 22 00"].proof_images[0])
+    floor_png = Path(by_code["09 30 00"].proof_images[0])
+    assert wall_png.exists() and floor_png.exists()
+
+    # 1. Wall proof must render red (#DC2626) lines across BOTH upper and lower halves (not just 1 bottom line!)
+    arr_wall = np.asarray(Image.open(wall_png).convert("RGB"))
+    red_mask = (arr_wall[:, :, 0] > 180) & (arr_wall[:, :, 1] < 80) & (arr_wall[:, :, 2] < 80)
+    h, w = red_mask.shape
+    assert int(red_mask[: h // 2, :].sum()) > 200, "Top half of wall proof is missing highlighted wall segments"
+    assert int(red_mask[h // 2 :, :].sum()) > 200, "Bottom half of wall proof is missing highlighted wall segments"
+    assert int(red_mask[:, : w // 3].sum()) > 200, "Left wall segments missing from wall proof"
+    assert int(red_mask[:, (2 * w) // 3 :].sum()) > 200, "Right wall segments missing from wall proof"
+
+    # 2. Layer1 floor proof must shade BOTH closed Room 1 (left) and healed micro-gap Room 2 (right) in green
+    arr_floor = np.asarray(Image.open(floor_png).convert("RGB"))
+    green_tint = (arr_floor[:, :, 1].astype(int) - arr_floor[:, :, 0].astype(int)) >= 12
+    assert int(green_tint[:, : w // 2].sum()) > 500, "Closed room polygon missing green area fill"
+    assert int(green_tint[:, w // 2 :].sum()) > 500, "Healed micro-gap room polygon missing green area fill"
+
+    # 3. Standalone fallback (measured_geoms_by_group=None) must also highlight all wall segments
+    adapter = create_adapter([CALIBRATED_DXF])
+    assert isinstance(adapter, DXFAdapter)
+    items, brefs, _ = adapter.extract_entities()
+    fallback_dir = tmp_path / "proofs_fallback"
+    render_dxf_quantity_proofs(
+        all_items=items + brefs,
+        groups=[copy.deepcopy(by_code["04 22 00"])],
+        ledger_rows=[copy.deepcopy(r) for r in res.ledger_rows if r.code == "04 22 00"],
+        unit_scale_to_m=1.0,
+        out_dir=fallback_dir,
+        measured_geoms_by_group=None,
+    )
+    fb_png = next(fallback_dir.glob("proof_*.png"))
+    arr_fb = np.asarray(Image.open(fb_png).convert("RGB"))
+    red_fb = (arr_fb[:, :, 0] > 180) & (arr_fb[:, :, 1] < 80) & (arr_fb[:, :, 2] < 80)
+    assert int(red_fb[: h // 2, :].sum()) > 200 and int(red_fb[h // 2 :, :].sum()) > 200
+
+

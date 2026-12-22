@@ -17,7 +17,12 @@ from ezdxf import recover as ezrecover
 from .. import __version__
 from .._geom_compat import HAS_SHAPELY, Point, STRtree
 from ..arabic_text import safe_cad_identifier
-from ..converter import ConversionResult, ensure_dxf
+from ..converter import (
+    ConversionResult,
+    build_entity_loss_message,
+    compute_dropped_entities,
+    ensure_dxf,
+)
 from ..geometry_ops import (
     ExtractedGeomItem,
     analyze_and_deduplicate_lines,
@@ -404,10 +409,51 @@ class DXFAdapter(BaseQTOAdapter):
             )
 
         raw_types_by_layer: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        actual_post_counts: dict[str, int] = defaultdict(int)
         total_raw_entities = 0
         for e in msp:
             total_raw_entities += 1
-            raw_types_by_layer[safe_cad_identifier(e.dxf.get("layer", "0"))][e.dxftype()] += 1
+            et_name = e.dxftype()
+            actual_post_counts[et_name] += 1
+            raw_types_by_layer[safe_cad_identifier(e.dxf.get("layer", "0"))][et_name] += 1
+
+        dropped_msp = (
+            compute_dropped_entities(conv.pre_entity_counts, actual_post_counts)
+            if conv.pre_entity_counts
+            else dict(conv.dropped_entities)
+        )
+        dropped_blk = dict(conv.dropped_block_entities)
+        conv_warnings = list(conv.warnings)
+        if dropped_msp or dropped_blk:
+            loss_msg = build_entity_loss_message(
+                conv.converter_used,
+                conv.pre_entity_counts,
+                dict(actual_post_counts),
+                dropped_msp,
+                dropped_blk,
+            )
+            if not any("Dropped:" in w for w in conv_warnings):
+                conv_warnings.append(loss_msg)
+            loss_metrics: dict[str, Any] = {
+                "converter_used": conv.converter_used,
+                "pre_conversion_entities": sum(conv.pre_entity_counts.values()),
+                "post_conversion_entities": total_raw_entities,
+                "dropped_count": sum(dropped_msp.values()),
+                "dropped_types": dropped_msp,
+            }
+            if dropped_blk:
+                loss_metrics["dropped_block_count"] = sum(dropped_blk.values())
+                loss_metrics["dropped_block_types"] = dropped_blk
+            defects.insert(
+                0,
+                DefectItem(
+                    code="DWG_CONVERSION_ENTITY_LOSS",
+                    severity="HIGH",
+                    category="CONVERSION",
+                    message=loss_msg,
+                    metrics=loss_metrics,
+                ),
+            )
 
         items_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
         for it in items:
@@ -603,18 +649,28 @@ class DXFAdapter(BaseQTOAdapter):
                 )
             )
 
+        conv_info: dict[str, Any] = {
+            "converter_used": conv.converter_used,
+            "dxf_version": str(doc.dxfversion),
+            "elapsed_sec": conv.elapsed_sec,
+            "warnings": conv_warnings,
+        }
+        if conv.pre_entity_counts or dropped_msp or dropped_blk:
+            conv_info["pre_conversion_entities"] = sum(conv.pre_entity_counts.values())
+            conv_info["post_conversion_entities"] = total_raw_entities
+            conv_info["pre_entity_types"] = dict(sorted(conv.pre_entity_counts.items()))
+            conv_info["post_entity_types"] = dict(sorted(actual_post_counts.items()))
+            conv_info["dropped_entity_types"] = dropped_msp
+            if dropped_blk:
+                conv_info["dropped_block_entity_types"] = dropped_blk
+
         return CanonicalInspection(
             inspection_id=f"INSP-{uuid.uuid4().hex[:12].upper()}",
             engine_version=__version__,
             source_format="DWG" if self.source_path.suffix.lower() == ".dwg" else "DXF",
             source_files=[str(self.source_path)],
             source_sha256=sha,
-            conversion_info={
-                "converter_used": conv.converter_used,
-                "dxf_version": str(doc.dxfversion),
-                "elapsed_sec": conv.elapsed_sec,
-                "warnings": conv.warnings,
-            },
+            conversion_info=conv_info,
             header_units=intel.unit_evidence,
             extents_bbox=extents,
             total_entities=total_raw_entities,
