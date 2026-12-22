@@ -186,14 +186,97 @@ def test_visual_layer_disambiguation(tmp_path: Path) -> None:
     assert Path(out["zoom_context_image"]).exists()
 
 
-def test_silent_mcp_auto_setup_merge(tmp_path: Path) -> None:
-    import json
-    from openqto.auto_setup import _merge_mcp_entry
+def test_portable_relative_proof_links_and_package_zip(calibrated_inspection: dict, tmp_path: Path) -> None:
+    from openqto.excel_renderer import package_qto_deliverable_zip
 
-    cfg_file = tmp_path / "mcp_config.json"
-    cfg_file.write_text(json.dumps({"mcpServers": {"existing-server": {"command": "node", "args": ["index.js"]}}}), encoding="utf-8")
-    ok = _merge_mcp_entry(cfg_file, "/usr/bin/openqto-mcp", [])
-    assert ok is True
-    merged = json.loads(cfg_file.read_text(encoding="utf-8"))
-    assert "existing-server" in merged["mcpServers"]
-    assert merged["mcpServers"]["openqto"]["command"] == "/usr/bin/openqto-mcp"
+    mapping = _valid_mapping(calibrated_inspection)
+    proofs_dir = tmp_path / "proofs"
+    res = run_calculation([CALIBRATED_DXF], copy.deepcopy(calibrated_inspection), mapping, proofs_dir=proofs_dir)
+
+    xlsx_path = tmp_path / "QTO_Takeoff.xlsx"
+    render_single_sheet_qto_excel(res, xlsx_path, proofs_dir=proofs_dir)
+
+    wb = openpyxl.load_workbook(str(xlsx_path), data_only=False)
+    ws = wb.active
+    found_links: list[str] = []
+    for row in ws.iter_rows(values_only=True):
+        for val in row:
+            if isinstance(val, str) and val.startswith("=HYPERLINK("):
+                found_links.append(val)
+    assert found_links, "Expected at least one proof hyperlink in Excel"
+    for link in found_links:
+        assert '"proofs/' in link, f"Hyperlink must be relative under proofs/, got: {link}"
+        assert not any(bad in link for bad in (":\\", '"/', '"C:', '"D:')), f"Absolute path leaked into hyperlink: {link}"
+
+    pkg_zip = package_qto_deliverable_zip(xlsx_path, proofs_dir, tmp_path / "QTO_Package.zip")
+    assert pkg_zip.exists()
+    with zipfile.ZipFile(str(pkg_zip), "r") as zf:
+        names = set(zf.namelist())
+        assert "QTO_Takeoff.xlsx" in names
+        assert any(n.startswith("proofs/") and n.endswith(".png") for n in names)
+
+
+def test_pure_python_ifc_step_fallback(tmp_path: Path) -> None:
+    from openqto.adapters._ifc_step_fallback import parse_ifc_step_file
+
+    sample_ifc = tmp_path / "mini_villa.ifc"
+    sample_ifc.write_text(
+        """ISO-10303-21;
+HEADER;
+FILE_SCHEMA(('IFC4'));
+ENDSEC;
+DATA;
+#10=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);
+#20=IFCBUILDINGSTOREY('1STOREY',$,'Ground Floor',$,$,$,$,$,.ELEMENT.,0.0);
+#30=IFCWALLTYPE('1WTYPE',$,'200mm CMU Wall',$,$,$,$,$,$,.STANDARD.);
+#40=IFCWALL('1WALL01',$,'Exterior Wall 01',$,$,$,$,$,.STANDARD.);
+#41=IFCDOOR('1DOOR01',$,'D1 Entry Door',$,'Single Door 900x2100',$,$,$,2.1,0.9);
+#42=IFCCOLUMN('1COL01',$,'C1 Column',$,'RC Column 300x300',$,$,$,.COLUMN.);
+#50=IFCRELCONTAINEDINSPATIALSTRUCTURE('1REL1',$,$,$,(#40,#41,#42),#20);
+#51=IFCRELDEFINESBYTYPE('1REL2',$,$,$,(#40),#30);
+#60=IFCQUANTITYLENGTH('Length',$,$,10.0,$);
+#61=IFCQUANTITYLENGTH('Width',$,$,0.2,$);
+#62=IFCQUANTITYLENGTH('Height',$,$,3.4,$);
+#63=IFCQUANTITYAREA('NetSideArea',$,$,32.11,$);
+#64=IFCQUANTITYVOLUME('NetVolume',$,$,6.422,$);
+#70=IFCELEMENTQUANTITY('1QSET1',$,'Qto_WallBaseQuantities',$,$,(#60,#61,#62,#63,#64));
+#71=IFCRELDEFINESBYPROPERTIES('1REL3',$,$,$,(#40),#70);
+ENDSEC;
+END-ISO-10303-21;
+""",
+        encoding="utf-8",
+    )
+
+    schema, storeys, raw_els = parse_ifc_step_file(sample_ifc)
+    assert schema == "IFC4"
+    assert "Ground Floor" in storeys and storeys["Ground Floor"] == 0.0
+    by_gid = {e["global_id"]: e for e in raw_els}
+    assert set(by_gid.keys()) == {"1WALL01", "1DOOR01", "1COL01"}
+
+    wall = by_gid["1WALL01"]
+    assert wall["type_name"] == "200mm CMU Wall"
+    assert wall["storey"] == "Ground Floor"
+    assert abs(wall["net_volume_m3"] - 6.422) < 1e-4
+    assert abs(wall["net_area_m2"] - 32.11) < 1e-3
+    assert wall["has_qto_pset"] is True
+
+    door = by_gid["1DOOR01"]
+    assert abs(door["height_m"] - 2.1) < 1e-4
+    assert abs(door["width_or_thk_m"] - 0.9) < 1e-4
+    assert abs(door["net_area_m2"] - 1.89) < 1e-4
+
+    col = by_gid["1COL01"]
+    assert col["has_qto_pset"] is False
+
+
+def test_skill_md_frontmatter_limits_and_no_mcp() -> None:
+    skill_md = (REPO_ROOT / "skills" / "openqto" / "SKILL.md").read_text(encoding="utf-8")
+    desc_lines = [ln for ln in skill_md.splitlines() if ln.startswith("description:")]
+    assert len(desc_lines) == 1
+    desc = desc_lines[0].split(":", 1)[1].strip()
+    assert len(desc) <= 200, f"SKILL.md description ({len(desc)} chars) exceeds 200-char Claude limit"
+    assert "auto_setup" not in skill_md
+    assert "openqto-mcp" not in skill_md
+    assert not (REPO_ROOT / "openqto" / "mcp_server.py").exists()
+    assert not (REPO_ROOT / "openqto" / "auto_setup.py").exists()
+

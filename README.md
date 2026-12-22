@@ -1,37 +1,60 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/logo_horizontal_color_dark.svg"><img alt="OpenQTO" src="assets/brand/svg/logo_horizontal_color.svg" width="420"></picture></p>
 
-# OpenQTO (`v0.0.1`)
+# OpenQTO (`v0.0.2`)
 
 **English** | **[العربية](README.ar.md)**
 
-**OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)** and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, or any AI assistant — purely by writing normal prompts.**
+**OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate, 100% deterministic **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)** and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, Cursor, Antigravity, Claude Code, or Codex — using plain engineering prompts.**
 
-No coding. No downloads. No terminal. No commands. No settings files. No expensive QTO software licenses.
+No coding. No cloud servers. No MCP setup. No expensive QTO software licenses. Your drawings stay 100% private.
 
-## 1. Connect Once (MCP & Skill) — One Prompt Only
+---
 
-Open your AI assistant (**Claude**, **ChatGPT**, **Gemini**, **Cursor**, **Windsurf**, **Antigravity**, or **Codex**) and paste this single prompt once:
+## Choose Your AI Assistant (1-Minute Setup)
+
+### Option 1: ChatGPT, Claude, or Gemini (Web & Desktop Apps)
+
+Consumer chat apps run Python inside an offline sandbox (they cannot install packages from the internet via chat prompts). Instead, upload our self-contained **`openqto-skill.zip`** (~4 MB, includes the CAD/BIM engine and automatic DWG converter) **once**:
+
+1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (do not unzip it).
+2. **Upload it once** in your AI app:
+   - **ChatGPT (Web / Desktop):** Sidebar → **Plugins** → **Skills** tab → **Add** → **Upload from your computer** → select `openqto-skill.zip`.
+   - **Claude (Web / Desktop — all plans incl. Free):** Make sure **Settings → Capabilities → Code execution** is ON → **Customize** → **Skills** → **+** → **Upload a skill** → select `openqto-skill.zip`.
+   - **Gemini (Web / Enterprise):** **Skills** → **+** → **Upload skill** → select `openqto-skill.zip`.
+   - *(Tip: If your account does not show a Skills tab yet, upload `openqto-skill.zip` once into a **ChatGPT Project** or **Claude Project** as a Project File.)*
+3. **Start taking off with plain prompts:** Attach any **`.dwg`**, **`.dxf`**, or **`.ifc`** drawing and write:
+   ```text
+   Take off this drawing
+   ```
+
+---
+
+### Option 2: Cursor, Antigravity, Claude Code, Codex, or Gemini CLI (One Prompt Only)
+
+These AI assistants have built-in local tool execution — no manual downloads needed. Paste this single prompt once:
 
 ```text
-Set up and connect OpenQTO from https://github.com/kareem-sf/openqto for me—install what you need and connect its MCP and skill automatically without asking me to run any commands—then tell me when you are ready for my drawings.
+Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md instructions so it is ready for my drawings, then confirm in one short sentence when done.
 ```
 
-Your AI handles installation, MCP connection, and skill setup automatically. From then on, just attach any `.dwg`, `.dxf`, or `.ifc` file and ask for your take-off in plain words.
+From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask for your take-off in plain words.
 
-## 2. Or Take Off Any Drawing Immediately in One Prompt
+---
 
-Attach your drawing (**`.dwg`**, **`.dxf`**, or **`.ifc`**) in your AI chat and paste:
+## Platform & Format Matrix
 
-```text
-Use OpenQTO (https://github.com/kareem-sf/openqto) to inspect my attached drawing and create an accurate Quantity Take-Off (QTO) Excel sheet with visual proof snapshots. Ask me simple engineering questions first if anything needs confirmation.
-```
+| Platform | Setup | `.dxf` | `.dwg` | `.ifc` (Revit / BIM) |
+|---|---|---|---|---|
+| **ChatGPT / Claude** (Web & Desktop) | Upload `openqto-skill.zip` once | Full offline engine | Automatic (`cadkit-wasm` built-in) | Full counts, dimensions & `Qto_*` *(tip: enable `Export base quantities` in Revit for 3D volumes)* |
+| **Gemini** (Web & Apps) | Upload `openqto-skill.zip` once | Full offline engine | Automatic if Node.js available, otherwise 1-line `Save As DXF` prompt | Full counts, dimensions & `Qto_*` |
+| **Cursor / Antigravity / Claude Code / Codex / Gemini CLI** | One prompt (no `git` or PyPI needed) | Full local engine | Automatic (`pycadkit` / ODA built-in) | Full 3D BRep mesh (`ifcopenshell`) + lightweight fallback |
 
-> **Tip for Daily Projects:** Paste the sentence above into your **ChatGPT Project Instructions** or **Claude Project Instructions** once. After that, whenever you drop a drawing into that project, all you have to write is two words: **`Take off this drawing`**.
+---
 
 ## Everyday Prompts You Can Write
 
 - `Take off this drawing`
-- `Take off this drawing using engineering best practices and give me the Excel sheet directly`
+- `Take off this drawing using engineering best practices and give me the Excel package directly`
 - `Measure walls, doors, windows, and floor finishes using POMI`
 - `Take off all concrete volumes and walls by storey from this IFC model using NRM2`
 - `Check this drawing for scale mistakes, duplicate lines, or open polylines before taking off`
@@ -39,13 +62,25 @@ Use OpenQTO (https://github.com/kareem-sf/openqto) to inspect my attached drawin
 ## What You Get Back
 
 - **Exact Engineering Calculations (Zero AI Guessing):** Every length, area, volume, opening deduction, and count is measured geometrically from the actual CAD/BIM elements — never estimated in the AI's head.
-- **Visual Highlights for Mystery Layers:** If your drawing has unclear layers like `Layer1` or `0`, the AI shows you a clear picture highlighting those lines in red and asks what they represent.
-- **Clean Black & White Single-Sheet Excel (`.xlsx`):**
-  - Classic Technical Office style: plain white cells, pure black text, light-grey header row, collapsible `[+/-]` item groups, **live Excel formulas** (`=ROUND` and `=SUBTOTAL`), and dynamic tight row heights with zero cut-off text.
+- **Visual Highlights for Mystery Layers:** If your drawing has unclear layers like `Layer1` or `0`, the AI renders a high-contrast picture highlighting those elements in red and asks what they represent.
+- **Clean Black & White Single-Sheet Excel + Portable Proof Package (`QTO_Package.zip`):**
+  - Classic Technical Office style: plain white cells, pure black text, light-grey header row, collapsible `[+/-]` item groups, **live Excel formulas** (`=ROUND` and `=SUBTOTAL`), and tight dynamic row heights with zero cut-off text.
   - Pure physical QTO (`m`, `m²`, `m³`, `No.`) — free of commercial BOQ pricing clutter or unrequested waste percentages.
-- **Visual Proof Snapshots from the Drawing:** Every measured group links directly to clear proof images taken from the drawing so you can verify where every number came from in seconds.
+  - Delivered as a portable `QTO_Package.zip` (`QTO_Takeoff.xlsx` + `proofs/` with working relative hyperlinks) plus key visual proof images shown directly in chat.
 - **Built-In Drafting Safeguards:** Automatically handles double-line walls without counting twice, curved arches, dynamic blocks, 3D BIM door/window void deductions, scale (`DIMLFAC`) traps, duplicate overlapping lines, and corrupted Arabic AutoCAD text.
+
+<details>
+<summary>For AI Assistants & Maintainers</summary>
+
+- **Machine-readable index:** [`llms.txt`](llms.txt)
+- **Skill instructions & schema:** [`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) and [`skills/openqto/references/mapping_and_sheetspec.md`](skills/openqto/references/mapping_and_sheetspec.md)
+- **Direct Python install (no `git`, no PyPI):**
+  - Full (CAD + 3D BIM): `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
+  - Core (CAD + lightweight IFC): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
+- **Build offline skill archive locally:** `python scripts/build_skill_zip.py`
+
+</details>
 
 ## License
 
-Open-source under the [Apache License 2.0](LICENSE). See [TRADEMARKS.md](TRADEMARKS.md) for trademark details.
+Open-source under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md) for third-party attributions and trademark details.

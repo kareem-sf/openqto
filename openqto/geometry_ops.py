@@ -11,9 +11,7 @@ import ezdxf
 from ezdxf import path as ezpath
 from ezdxf.entities import DXFEntity, Insert
 from ezdxf.math import Matrix44
-from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon
-from shapely.geometry.base import BaseGeometry
-from shapely.strtree import STRtree
+from ._geom_compat import BaseGeometry, LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree
 
 from .arabic_text import safe_cad_identifier
 

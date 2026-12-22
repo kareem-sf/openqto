@@ -63,7 +63,7 @@
 ## 2. AI-Authored `sheet_spec.json` (`DynamicSheetSpec`)
 
 Available field keys in `AVAILABLE_FIELD_META`:
-`row_id`, `code`, `discipline`, `location_storey`, `grid_ref`, `room_ref`, `group_title`, `layer_or_class`, `entity_handle_or_id`, `entity_type`, `count`, `length_m`, `width_or_thk_m`, `height_m`, `gross_qty`, `deduction_qty`, `net_qty`, `unit`, `dimension_source`, `decision_source`, `notes`, `proof_link`, `proof_preview`.
+`row_id`, `code`, `discipline`, `location_storey`, `grid_ref`, `room_ref`, `group_title`, `layer_or_class`, `entity_handle_or_id`, `entity_type`, `count`, `length_m`, `width_or_thk_m`, `height_m`, `gross_qty`, `deduction_qty`, `net_qty`, `unit`, `dimension_source`, `decision_source`, `notes`, `proof_link`.
 
 ```json
 {
@@ -71,12 +71,6 @@ Available field keys in `AVAILABLE_FIELD_META`:
   "rtl": true,
   "banner_title": "دفتر الحصر الهندسي (QTO) - الدور الأرضي",
   "banner_subtitle": "معيار القياس: POMI | معامل الوحدة: 0.001 (مم إلى متر) | نظام التكويد: CSI MasterFormat",
-  "header_cards": [
-    {"label": "معيار القياس (MOM)", "value": "POMI"},
-    {"label": "نظام التكويد", "value": "CSI MasterFormat"},
-    {"label": "وضع الاعتماد", "value": "EITL Approved"},
-    {"label": "حالة التدقيق", "value": "100% Live Formulas"}
-  ],
   "collapse_detail_rows": false,
   "columns": [
     {"field": "code", "label": "كود البند"},
@@ -93,8 +87,7 @@ Available field keys in `AVAILABLE_FIELD_META`:
     {"field": "net_qty", "label": "الصافي Net"},
     {"field": "unit", "label": "الوحدة"},
     {"field": "dimension_source", "label": "مصدر البعد والقاعدة"},
-    {"field": "proof_link", "label": "رابط الصورة الكاملة"},
-    {"field": "proof_preview", "label": "الإثبات البصري"}
+    {"field": "proof_link", "label": "صورة الإثبات"}
   ]
 }
 ```

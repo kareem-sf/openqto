@@ -2,3 +2,10 @@ OpenQTO
 Copyright 2026 Kareem Safwat
 
 This product includes software developed by Kareem Safwat (https://github.com/kareem-sf).
+
+Third-Party Open-Source Components (bundled in openqto-skill.zip or installed as dependencies):
+- ezdxf (https://github.com/mozman/ezdxf) — MIT License
+- cadkit / pycadkit / cadkit-wasm (https://github.com/TNYCL/cadkit) — Dual-licensed Apache-2.0 OR MIT License
+- fontTools (https://github.com/fonttools/fonttools) — MIT License
+- pyparsing (https://github.com/pyparsing/pyparsing) — MIT License
+- typing_extensions (https://github.com/python/typing_extensions) — PSF-2.0 License

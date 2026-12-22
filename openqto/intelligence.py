@@ -9,8 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import ezdxf
-from shapely.geometry import Point, Polygon, box
-from shapely.strtree import STRtree
+from ._geom_compat import Point, Polygon, STRtree, box
 
 from .arabic_text import decode_cad_text
 from .geometry_ops import ExtractedGeomItem

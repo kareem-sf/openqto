@@ -13,8 +13,7 @@ from typing import Any
 
 import ezdxf
 from ezdxf import recover as ezrecover
-from shapely.geometry import Point
-from shapely.strtree import STRtree
+from .._geom_compat import HAS_SHAPELY, Point, STRtree
 
 from .. import __version__
 from ..arabic_text import safe_cad_identifier
@@ -166,12 +165,13 @@ class DXFAdapter(BaseQTOAdapter):
         if self._items or self._texts:
             return self._items, self._block_refs, self._texts
 
-        key = self.sha256
+        geom_tag = "shp" if HAS_SHAPELY else "pure"
+        key = f"{geom_tag}:{self.sha256}"
         if key in _MEM_DXF_CACHE:
             self._items, self._block_refs, self._texts, self._encoding_stats = _MEM_DXF_CACHE[key]
             return self._items, self._block_refs, self._texts
 
-        pkl_path = Path(tempfile.gettempdir()) / "qto_geom_cache" / f"dxf2_{key[:24]}.pkl"
+        pkl_path = Path(tempfile.gettempdir()) / "qto_geom_cache" / f"dxf2_{geom_tag}_{self.sha256[:24]}.pkl"
         if pkl_path.exists():
             try:
                 cached = pickle.loads(pkl_path.read_bytes())

@@ -12,13 +12,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
-import ifcopenshell
-import ifcopenshell.geom
-import ifcopenshell.util.element as ifc_elem
-import ifcopenshell.util.unit as ifc_unit
 import numpy as np
-from shapely.geometry import box
-from shapely.strtree import STRtree
+
+from .._geom_compat import STRtree, box
+from ._ifc_step_fallback import parse_ifc_step_file
+
+_FORCE_PURE_IFC = os.environ.get("OPENQTO_FORCE_PURE_IFC", "").strip().lower() in ("1", "true", "yes")
+HAS_IFCOPENSHELL = False
+if not _FORCE_PURE_IFC:
+    try:
+        import ifcopenshell  # type: ignore[import-not-found]
+        import ifcopenshell.geom  # type: ignore[import-not-found]
+        import ifcopenshell.util.element as ifc_elem  # type: ignore[import-not-found]
+        import ifcopenshell.util.unit as ifc_unit  # type: ignore[import-not-found]
+
+        HAS_IFCOPENSHELL = True
+    except ImportError:
+        HAS_IFCOPENSHELL = False
 
 from .. import __version__
 from ..models import (
@@ -272,12 +282,13 @@ class IFCAdapter(BaseQTOAdapter):
         if self._elements:
             return self._elements
 
-        key = self.sha256
+        mode_tag = "full" if HAS_IFCOPENSHELL else "step"
+        key = f"{mode_tag}:{self.sha256}"
         if key in _MEM_IFC_CACHE:
             self._elements, self._schemas, self._storeys = _MEM_IFC_CACHE[key]
             return self._elements
 
-        pkl_path = Path(tempfile.gettempdir()) / "qto_geom_cache" / f"ifc_{key[:24]}.pkl"
+        pkl_path = Path(tempfile.gettempdir()) / "qto_geom_cache" / f"ifc_{mode_tag}_{self.sha256[:24]}.pkl"
         if pkl_path.exists():
             try:
                 cached = pickle.loads(pkl_path.read_bytes())
@@ -288,6 +299,24 @@ class IFCAdapter(BaseQTOAdapter):
                 pass
 
         elements_out: list[ExtractedIFCElement] = []
+
+        if not HAS_IFCOPENSHELL:
+            for spath in self.source_paths:
+                schema, storeys_map, raw_els = parse_ifc_step_file(spath)
+                self._schemas.append(schema)
+                self._storeys.update(storeys_map)
+                for rd in raw_els:
+                    elements_out.append(ExtractedIFCElement(**rd))
+            self._elements = elements_out
+            payload = (elements_out, self._schemas, self._storeys)
+            _MEM_IFC_CACHE[key] = payload
+            try:
+                pkl_path.parent.mkdir(parents=True, exist_ok=True)
+                pkl_path.write_bytes(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
+            except Exception:
+                pass
+            return elements_out
+
         num_threads = max(1, min(8, os.cpu_count() or 2))
 
         for spath in self.source_paths:
@@ -491,15 +520,26 @@ class IFCAdapter(BaseQTOAdapter):
                         })
 
         if missing_qto_ids:
+            if HAS_IFCOPENSHELL:
+                qto_msg = (
+                    f"{len(missing_qto_ids)}/{len(elements)} IFC elements lack Qto_*BaseQuantities. "
+                    "Engine computes authoritative quantities directly from 3D BRep geometry."
+                )
+                qto_sev = "INFO"
+            else:
+                qto_msg = (
+                    f"{len(missing_qto_ids)}/{len(elements)} IFC elements lack exported Qto_*BaseQuantities "
+                    "and were read in lightweight mode (counts and available dimensions extracted). "
+                    "To get full 3D areas/volumes in offline chat, re-export from Revit with 'Export base quantities' "
+                    "enabled (IFC Export Setup -> Property Sets), or install openqto[bim] locally."
+                )
+                qto_sev = "MEDIUM"
             defects.append(
                 DefectItem(
                     code="MISSING_QTO_PSET",
-                    severity="INFO",
+                    severity=qto_sev,
                     category="IFC_QUANTITIES",
-                    message=(
-                        f"{len(missing_qto_ids)}/{len(elements)} IFC elements lack Qto_*BaseQuantities. "
-                        "Engine computes authoritative quantities directly from 3D BRep geometry."
-                    ),
+                    message=qto_msg,
                     entity_ids=missing_qto_ids[:30],
                     metrics={"missing_count": len(missing_qto_ids), "total_elements": len(elements)},
                 )
@@ -610,7 +650,11 @@ class IFCAdapter(BaseQTOAdapter):
             spot_levels=spot_levels,
             inferred_level_deltas=deltas,
             unit_evidence={
-                "insunits_name": "Meters (Normalized SI via ifcopenshell)",
+                "insunits_name": (
+                    "Meters (Normalized SI via ifcopenshell)"
+                    if HAS_IFCOPENSHELL
+                    else "Meters (Pure-Python STEP IFC parser)"
+                ),
                 "header_scale_to_m": 1.0,
                 "ifc_schemas": sorted(set(self._schemas)),
                 "suspected_header_mismatch": False,
@@ -623,7 +667,10 @@ class IFCAdapter(BaseQTOAdapter):
             source_format="IFC_FEDERATED" if len(self.source_paths) > 1 else "IFC",
             source_files=[str(p) for p in self.source_paths],
             source_sha256=sha,
-            conversion_info={"converter_used": "ifcopenshell_native", "schemas": sorted(set(self._schemas))},
+            conversion_info={
+                "converter_used": "ifcopenshell_native" if HAS_IFCOPENSHELL else "pure_python_step_fallback",
+                "schemas": sorted(set(self._schemas)),
+            },
             header_units=intel.unit_evidence,
             extents_bbox=extents,
             total_entities=len(elements),

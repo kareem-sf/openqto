@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 import math
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -16,6 +17,41 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import range_boundaries
 
 from .models import QTOEntityRow, QTOResult
+
+
+def _portable_proof_href(target_path: Path, xlsx_path: Path) -> str:
+    """Computes a portable forward-slash relative hyperlink from the workbook folder to a proof image."""
+    try:
+        rel = os.path.relpath(target_path.resolve(), xlsx_path.resolve().parent)
+        return rel.replace("\\", "/")
+    except ValueError:
+        return str(target_path.resolve()).replace("\\", "/")
+
+
+def package_qto_deliverable_zip(
+    xlsx_path: Path,
+    proofs_dir: Path | None,
+    zip_out_path: Path,
+) -> Path:
+    """Bundles the QTO workbook and its visual proofs folder into a portable ZIP preserving relative hyperlinks."""
+    xlsx_abs = xlsx_path.resolve()
+    base_dir = xlsx_abs.parent
+    zip_abs = zip_out_path.resolve()
+    zip_abs.parent.mkdir(parents=True, exist_ok=True)
+
+    with zipfile.ZipFile(str(zip_abs), "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(str(xlsx_abs), arcname=xlsx_abs.name)
+        if proofs_dir is not None and proofs_dir.exists():
+            proofs_abs = proofs_dir.resolve()
+            for img in sorted(proofs_abs.rglob("*")):
+                if not img.is_file():
+                    continue
+                try:
+                    arc = img.relative_to(base_dir).as_posix()
+                except ValueError:
+                    arc = f"proofs/{img.relative_to(proofs_abs).as_posix()}"
+                zf.write(str(img), arcname=arc)
+    return zip_abs
 
 
 AVAILABLE_FIELD_META: dict[str, dict[str, Any]] = {
@@ -395,7 +431,7 @@ def render_single_sheet_qto_excel(
                 if grp.proof_images:
                     p_path = Path(grp.proof_images[0])
                     label_txt = "فتح الإثبات" if spec.get("rtl") else "Open Proof"
-                    target_ref = (p_path.name if p_path.parent == out_xlsx_path.parent else str(p_path)).replace('"', '""')
+                    target_ref = _portable_proof_href(p_path, out_xlsx_path).replace('"', '""')
                     cell.value = f'=HYPERLINK("{target_ref}","{label_txt}")'
                     cell.font = link_group_font
                 cell.alignment = text_align_wrap
@@ -471,9 +507,10 @@ def render_single_sheet_qto_excel(
                     cell.alignment = num_align
                 elif fld == "proof_link":
                     if row_obj.proof_image_rel and grp.proof_images:
-                        p_full = str(Path(grp.proof_images[0]).parent / row_obj.proof_image_rel).replace('"', '""')
+                        p_target = Path(grp.proof_images[0]).parent / row_obj.proof_image_rel
+                        p_rel = _portable_proof_href(p_target, out_xlsx_path).replace('"', '""')
                         label_txt = "عرض الإثبات" if spec.get("rtl") else "View Proof"
-                        cell.value = f'=HYPERLINK("{p_full}","{label_txt}")'
+                        cell.value = f'=HYPERLINK("{p_rel}","{label_txt}")'
                         cell.font = link_data_font
                     cell.alignment = text_align_wrap
                 elif c_meta["kind"] == "numeric":

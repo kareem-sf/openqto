@@ -1,9 +1,13 @@
-# OpenQTO (v0.0.1)
-> Prompt-first deterministic 2D AutoCAD (DWG/DXF) and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine, MCP Server, and AI Skill for non-technical Quantity Surveyors and Engineers.
+# OpenQTO (v0.0.2)
+> Prompt-first deterministic 2D AutoCAD (DWG/DXF) and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine and Universal Agent Skill for non-technical Quantity Surveyors and Engineers.
+
+## Installation & Distribution
+- **Offline Agent Skill Archive (ChatGPT, Claude, Gemini)**: [openqto-skill.zip](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)
+- **Direct Python Install (No Git, No PyPI)**: `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"` (fallback without `ifcopenshell`: `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`)
 
 ## Key Files for AI Assistants
-- [Agent Workflow & Rules](https://raw.githubusercontent.com/kareem-sf/openqto/main/skills/openqto/SKILL.md)
+- [Agent Skill Instructions](https://raw.githubusercontent.com/kareem-sf/openqto/main/skills/openqto/SKILL.md)
 - [Mapping & Dynamic Excel Schema Reference](https://raw.githubusercontent.com/kareem-sf/openqto/main/skills/openqto/references/mapping_and_sheetspec.md)
-- [Silent MCP & Skill Auto-Connector](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/auto_setup.py)
 - [Deterministic QTO Calculator & Lock Gate](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/calculator.py)
+- [DWG/DXF Converter Chain (ODA / pycadkit / cadkit-wasm / LibreDWG)](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/converter.py)
 - [Basic Black & White Dynamic Excel Renderer](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/excel_renderer.py)

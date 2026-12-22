@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Self-contained OpenQTO runner for Agent Skills (works offline in ChatGPT, Claude, Gemini, and local terminals)."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import sys
+import tempfile
+import zipfile
+
+
+def _bootstrap_vendor_bundle(scripts_dir: Path) -> None:
+    """Unpacks bundled pure-Python openqto + ezdxf dependencies once into temp dir when running offline."""
+    vendor_pyz = scripts_dir / "openqto_vendor.pyz"
+    if not vendor_pyz.exists():
+        return
+
+    digest = hashlib.sha256(vendor_pyz.read_bytes()).hexdigest()[:16]
+    cache_dir = Path(tempfile.gettempdir()) / f"openqto_vendor_{digest}"
+    marker = cache_dir / ".ready"
+    if not marker.exists():
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(str(vendor_pyz), "r") as zf:
+            zf.extractall(str(cache_dir))
+        marker.write_text("ok", encoding="utf-8")
+
+    cache_str = str(cache_dir)
+    if cache_str not in sys.path:
+        sys.path.insert(0, cache_str)
+
+
+def main() -> int:
+    scripts_dir = Path(__file__).resolve().parent
+    wasm_runner = scripts_dir / "dwg2dxf.mjs"
+    if wasm_runner.exists():
+        os.environ.setdefault("OPENQTO_DWG_WASM_RUNNER", str(wasm_runner))
+
+    _bootstrap_vendor_bundle(scripts_dir)
+
+    from openqto.cli import main as cli_main
+
+    return int(cli_main())
+
+
+if __name__ == "__main__":
+    sys.exit(main())

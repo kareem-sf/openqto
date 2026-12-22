@@ -1,6 +1,6 @@
 {
   "name": "openqto",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "OpenQTO \u2014 Prompt-first CAD (DWG/DXF) & BIM (IFC) Quantity Take-Off for Engineers",
   "contextFileName": "GEMINI.md"
 }

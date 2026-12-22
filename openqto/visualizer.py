@@ -12,8 +12,7 @@ matplotlib.use("Agg")
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
-from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon, box
-from shapely.strtree import STRtree
+from ._geom_compat import LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree, box
 
 if TYPE_CHECKING:
     from .adapters.dxf_adapter import DXFAdapter

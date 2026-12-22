@@ -10,7 +10,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Sequence
 
-from shapely.geometry import LineString, Point, Polygon, box
+from ._geom_compat import LineString, Point, Polygon, box
 
 from .adapters import compute_sha256, create_adapter
 

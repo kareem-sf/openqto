@@ -190,6 +190,63 @@ def _find_libredwg() -> tuple[str | None, dict[str, str]]:
     return None, env
 
 
+def _convert_via_pycadkit(src: Path, target_dxf: Path) -> tuple[bool, list[str]]:
+    """Converts DWG -> ASCII DXF directly in Python using pycadkit (MIT/Apache-2.0, zero external binaries)."""
+    try:
+        import cadkit  # type: ignore[import-not-found]
+    except ImportError:
+        return False, []
+
+    try:
+        doc = cadkit.read(str(src))
+        if hasattr(doc, "to_dxf_bytes"):
+            raw_bytes = bytes(doc.to_dxf_bytes())
+        else:
+            raw_bytes = str(doc.to_dxf()).encode("utf-8")
+        if len(raw_bytes) <= 128:
+            return False, ["pycadkit returned an empty DXF payload."]
+        target_dxf.write_bytes(raw_bytes)
+        warns: list[str] = []
+        raw_warns = getattr(doc, "warnings", None)
+        if callable(raw_warns):
+            raw_warns = raw_warns()
+        if isinstance(raw_warns, (list, tuple)) and raw_warns:
+            warns.append(f"pycadkit reported {len(raw_warns)} DWG read warning(s) while converting to DXF.")
+        return True, warns
+    except Exception as exc:
+        target_dxf.unlink(missing_ok=True)
+        return False, [f"pycadkit DWG conversion skipped: {exc}"]
+
+
+def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
+    """Locates Node.js and a bundled dwg2dxf.mjs + cadkit-wasm runner for offline sandbox DWG conversion."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return None
+
+    candidates: list[Path] = []
+    env_runner = os.environ.get("OPENQTO_DWG_WASM_RUNNER")
+    if env_runner:
+        candidates.append(Path(env_runner))
+    env_dir = os.environ.get("OPENQTO_CADKIT_WASM_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir) / "dwg2dxf.mjs")
+
+    pkg_dir = Path(__file__).resolve().parent
+    candidates.extend([
+        pkg_dir / "_cadkit_wasm" / "dwg2dxf.mjs",
+        pkg_dir.parent / "scripts" / "dwg2dxf.mjs",
+        Path.cwd() / "scripts" / "dwg2dxf.mjs",
+    ])
+    for cand in candidates:
+        try:
+            if cand.exists() and cand.is_file():
+                return node_bin, cand.resolve()
+        except OSError:
+            continue
+    return None
+
+
 def _file_sha256(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -199,7 +256,7 @@ def _file_sha256(path: Path) -> str:
 
 
 def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionResult:
-    """Returns a readable sanitized DXF path, converting DWG locally via ODA or LibreDWG with SHA-256 cache."""
+    """Returns a readable sanitized DXF path, converting DWG via ODA -> pycadkit -> cadkit-wasm -> LibreDWG."""
     src = input_path.resolve()
     if not src.exists():
         raise FileNotFoundError(f"Input CAD file not found: {src}")
@@ -235,7 +292,7 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
     warnings: list[str] = []
     t0 = time.perf_counter()
 
-    # 1. Preferred Tier: ODA File Converter
+    # 1. Preferred Tier (when locally installed): ODA File Converter
     oda_bin = _find_oda_converter()
     if oda_bin:
         with tempfile.TemporaryDirectory(prefix="qto_oda_") as tmp_oda:
@@ -259,9 +316,44 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
                     warnings=warnings,
                     is_temporary=False,
                 )
-        warnings.append("ODAFileConverter failed; falling back to LibreDWG dwg2dxf.")
+        warnings.append("ODAFileConverter failed; trying built-in cadkit converter.")
 
-    # 2. Portable Fallback Tier: LibreDWG (dwg2dxf) + Streaming DXF Tag Sanitizer
+    # 2. Built-in Python Tier (zero external binaries): pycadkit
+    ok_pycadkit, pycadkit_warns = _convert_via_pycadkit(src, target_dxf)
+    warnings.extend(pycadkit_warns)
+    if ok_pycadkit:
+        return ConversionResult(
+            dxf_path=target_dxf,
+            converter_used="pycadkit",
+            elapsed_sec=round(time.perf_counter() - t0, 4),
+            warnings=warnings,
+            is_temporary=False,
+        )
+
+    # 3. Built-in Offline Skill Tier (ChatGPT / Claude sandboxes): cadkit-wasm via Node.js
+    wasm_runner = _find_cadkit_wasm_runner()
+    if wasm_runner is not None:
+        node_bin, runner_script = wasm_runner
+        proc = subprocess.run(
+            [node_bin, str(runner_script), str(src), str(target_dxf)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode == 0 and target_dxf.exists() and target_dxf.stat().st_size > 128:
+            if proc.stderr.strip():
+                warnings.append(f"cadkit-wasm note: {proc.stderr.strip()[:240]}")
+            return ConversionResult(
+                dxf_path=target_dxf,
+                converter_used="cadkit-wasm",
+                elapsed_sec=round(time.perf_counter() - t0, 4),
+                warnings=warnings,
+                is_temporary=False,
+            )
+        target_dxf.unlink(missing_ok=True)
+        warnings.append(f"cadkit-wasm conversion failed: {(proc.stderr or proc.stdout).strip()[:240]}")
+
+    # 4. Portable Fallback Tier: LibreDWG (dwg2dxf) + Streaming DXF Tag Sanitizer
     dwg2dxf_bin, env = _find_libredwg()
     if dwg2dxf_bin:
         raw_tmp = out_dir / f"{src.stem}_{sha}_raw.dxf"
@@ -280,11 +372,14 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
                 is_temporary=False,
             )
         raw_tmp.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"DWG conversion failed via LibreDWG (exit {proc.returncode}): {(proc.stderr or proc.stdout)[:400]}"
+        warnings.append(
+            f"LibreDWG failed (exit {proc.returncode}): {(proc.stderr or proc.stdout)[:240]}"
         )
 
+    detail = f" Details: {' | '.join(warnings)}" if warnings else ""
     raise RuntimeError(
-        "No local DWG converter found (neither ODAFileConverter nor LibreDWG dwg2dxf). "
-        "Run scripts/bootstrap.sh or scripts/bootstrap.ps1."
+        "Unable to convert this .dwg file automatically in the current environment. "
+        "Please save the drawing from AutoCAD as .dxf (File -> Save As -> AutoCAD DXF) and re-attach it, "
+        "or install pycadkit (pip install pycadkit) / ODA File Converter locally."
+        + detail
     )

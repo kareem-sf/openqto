@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Builds the self-contained, offline-ready OpenQTO Agent Skill archive (dist/openqto-skill.zip).
+
+Compatible with:
+- ChatGPT (Plugins -> Skills -> Upload from your computer, <= 25 MB)
+- Claude (Customize -> Skills -> Upload a skill, <= 30 MB)
+- Gemini (Skills -> Upload skill, <= 100 files / 100 MB)
+
+Archive contains <= 10 files (~3.8 MB total):
+  openqto/SKILL.md
+  openqto/NOTICE
+  openqto/references/mapping_and_sheetspec.md
+  openqto/scripts/openqto_run.py
+  openqto/scripts/openqto_vendor.pyz      (openqto + pure-Python ezdxf/fontTools/pyparsing/typing_extensions)
+  openqto/scripts/dwg2dxf.mjs
+  openqto/scripts/cadkit_wasm/node/cadkit_wasm.js
+  openqto/scripts/cadkit_wasm/web/cadkit_wasm_bg.wasm
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CADKIT_WASM_VERSION = "0.5.8"
+CADKIT_WASM_URL = (
+    f"https://github.com/TNYCL/cadkit/releases/download/"
+    f"v{CADKIT_WASM_VERSION}/cadkit-wasm-{CADKIT_WASM_VERSION}.tgz"
+)
+PURE_VENDOR_SPECS = [
+    "ezdxf>=1.3.0",
+    "pyparsing>=3.0.0",
+    "fonttools>=4.40.0",
+    "typing_extensions>=4.8.0",
+]
+KEEP_TOP_DIRS = {"ezdxf", "fontTools", "pyparsing"}
+KEEP_TOP_FILES = {"typing_extensions.py"}
+
+
+def _build_vendor_pyz(work_dir: Path, out_pyz: Path) -> None:
+    wheels_dir = work_dir / "wheels"
+    wheels_dir.mkdir(parents=True, exist_ok=True)
+    stage_dir = work_dir / "vendor_stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+
+    # Download pure-Python wheels only (no platform-specific C extensions)
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "download",
+            "--only-binary=:all:",
+            "--platform=any",
+            "--no-deps",
+            "-d",
+            str(wheels_dir),
+            *PURE_VENDOR_SPECS,
+        ],
+        check=True,
+    )
+
+    for whl in sorted(wheels_dir.glob("*.whl")):
+        with zipfile.ZipFile(str(whl), "r") as zf:
+            for member in zf.infolist():
+                name = member.filename
+                if name.endswith("/") or "__pycache__" in name:
+                    continue
+                top = name.split("/", 1)[0]
+                if top in KEEP_TOP_DIRS or name in KEEP_TOP_FILES:
+                    # Skip compiled .so/.pyd accelerators so bundle stays 100% OS/Python-version portable
+                    if name.endswith((".so", ".pyd", ".dll", ".dylib")):
+                        continue
+                    target = stage_dir / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(member))
+
+    # Copy openqto package source cleanly
+    openqto_dst = stage_dir / "openqto"
+    shutil.copytree(
+        REPO_ROOT / "openqto",
+        openqto_dst,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+    )
+
+    with zipfile.ZipFile(str(out_pyz), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
+        for file_path in sorted(stage_dir.rglob("*")):
+            if file_path.is_file():
+                rel = file_path.relative_to(stage_dir).as_posix()
+                zout.write(str(file_path), arcname=rel)
+
+
+def _fetch_cadkit_wasm(work_dir: Path, local_tgz: Path | None = None) -> tuple[Path, Path]:
+    tgz_path = local_tgz if (local_tgz and local_tgz.exists()) else (work_dir / f"cadkit-wasm-{CADKIT_WASM_VERSION}.tgz")
+    if not tgz_path.exists():
+        print(f"Downloading cadkit-wasm v{CADKIT_WASM_VERSION} from {CADKIT_WASM_URL} ...")
+        urllib.request.urlretrieve(CADKIT_WASM_URL, str(tgz_path))
+
+    extract_dir = work_dir / "cadkit_wasm_extract"
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(str(tgz_path), "r:gz") as tf:
+        try:
+            tf.extractall(str(extract_dir), filter="data")
+        except TypeError:
+            tf.extractall(str(extract_dir))
+
+    node_js = extract_dir / "package" / "node" / "cadkit_wasm.js"
+    wasm_bin = extract_dir / "package" / "web" / "cadkit_wasm_bg.wasm"
+    if not node_js.exists() or not wasm_bin.exists():
+        raise FileNotFoundError(f"Expected cadkit-wasm node/web assets missing in {tgz_path}")
+    return node_js, wasm_bin
+
+
+def build_skill_zip(out_zip: Path, cadkit_tgz: Path | None = None) -> Path:
+    skill_src = REPO_ROOT / "skills" / "openqto"
+    skill_md = skill_src / "SKILL.md"
+    if not skill_md.exists():
+        raise FileNotFoundError(f"Missing {skill_md}")
+
+    # Validate SKILL.md description length (Claude Web limit: <= 200 chars)
+    for line in skill_md.read_text(encoding="utf-8").splitlines():
+        if line.startswith("description:"):
+            desc = line.split(":", 1)[1].strip().strip('"').strip("'")
+            if len(desc) > 200:
+                raise ValueError(
+                    f"SKILL.md description is {len(desc)} chars (must be <= 200 chars for Claude/ChatGPT/Gemini compatibility)."
+                )
+            break
+
+    out_zip.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="openqto_skill_build_") as tmp:
+        work_dir = Path(tmp)
+        vendor_pyz = work_dir / "openqto_vendor.pyz"
+        _build_vendor_pyz(work_dir, vendor_pyz)
+        node_js, wasm_bin = _fetch_cadkit_wasm(work_dir, local_tgz=cadkit_tgz)
+
+        entries: list[tuple[Path, str]] = [
+            (skill_md, "openqto/SKILL.md"),
+            (REPO_ROOT / "NOTICE", "openqto/NOTICE"),
+            (skill_src / "references" / "mapping_and_sheetspec.md", "openqto/references/mapping_and_sheetspec.md"),
+            (skill_src / "scripts" / "openqto_run.py", "openqto/scripts/openqto_run.py"),
+            (vendor_pyz, "openqto/scripts/openqto_vendor.pyz"),
+            (skill_src / "scripts" / "dwg2dxf.mjs", "openqto/scripts/dwg2dxf.mjs"),
+            (node_js, "openqto/scripts/cadkit_wasm/node/cadkit_wasm.js"),
+            (wasm_bin, "openqto/scripts/cadkit_wasm/web/cadkit_wasm_bg.wasm"),
+        ]
+
+        with zipfile.ZipFile(str(out_zip), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for src_file, arcname in entries:
+                if not src_file.exists():
+                    raise FileNotFoundError(f"Missing asset for skill archive: {src_file}")
+                zf.write(str(src_file), arcname=arcname)
+
+    size_mb = out_zip.stat().st_size / (1024 * 1024)
+    with zipfile.ZipFile(str(out_zip), "r") as zf:
+        file_count = len(zf.namelist())
+    if file_count > 100:
+        raise RuntimeError(f"Skill ZIP has {file_count} files (exceeds 100-file Gemini limit).")
+    if size_mb > 25.0:
+        raise RuntimeError(f"Skill ZIP is {size_mb:.2f} MB (exceeds 25 MB ChatGPT limit).")
+
+    print(f"Built {out_zip} ({size_mb:.2f} MB, {file_count} files)")
+    return out_zip
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Build self-contained openqto-skill.zip for ChatGPT, Claude, and Gemini")
+    ap.add_argument(
+        "-o",
+        "--out",
+        default=str(REPO_ROOT / "dist" / "openqto-skill.zip"),
+        help="Output path for openqto-skill.zip",
+    )
+    ap.add_argument(
+        "--cadkit-tgz",
+        default=None,
+        help="Optional pre-downloaded cadkit-wasm-*.tgz path (avoids network fetch in offline builds)",
+    )
+    args = ap.parse_args()
+    build_skill_zip(Path(args.out).resolve(), Path(args.cadkit_tgz).resolve() if args.cadkit_tgz else None)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

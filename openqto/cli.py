@@ -10,7 +10,7 @@ from typing import Sequence
 
 from .adapters import create_adapter
 from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
-from .excel_renderer import render_single_sheet_qto_excel
+from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
 from .models import EITLGateError
 from .visualizer import render_layer_disambiguation
 
@@ -105,6 +105,11 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         sheet_spec=sheet_spec,
         proofs_dir=proofs_dir,
     )
+    pkg_zip = package_qto_deliverable_zip(
+        xlsx_path=excel_out,
+        proofs_dir=proofs_dir,
+        zip_out_path=out_dir / "QTO_Package.zip",
+    )
 
     print(json.dumps({
         "status": "OK",
@@ -116,6 +121,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         "quarantined_defects_count": len(qto_res.quarantined_defects),
         "qto_result_json": str(qto_json_path),
         "excel": excel_info,
+        "package_zip": str(pkg_zip),
     }, ensure_ascii=False, indent=2))
     return 0
 
