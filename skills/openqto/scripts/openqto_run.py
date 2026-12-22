@@ -34,6 +34,7 @@ def _bootstrap_vendor_bundle(scripts_dir: Path) -> None:
 
 def main() -> int:
     scripts_dir = Path(__file__).resolve().parent
+    os.environ.setdefault("OPENQTO_SKILL_DIR", str(scripts_dir.parent))
     wasm_runner = scripts_dir / "dwg2dxf.mjs"
     if wasm_runner.exists():
         os.environ.setdefault("OPENQTO_DWG_WASM_RUNNER", str(wasm_runner))

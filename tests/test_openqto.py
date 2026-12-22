@@ -520,3 +520,132 @@ def test_release_checker_caching_offline_safety_and_cli_update(
     assert upd_out["status"] == "UPDATED"
     assert upd_out["installed_version"] == "99.1.0"
     assert pip_targets and pip_targets[0][0].endswith("/refs/tags/v99.1.0.zip")
+
+
+def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
+    calibrated_inspection: dict,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from openqto import licensing
+    from openqto.cli import main as cli_main
+
+    # 1. Verify pure-Python Ed25519 matches official RFC 8032 Test Vector 1 (empty message)
+    seed_tv1 = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    pub_expected = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+    sig_expected = bytes.fromhex(
+        "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+        "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    )
+    assert licensing.ed25519_public_from_seed(seed_tv1) == pub_expected
+    assert licensing.ed25519_sign(seed_tv1, b"") == sig_expected
+    assert licensing.ed25519_verify(pub_expected, b"", sig_expected) is True
+    assert licensing.ed25519_verify(pub_expected, b"tampered", sig_expected) is False
+
+    # 2. Generate a fresh keypair and issue a signed commercial license
+    seed, pub = licensing.ed25519_generate_keypair()
+    seed_b64 = licensing._b64u_encode(seed)
+    pub_b64 = licensing._b64u_encode(pub)
+    monkeypatch.setenv("OPENQTO_LICENSE_PUBLIC_KEY", pub_b64)
+    monkeypatch.delenv("OPENQTO_LICENSE_KEY", raising=False)
+    monkeypatch.delenv("OPENQTO_LICENSE_PATH", raising=False)
+    monkeypatch.delenv("OPENQTO_SKILL_DIR", raising=False)
+
+    lic_doc = licensing.create_signed_license(
+        seed_b64,
+        licensee="A&B Consulting Engineers",
+        tier="company",
+        license_id="OQTO-2026-0001",
+        issued_at="2026-12-22",
+        updates_until="2027-12-22",
+    )
+    token = licensing.encode_license_token(lic_doc)
+    assert token.startswith("OPENQTO-LIC-")
+
+    # Active license on eligible release date
+    active = licensing.verify_license_document(lic_doc, release_date="2026-12-22", source="test")
+    assert active.status == "COMMERCIAL_ACTIVE"
+    assert active.is_commercial is True
+    assert active.licensee == "A&B Consulting Engineers"
+
+    # Perpetual Fallback: same license on a newer release after updates_until reports renewal notice without crashing
+    expired_rel = licensing.verify_license_document(lic_doc, release_date="2028-02-01", source="test")
+    assert expired_rel.status == "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED"
+    assert expired_rel.is_commercial is False
+
+    # Tampering with any field invalidates signature
+    tampered = dict(lic_doc)
+    tampered["licensee"] = "Fake Corp"
+    bad = licensing.verify_license_document(tampered, release_date="2026-12-22", source="test")
+    assert bad.status == "INVALID"
+    assert bad.is_commercial is False
+
+    # 3. Verify Excel rendering in Free, Commercial EN, and Commercial AR RTL modes (keeping strict monochrome rules)
+    mapping = _valid_mapping(calibrated_inspection)
+    proofs_dir = tmp_path / "proofs"
+    res = run_calculation([CALIBRATED_DXF], copy.deepcopy(calibrated_inspection), mapping, proofs_dir=proofs_dir)
+
+    free_xlsx = tmp_path / "free.xlsx"
+    free_info = render_single_sheet_qto_excel(
+        res,
+        free_xlsx,
+        proofs_dir=proofs_dir,
+        license_info=licensing.LicenseInfo(status="FREE_NONCOMMERCIAL_SOLO", is_commercial=False),
+    )
+    assert free_info["license"]["status"] == "FREE_NONCOMMERCIAL_SOLO"
+    wb_free = openpyxl.load_workbook(str(free_xlsx), data_only=False)
+    ws_free = wb_free.active
+    assert "Free Personal & Solo Freelancer Edition" in str(ws_free.cell(row=ws_free.max_row, column=1).value)
+    assert "Free Personal && Solo Edition" in (ws_free.oddFooter.center.text or "")
+
+    comm_xlsx = tmp_path / "commercial.xlsx"
+    comm_info = render_single_sheet_qto_excel(
+        res,
+        comm_xlsx,
+        proofs_dir=proofs_dir,
+        license_info=active,
+    )
+    assert comm_info["license"]["status"] == "COMMERCIAL_ACTIVE"
+    wb_comm = openpyxl.load_workbook(str(comm_xlsx), data_only=False)
+    ws_comm = wb_comm.active
+    last_val = str(ws_comm.cell(row=ws_comm.max_row, column=1).value)
+    assert "Licensed to: A&B Consulting Engineers" in last_val
+    assert "Free Personal" not in last_val
+    assert "A&&B Consulting Engineers" in (ws_comm.oddFooter.center.text or "")
+    # Verify monochrome invariant holds on the license footer row too
+    lic_cell = ws_comm.cell(row=ws_comm.max_row, column=1)
+    assert lic_cell.fill.fill_type is None
+    assert lic_cell.font.color.rgb.endswith("000000")
+
+    ar_xlsx = tmp_path / "commercial_ar.xlsx"
+    render_single_sheet_qto_excel(
+        res,
+        ar_xlsx,
+        sheet_spec={"sheet_title": "حصر_الكميات", "rtl": True, "columns": [{"field": "group_title", "label": "البند"}, {"field": "net_qty", "label": "الصافي"}]},
+        proofs_dir=proofs_dir,
+        license_info=active,
+    )
+    ws_ar = openpyxl.load_workbook(str(ar_xlsx), data_only=False).active
+    assert "مرخّص لـ: A&B Consulting Engineers" in str(ws_ar.cell(row=ws_ar.max_row, column=1).value)
+
+    # 4. Verify OPENQTO_SKILL_DIR auto-discovery (branded openqto-skill-<company>.zip workflow) & CLI commands
+    skill_dir = tmp_path / "branded_skill"
+    skill_dir.mkdir()
+    (skill_dir / "openqto-license.json").write_text(json.dumps(lic_doc), encoding="utf-8")
+    monkeypatch.setenv("OPENQTO_SKILL_DIR", str(skill_dir))
+    resolved = licensing.resolve_active_license(release_date="2026-12-22")
+    assert resolved.status == "COMMERCIAL_ACTIVE"
+    assert resolved.source.startswith("skill_bundle:")
+
+    assert cli_main(["license", "status"]) == 0
+    cli_st = json.loads(capsys.readouterr().out)
+    assert cli_st["status"] == "COMMERCIAL_ACTIVE"
+    assert cli_st["licensee"] == "A&B Consulting Engineers"
+
+    assert cli_main(["license", "verify", token]) == 0
+    cli_ver = json.loads(capsys.readouterr().out)
+    assert cli_ver["license_id"] == "OQTO-2026-0001"
+

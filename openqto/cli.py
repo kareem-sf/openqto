@@ -12,6 +12,7 @@ from . import __version__
 from .adapters import create_adapter
 from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
 from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
+from .licensing import activate_license, decode_license_input, resolve_active_license, verify_license_document
 from .models import EITLGateError
 from .updater import maybe_get_update_notice, run_self_update
 from .visualizer import render_layer_disambiguation
@@ -109,12 +110,18 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
     elif isinstance(mapping.get("sheet_spec"), dict):
         sheet_spec = mapping["sheet_spec"]
 
+    active_license = resolve_active_license(
+        explicit_path=Path(args.license).expanduser() if args.license else None,
+        explicit_key=args.license_key,
+    )
+
     excel_out = Path(args.excel_out).resolve() if args.excel_out else (out_dir / "QTO_Takeoff.xlsx")
     excel_info = render_single_sheet_qto_excel(
         result=qto_res,
         out_xlsx_path=excel_out,
         sheet_spec=sheet_spec,
         proofs_dir=proofs_dir,
+        license_info=active_license,
     )
     pkg_zip = package_qto_deliverable_zip(
         xlsx_path=excel_out,
@@ -130,6 +137,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         "groups_count": len(qto_res.groups),
         "ledger_rows_count": len(qto_res.ledger_rows),
         "quarantined_defects_count": len(qto_res.quarantined_defects),
+        "license": active_license.to_public_dict(),
         "qto_result_json": str(qto_json_path),
         "excel": excel_info,
         "package_zip": str(pkg_zip),
@@ -141,6 +149,40 @@ def _cmd_update(args: argparse.Namespace) -> int:
     code, payload = run_self_update(check_only=bool(args.check), force=bool(args.force))
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return code
+
+
+def _cmd_license(args: argparse.Namespace) -> int:
+    action = args.license_command or "status"
+    if action == "status":
+        info = resolve_active_license(
+            explicit_path=Path(args.license).expanduser() if getattr(args, "license", None) else None,
+            explicit_key=getattr(args, "license_key", None),
+        )
+        print(json.dumps(info.to_public_dict(), ensure_ascii=False, indent=2))
+        return 0 if info.status != "INVALID" else 1
+
+    if action == "verify":
+        raw_in = str(args.source).strip()
+        maybe_path = Path(raw_in).expanduser()
+        if not raw_in.startswith("OPENQTO-LIC-") and maybe_path.is_file():
+            doc = decode_license_input(maybe_path.read_text(encoding="utf-8"))
+            src = f"file:{maybe_path}"
+        else:
+            doc = decode_license_input(raw_in)
+            src = "token"
+        info = verify_license_document(doc, source=src)
+        print(json.dumps(info.to_public_dict(), ensure_ascii=False, indent=2))
+        return 0 if info.status in ("COMMERCIAL_ACTIVE", "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED") else 1
+
+    if action == "activate":
+        info, dest = activate_license(str(args.source))
+        out = info.to_public_dict()
+        if dest is not None:
+            out["installed_to"] = str(dest)
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+        return 0 if dest is not None else 1
+
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -175,12 +217,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_calc.add_argument("--sheet-spec", help="Optional AI-authored DynamicSheetSpec JSON for custom Excel columns/header")
     p_calc.add_argument("--excel-out", help="Optional custom output path for the single-sheet .xlsx file")
     p_calc.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
+    p_calc.add_argument("--license", help="Optional path to an offline openqto-license.json file")
+    p_calc.add_argument("--license-key", help="Optional offline OPENQTO-LIC-... commercial license token")
     p_calc.set_defaults(func=_cmd_calculate)
 
     p_upd = sub.add_parser("update", help="Check for newer OpenQTO releases or update in-place directly from GitHub")
     p_upd.add_argument("--check", action="store_true", help="Check latest release status without installing")
     p_upd.add_argument("--force", action="store_true", help="Force reinstall from GitHub main even if version matches")
     p_upd.set_defaults(func=_cmd_update)
+
+    p_lic = sub.add_parser("license", help="Inspect, verify, or activate an offline OpenQTO Commercial License")
+    lic_sub = p_lic.add_subparsers(dest="license_command")
+    p_lic_st = lic_sub.add_parser("status", help="Show active license status (offline)")
+    p_lic_st.add_argument("--license", help="Optional path to an openqto-license.json file")
+    p_lic_st.add_argument("--license-key", help="Optional OPENQTO-LIC-... token")
+    p_lic_ver = lic_sub.add_parser("verify", help="Verify a commercial license file or OPENQTO-LIC-... token offline")
+    p_lic_ver.add_argument("source", help="Path to openqto-license.json or an OPENQTO-LIC-... token")
+    p_lic_act = lic_sub.add_parser("activate", help="Verify and install a commercial license into ~/.openqto/license.json")
+    p_lic_act.add_argument("source", help="Path to openqto-license.json or an OPENQTO-LIC-... token")
+    p_lic.set_defaults(func=_cmd_license)
 
     return p
 

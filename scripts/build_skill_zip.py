@@ -119,7 +119,11 @@ def _fetch_cadkit_wasm(work_dir: Path, local_tgz: Path | None = None) -> tuple[P
     return node_js, wasm_bin
 
 
-def build_skill_zip(out_zip: Path, cadkit_tgz: Path | None = None) -> Path:
+def build_skill_zip(
+    out_zip: Path,
+    cadkit_tgz: Path | None = None,
+    license_file: Path | None = None,
+) -> Path:
     skill_src = REPO_ROOT / "skills" / "openqto"
     skill_md = skill_src / "SKILL.md"
     if not skill_md.exists():
@@ -145,6 +149,7 @@ def build_skill_zip(out_zip: Path, cadkit_tgz: Path | None = None) -> Path:
         entries: list[tuple[Path, str]] = [
             (skill_md, "openqto/SKILL.md"),
             (REPO_ROOT / "LICENSE", "openqto/LICENSE"),
+            (REPO_ROOT / "COMMERCIAL.md", "openqto/COMMERCIAL.md"),
             (REPO_ROOT / "NOTICE", "openqto/NOTICE"),
             (skill_src / "references" / "mapping_and_sheetspec.md", "openqto/references/mapping_and_sheetspec.md"),
             (skill_src / "scripts" / "openqto_run.py", "openqto/scripts/openqto_run.py"),
@@ -153,6 +158,10 @@ def build_skill_zip(out_zip: Path, cadkit_tgz: Path | None = None) -> Path:
             (node_js, "openqto/scripts/cadkit_wasm/node/cadkit_wasm.js"),
             (wasm_bin, "openqto/scripts/cadkit_wasm/web/cadkit_wasm_bg.wasm"),
         ]
+        if license_file is not None:
+            if not license_file.exists():
+                raise FileNotFoundError(f"Missing commercial license file: {license_file}")
+            entries.append((license_file, "openqto/openqto-license.json"))
 
         with zipfile.ZipFile(str(out_zip), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
             for src_file, arcname in entries:
@@ -185,8 +194,17 @@ def main() -> int:
         default=None,
         help="Optional pre-downloaded cadkit-wasm-*.tgz path (avoids network fetch in offline builds)",
     )
+    ap.add_argument(
+        "--license",
+        default=None,
+        help="Optional customer openqto-license.json to embed inside a branded commercial skill archive",
+    )
     args = ap.parse_args()
-    build_skill_zip(Path(args.out).resolve(), Path(args.cadkit_tgz).resolve() if args.cadkit_tgz else None)
+    build_skill_zip(
+        Path(args.out).resolve(),
+        Path(args.cadkit_tgz).resolve() if args.cadkit_tgz else None,
+        license_file=Path(args.license).resolve() if args.license else None,
+    )
     return 0
 
 

@@ -15,5 +15,5 @@ You may truthfully state that an unmodified noncommercial copy was obtained from
 
 ## Requirements for Modified Versions & Commercial Use
 
-1. Any commercial or work use (freelance, consulting offices, contractors, companies, or teams) requires a separate Commercial License from Kareem Safwat (`kareem@kareemsafwat.com` / https://kareemsafwat.com).
-2. Modified versions distributed under permitted noncommercial terms must be clearly rebranded so users are not confused about the source or support provider, and must retain the `LICENSE` and `NOTICE` files (including the `Required Notice:` line).
+1. Any commercial use by an engineering office, consultancy, contractor, company, or team of 2+ individuals requires a Commercial License from Kareem Safwat as described in [`COMMERCIAL.md`](COMMERCIAL.md) (`kareem@kareemsafwat.com` / https://kareemsafwat.com).
+2. Modified versions distributed under permitted noncommercial terms must be clearly rebranded so users are not confused about the source or support provider, and must retain the `LICENSE`, `COMMERCIAL.md`, and `NOTICE` files (including the `Required Notice:` line).

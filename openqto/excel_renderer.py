@@ -16,6 +16,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import range_boundaries
 
+from .licensing import LicenseInfo, resolve_active_license
 from .models import QTOEntityRow, QTOResult
 
 
@@ -260,9 +261,11 @@ def render_single_sheet_qto_excel(
     out_xlsx_path: Path,
     sheet_spec: dict[str, Any] | None = None,
     proofs_dir: Path | None = None,
+    license_info: LicenseInfo | None = None,
 ) -> dict[str, Any]:
     """Renders a pure Black & White Basic-Style single-sheet QTO workbook (no color fills except Light Grey header, dynamic tight row heights)."""
     _ = proofs_dir
+    active_license = license_info if license_info is not None else resolve_active_license()
     spec = sheet_spec or build_adaptive_default_sheet_spec(result)
     cols_cfg = list(spec.get("columns") or build_adaptive_default_sheet_spec(result)["columns"])
     if not any(c.get("field") == "net_qty" for c in cols_cfg):
@@ -574,6 +577,22 @@ def render_single_sheet_qto_excel(
             )
             footer_end_row = nr
 
+    # Edition / Commercial License Attribution Row (Pure Monochrome: No Fill, #000000 Black Italic Text, Thin Top Rule)
+    is_rtl = bool(spec.get("rtl", False))
+    license_row = (footer_end_row + 2) if footer_notes else (cur_row + 2)
+    license_rng = f"A{license_row}:{last_col_letter}{license_row}"
+    license_text = active_license.excel_footer_text(rtl=is_rtl)
+    ws.merge_cells(license_rng)
+    ws[f"A{license_row}"].value = license_text
+    _style_merged_range(
+        ws,
+        license_rng,
+        font=Font(name=font_family, size=8.5, italic=True, color=BLACK),
+        fill=no_fill,
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center", wrap_text=True),
+        border=Border(top=thin_grid),
+    )
+
     # PASS 1: Auto-Fit Column Widths (Ignoring multi-column merged title/footer rows)
     multi_col_merged = {
         cell.coordinate
@@ -640,11 +659,16 @@ def render_single_sheet_qto_excel(
             flines = _estimate_wrapped_lines(txt, total_sheet_width)
             ws.row_dimensions[nr].height = None if flines <= 1 else round(flines * 13.5 + 3.0, 1)
 
+    lic_lines = _estimate_wrapped_lines(license_text, total_sheet_width)
+    ws.row_dimensions[license_row].height = 16 if lic_lines <= 1 else round(lic_lines * 13.0 + 4.0, 1)
+
     ws.page_setup.orientation = "landscape"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
+    ws.oddFooter.center.text = active_license.print_footer_text(rtl=is_rtl).replace("&", "&&")
+    ws.oddFooter.center.size = 8
 
     out_xlsx_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(str(out_xlsx_path))
@@ -660,4 +684,5 @@ def render_single_sheet_qto_excel(
         "embedded_thumbnails": 0,
         "formula_parity_checks": formula_parity_checks,
         "formula_fallbacks": formula_mismatches,
+        "license": active_license.to_public_dict(),
     }

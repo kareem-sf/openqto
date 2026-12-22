@@ -90,7 +90,8 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
   - Full (CAD + 3D BIM): `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
   - Core (CAD + lightweight IFC): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
 - **Check or install updates directly from GitHub:** `openqto update` (`openqto update --check` to inspect release status only; `OPENQTO_NO_UPDATE_CHECK=1` disables passive weekly checks)
-- **Build offline skill archive locally:** `python scripts/build_skill_zip.py`
+- **Activate or check an offline Commercial License:** `openqto license activate openqto-license.json` / `openqto license status`
+- **Build offline skill archive locally:** `python scripts/build_skill_zip.py` (pass `--license path/to/openqto-license.json` to build a pre-activated commercial archive)
 
 </details>
 
@@ -98,8 +99,8 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 
 OpenQTO (`v0.0.2+`) is **Source-Available** and dual-licensed:
 
-- **Free (Personal & Student Use Only):** Licensed under the [**PolyForm Noncommercial License 1.0.0**](LICENSE) strictly for personal study, students, learning, and noncommercial testing.
-- **Commercial License Required for Any Work Use:** Any commercial or professional work use (including **freelancers**, **companies**, **consulting offices**, **contractors**, or **any team of more than one user**) requires a paid commercial license.
-- **Request a Commercial License:** Email [**kareem@kareemsafwat.com**](mailto:kareem@kareemsafwat.com) or message Kareem Safwat on LinkedIn (links at [kareemsafwat.com](https://kareemsafwat.com)).
+- **Free (Personal, Student & Independent Solo Freelancer Use):** Licensed under the [**PolyForm Noncommercial License 1.0.0**](LICENSE), plus an explicit Additional Permission in [**COMMERCIAL.md**](COMMERCIAL.md) making unmodified OpenQTO free for **independent one-person solo freelancers** and granting offices a **14-day free commercial evaluation**.
+- **Commercial License Required for Offices & Companies (2+ People):** Any engineering office, consultancy, contracting company, or organization with **2 or more people** (including an employee using OpenQTO for company work after the 14-day evaluation) requires an annual **Commercial License** (with **Perpetual Fallback**, offline Ed25519 license key removing the Free-Edition Excel footer, official certificate/invoice, and priority support).
+- **Tiers & Quote Requests:** See [**COMMERCIAL.md**](COMMERCIAL.md) ([العربية](COMMERCIAL.ar.md)) for **Small Office (≤5)**, **Company (≤20)**, and **Enterprise (20+)** tiers (localized regional pricing available for Egypt), or contact [**kareem@kareemsafwat.com**](mailto:kareem@kareemsafwat.com) / LinkedIn ([kareemsafwat.com](https://kareemsafwat.com)).
 
 See [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md) for third-party attributions and trademark details.

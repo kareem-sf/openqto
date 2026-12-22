@@ -16,6 +16,15 @@ venv/
 benchmarks/corpus/real_world/
 *.dwg
 
+# Commercial signing keys, secrets & customer licenses (NEVER commit private keys)
+.openqto_signing_key*
+*.signing_key.json
+licenses/
+openqto-license.json
+.env
+.env.*
+!.env.example
+
 # Temporary outputs & OS metadata
 /tmp_*/
 qto_output/
