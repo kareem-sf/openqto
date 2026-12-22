@@ -54,6 +54,17 @@
 
 ---
 
+## تحديث OpenQTO للإصدارات الجديدة
+
+- **عشان يوصلك إشعار بأي إصدار جديد:** اضغط فوق في صفحة المشروع على [GitHub](https://github.com/kareem-sf/openqto) على **Watch ← Custom ← Releases** وهيجيلك إيميل تلقائي أول ما تنزل نسخة جديدة.
+- **في ChatGPT أو Claude أو Gemini (`openqto-skill.zip`):** لأن منصات الشات بتشغّل الـ Skill جوه صندوق معزول بدون إنترنت، حمّل أحدث نسخة من نفس رابط [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) واستبدل بيها النسخة القديمة في تبويب **Skills** (أو ملفات الـ **Project**).
+- **في Cursor أو Antigravity أو Claude Code أو Codex أو Gemini CLI:** الأداة بتتأكد بهدوء مرة كل أسبوع لو نزل إصدار أحدث على GitHub (بدون إرسال أي بيانات من جهازك وبدون ما تعطّلك لو شغال أوفلاين) وتنبهك في سطر واحد — أو تقدر في أي وقت تكتب بس:
+  ```text
+  حدّث OpenQTO لآخر نسخة
+  ```
+
+---
+
 ## أمثلة برومبتات يومية تقدر تكتبها ببساطة
 
 - `احصرلي اللوحة دي`

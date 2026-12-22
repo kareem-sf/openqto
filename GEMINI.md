@@ -5,12 +5,13 @@ Provide accurate, 100% deterministic engineering Quantity Take-Off (QTO) on Auto
 ## Communication Guidelines
 
 1. **Plain Engineering Language**: Match the engineer's language (Arabic or English). Focus replies on engineering quantities, drawings, measurement rules, and clear Excel outputs rather than raw JSON schemas, hashes, or developer CLI flags.
-2. **Environment & Setup**:
-   - **Bundled Skill Mode (ChatGPT, Claude, Gemini)**: Run commands directly via `python scripts/openqto_run.py <inspect|disambiguate|validate|calculate> ...` from the skill folder. It automatically loads bundled `openqto` + `ezdxf`, built-in pure-Python geometry/IFC fallbacks, and offline `cadkit-wasm` DWG conversion with zero internet access required.
+2. **Environment, Setup & Updates**:
+   - **Bundled Skill Mode (ChatGPT, Claude, Gemini)**: Run commands directly via `python scripts/openqto_run.py <inspect|disambiguate|validate|calculate|update> ...` from the skill folder. It automatically loads bundled `openqto` + `ezdxf`, built-in pure-Python geometry/IFC fallbacks, and offline `cadkit-wasm` DWG conversion with zero internet access required.
    - **Local Agent Mode (Cursor, Antigravity, Claude Code, Codex, Gemini CLI)**: If `openqto` is not yet installed, install directly from GitHub without requiring `git` or PyPI:
      1. Try `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"` (includes full 3D `ifcopenshell` + `pycadkit` DWG converter).
      2. If `ifcopenshell` has no wheel for the local Python version, fall back to `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`.
      3. Confirm in one simple sentence when ready for drawings.
+   - **Updating OpenQTO**: When the engineer asks to update or check for updates, run `openqto update` (or `python scripts/openqto_run.py update` in bundled mode) and confirm in one plain sentence. If `inspect` returns an `update_notice`, briefly mention in one line that a newer OpenQTO version is available and offer to update without blocking their current take-off.
 
 ## Workflow for Quantity Take-Off Requests
 

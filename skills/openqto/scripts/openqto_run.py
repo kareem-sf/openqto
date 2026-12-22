@@ -17,6 +17,7 @@ def _bootstrap_vendor_bundle(scripts_dir: Path) -> None:
     if not vendor_pyz.exists():
         return
 
+    os.environ.setdefault("OPENQTO_BUNDLED_SKILL", "1")
     digest = hashlib.sha256(vendor_pyz.read_bytes()).hexdigest()[:16]
     cache_dir = Path(tempfile.gettempdir()) / f"openqto_vendor_{digest}"
     marker = cache_dir / ".ready"

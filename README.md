@@ -52,6 +52,17 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 
 ---
 
+## Staying Up to Date
+
+- **Get Release Notifications:** Click **Watch → Custom → Releases** at the top of [github.com/kareem-sf/openqto](https://github.com/kareem-sf/openqto) to get an automatic email whenever a new version ships.
+- **ChatGPT, Claude, or Gemini (`openqto-skill.zip`):** Because chat apps run uploaded skills inside an offline sandbox, download the latest [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) and replace the old skill in your **Skills** tab (or Project files).
+- **Cursor, Antigravity, Claude Code, Codex, or Gemini CLI:** Local agents quietly check GitHub Releases once a week (zero telemetry, offline-safe) and let you know when a newer release is available — or simply write:
+  ```text
+  Update OpenQTO to the latest version
+  ```
+
+---
+
 ## Everyday Prompts You Can Write
 
 - `Take off this drawing`
@@ -78,6 +89,7 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 - **Direct Python install (no `git`, no PyPI):**
   - Full (CAD + 3D BIM): `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
   - Core (CAD + lightweight IFC): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
+- **Check or install updates directly from GitHub:** `openqto update` (`openqto update --check` to inspect release status only; `OPENQTO_NO_UPDATE_CHECK=1` disables passive weekly checks)
 - **Build offline skill archive locally:** `python scripts/build_skill_zip.py`
 
 </details>

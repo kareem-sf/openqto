@@ -11,6 +11,7 @@ All notable changes to **OpenQTO** are documented in this file.
   - `openqto/_geom_compat.py`: Automatic fallback when `shapely` is unavailable in restricted AI sandboxes (full Shapely/GEOS used automatically whenever installed).
   - `openqto/adapters/_ifc_step_fallback.py`: Pure-Python ISO 10303-21 STEP IFC parser extracting storeys, elements, types, counts, dimensions, and `Qto_*` quantities when `ifcopenshell` is unavailable, with clear Revit `Export base quantities` guidance for elements missing 3D quantities.
 - **Portable `QTO_Package.zip` Deliverable**: `openqto calculate` now bundles `QTO_Takeoff.xlsx` and `proofs/` into a portable ZIP archive with working relative hyperlinks across Windows, macOS, and Linux.
+- **Privacy-First Release Checker & One-Command Updater (`openqto update`)**: Added a non-blocking, zero-telemetry weekly GitHub Releases check (0.75s timeout, offline-cached, opt-out via `OPENQTO_NO_UPDATE_CHECK=1`), `openqto --version`, and `openqto update` (`--check` / `--force`) so local AI assistants notify engineers when a newer release ships and upgrade directly from GitHub in one prompt.
 
 ### Changed
 - **Licensing (Source-Available Dual License)**: Relicensed `v0.0.2+` under **PolyForm Noncommercial License 1.0.0** (free strictly for personal/student noncommercial use) with a **Commercial License** required for any work, freelance, company, consulting office, contracting, or multi-user use (`kareem@kareemsafwat.com` / LinkedIn).

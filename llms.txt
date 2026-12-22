@@ -4,6 +4,7 @@
 ## Installation & Distribution
 - **Offline Agent Skill Archive (Claude, ChatGPT, Gemini)**: [openqto-skill.zip](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) — verified end-to-end on **Claude Free/Pro/Max/Team** and **ChatGPT Plus/Pro/Team** (note: **ChatGPT Free** may hit its daily Code Interpreter data-analysis quota mid-run).
 - **Direct Python Install (No Git, No PyPI)**: `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"` (fallback without `ifcopenshell`: `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`)
+- **Update to Latest Release**: `openqto update` (`openqto update --check` for status only; passive weekly release notice in `openqto inspect -o ...`)
 
 ## Key Files for AI Assistants
 - [Agent Skill Instructions](https://raw.githubusercontent.com/kareem-sf/openqto/main/skills/openqto/SKILL.md)
@@ -11,3 +12,4 @@
 - [Deterministic QTO Calculator & Lock Gate](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/calculator.py)
 - [DWG/DXF Converter Chain & Pre/Post Entity-Loss Audit (ODA / pycadkit / cadkit-wasm / LibreDWG)](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/converter.py)
 - [Basic Black & White Dynamic Excel Renderer](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/excel_renderer.py)
+- [Privacy-First Release Checker & GitHub Updater](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/updater.py)

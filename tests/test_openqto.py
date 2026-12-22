@@ -422,3 +422,101 @@ def test_wall_and_healed_polygon_visual_proofs_render_all_segments(
     assert int(red_fb[: h // 2, :].sum()) > 200 and int(red_fb[h // 2 :, :].sum()) > 200
 
 
+def test_release_checker_caching_offline_safety_and_cli_update(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    import subprocess
+
+    from openqto import __version__, updater
+    from openqto.cli import main as cli_main
+
+    cache_file = tmp_path / "update_check.json"
+    monkeypatch.setenv("OPENQTO_UPDATE_CACHE_PATH", str(cache_file))
+    monkeypatch.delenv("OPENQTO_NO_UPDATE_CHECK", raising=False)
+    monkeypatch.delenv("OPENQTO_BUNDLED_SKILL", raising=False)
+
+    assert updater.parse_version_tuple("v0.0.2") == (0, 0, 2)
+    assert updater.parse_version_tuple("1.2") == (1, 2, 0)
+    assert updater.parse_version_tuple("v0.1.0-rc1") is None
+    assert updater.is_newer_version("v99.0.0", __version__) is True
+    assert updater.is_newer_version(__version__, __version__) is False
+
+    # 1. Newer release detected -> cached for 7 days without re-fetching
+    calls = {"fetch": 0}
+
+    def fake_fetch_newer(timeout: float) -> dict[str, object]:
+        calls["fetch"] += 1
+        return {
+            "ok": True,
+            "tag_name": "v99.1.0",
+            "latest_version": "99.1.0",
+            "release_url": "https://github.com/kareem-sf/openqto/releases/tag/v99.1.0",
+        }
+
+    monkeypatch.setattr(updater, "_fetch_latest_release", fake_fetch_newer)
+    r1 = updater.check_for_updates(use_cache=True, now=1_000_000.0)
+    assert r1["reachable"] is True and r1["cached"] is False and r1["update_available"] is True
+    assert r1["notice"]["latest_version"] == "99.1.0"
+    assert calls["fetch"] == 1
+
+    r2 = updater.check_for_updates(use_cache=True, now=1_000_500.0)
+    assert r2["cached"] is True and r2["update_available"] is True
+    assert calls["fetch"] == 1
+
+    # 2. inspect -o includes update_notice in stdout summary WITHOUT altering canonical inspection.json
+    monkeypatch.setenv("OPENQTO_ENABLE_UPDATE_CHECK_IN_TESTS", "1")
+    insp_out = tmp_path / "insp.json"
+    rc = cli_main(["inspect", str(CALIBRATED_DXF), "-o", str(insp_out)])
+    assert rc == 0
+    stdout_summary = json.loads(capsys.readouterr().out)
+    assert stdout_summary["openqto_version"] == __version__
+    assert stdout_summary["update_notice"]["latest_version"] == "99.1.0"
+    saved_insp = json.loads(insp_out.read_text(encoding="utf-8"))
+    assert "update_notice" not in saved_insp
+
+    # 3. Opt-out env var suppresses passive notice completely
+    monkeypatch.setenv("OPENQTO_NO_UPDATE_CHECK", "1")
+    assert updater.maybe_get_update_notice() is None
+    monkeypatch.delenv("OPENQTO_NO_UPDATE_CHECK", raising=False)
+
+    # 4. Offline failure caches 24h cooldown and never raises
+    cache_file.unlink(missing_ok=True)
+
+    def fake_fetch_offline(timeout: float) -> dict[str, object]:
+        calls["fetch"] += 1
+        raise OSError("sandboxed offline container")
+
+    monkeypatch.setattr(updater, "_fetch_latest_release", fake_fetch_offline)
+    before = calls["fetch"]
+    off1 = updater.check_for_updates(use_cache=True, now=2_000_000.0)
+    off2 = updater.check_for_updates(use_cache=True, now=2_000_100.0)
+    assert off1["reachable"] is False and off1["update_available"] is False
+    assert off2["reachable"] is False and off2["cached"] is True
+    assert calls["fetch"] == before + 1
+
+    # 5. Bundled Skill runtime returns manual openqto-skill.zip download instructions instead of pip
+    monkeypatch.setenv("OPENQTO_BUNDLED_SKILL", "1")
+    rc_bundled = cli_main(["update"])
+    assert rc_bundled == 0
+    bundled_out = json.loads(capsys.readouterr().out)
+    assert bundled_out["status"] == "BUNDLED_SKILL_MANUAL_UPDATE"
+    assert "openqto-skill.zip" in bundled_out["skill_zip_url"]
+    monkeypatch.delenv("OPENQTO_BUNDLED_SKILL", raising=False)
+
+    # 6. Local Agent CLI `openqto update` executes pip upgrade against the newer release tag archive
+    monkeypatch.setattr(updater, "_fetch_latest_release", fake_fetch_newer)
+    pip_targets: list[tuple[str, bool, bool]] = []
+
+    def fake_pip_install(archive_url: str, *, with_bim: bool, force_reinstall_pkg: bool) -> subprocess.CompletedProcess[str]:
+        pip_targets.append((archive_url, with_bim, force_reinstall_pkg))
+        return subprocess.CompletedProcess(args=["pip"], returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(updater, "_pip_install_archive", fake_pip_install)
+    monkeypatch.setattr(updater, "_probe_installed_version", lambda: "99.1.0")
+    rc_upd = cli_main(["update"])
+    assert rc_upd == 0
+    upd_out = json.loads(capsys.readouterr().out)
+    assert upd_out["status"] == "UPDATED"
+    assert upd_out["installed_version"] == "99.1.0"
+    assert pip_targets and pip_targets[0][0].endswith("/refs/tags/v99.1.0.zip")

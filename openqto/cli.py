@@ -8,10 +8,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+from . import __version__
 from .adapters import create_adapter
 from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
 from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
 from .models import EITLGateError
+from .updater import maybe_get_update_notice, run_self_update
 from .visualizer import render_layer_disambiguation
 
 
@@ -28,6 +30,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         out_p.write_text(text, encoding="utf-8")
         summary: dict[str, object] = {
             "status": "OK",
+            "openqto_version": __version__,
             "inspection_id": inspection.inspection_id,
             "source_format": inspection.source_format,
             "source_sha256": inspection.source_sha256,
@@ -42,6 +45,9 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         conv_warns = inspection.conversion_info.get("warnings") or []
         if conv_warns:
             summary["conversion_warnings"] = conv_warns
+        update_notice = maybe_get_update_notice()
+        if update_notice is not None:
+            summary["update_notice"] = update_notice
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
         print(text)
@@ -131,8 +137,15 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    code, payload = run_self_update(check_only=bool(args.check), force=bool(args.force))
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return code
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="openqto", description="OpenQTO: Deterministic CAD (DWG/DXF) & OpenBIM (IFC) Quantity Take-Off Engine")
+    p.add_argument("-V", "--version", action="version", version=f"openqto {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     p_insp = sub.add_parser("inspect", help="Inspect DWG/DXF or IFC file(s) and emit canonical JSON + defect report")
@@ -163,6 +176,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_calc.add_argument("--excel-out", help="Optional custom output path for the single-sheet .xlsx file")
     p_calc.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
     p_calc.set_defaults(func=_cmd_calculate)
+
+    p_upd = sub.add_parser("update", help="Check for newer OpenQTO releases or update in-place directly from GitHub")
+    p_upd.add_argument("--check", action="store_true", help="Check latest release status without installing")
+    p_upd.add_argument("--force", action="store_true", help="Force reinstall from GitHub main even if version matches")
+    p_upd.set_defaults(func=_cmd_update)
 
     return p
 
