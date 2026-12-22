@@ -13,6 +13,7 @@ All notable changes to **OpenQTO** are documented in this file.
 - **Portable `QTO_Package.zip` Deliverable**: `openqto calculate` now bundles `QTO_Takeoff.xlsx` and `proofs/` into a portable ZIP archive with working relative hyperlinks across Windows, macOS, and Linux.
 
 ### Changed
+- **Licensing (Source-Available Dual License)**: Relicensed `v0.0.2+` under **PolyForm Noncommercial License 1.0.0** (free strictly for personal/student noncommercial use) with a **Commercial License** required for any work, freelance, company, consulting office, contracting, or multi-user use (`kareem@kareemsafwat.com` / LinkedIn).
 - **Skill-First Architecture (Zero MCP Complexity)**: Replaced MCP setup with direct Agent Skill execution (`openqto-skill.zip` for ChatGPT/Claude/Gemini and direct GitHub `main.zip` install requiring neither `git` nor PyPI for Cursor/Antigravity/Claude Code/Codex/Gemini CLI).
 - Moved `ifcopenshell` to optional `[bim]` extra (`openqto[bim]`) so core installation never breaks on newer Python versions or constrained machines.
 - Shortened `skills/openqto/SKILL.md` description to ≤200 characters for strict Claude/ChatGPT/Gemini Skill uploader compatibility.

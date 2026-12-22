@@ -144,6 +144,7 @@ def build_skill_zip(out_zip: Path, cadkit_tgz: Path | None = None) -> Path:
 
         entries: list[tuple[Path, str]] = [
             (skill_md, "openqto/SKILL.md"),
+            (REPO_ROOT / "LICENSE", "openqto/LICENSE"),
             (REPO_ROOT / "NOTICE", "openqto/NOTICE"),
             (skill_src / "references" / "mapping_and_sheetspec.md", "openqto/references/mapping_and_sheetspec.md"),
             (skill_src / "scripts" / "openqto_run.py", "openqto/scripts/openqto_run.py"),

@@ -81,6 +81,12 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 
 </details>
 
-## License
+## License & Commercial Use
 
-Open-source under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md) for third-party attributions and trademark details.
+OpenQTO (`v0.0.2+`) is **Source-Available** and dual-licensed:
+
+- **Free (Personal & Student Use Only):** Licensed under the [**PolyForm Noncommercial License 1.0.0**](LICENSE) strictly for personal study, students, learning, and noncommercial testing.
+- **Commercial License Required for Any Work Use:** Any commercial or professional work use — including **freelancers**, **companies**, **consulting offices**, **contractors**, or **any team of more than one user** — requires a paid commercial license.
+- **Request a Commercial License:** Email [**kareem@kareemsafwat.com**](mailto:kareem@kareemsafwat.com) or message Kareem Safwat on LinkedIn (links at [kareemsafwat.com](https://kareemsafwat.com)).
+
+See [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md) for third-party attributions and trademark details.
