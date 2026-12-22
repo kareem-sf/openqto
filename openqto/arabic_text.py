@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Any
 
 UNICODE_ESC_RE = re.compile(r"\\[Uu]\+([0-9A-Fa-f]{4})")
 MIF_ESC_RE = re.compile(r"\\[Mm]\+([1-5])([0-9A-Fa-f]{4})")

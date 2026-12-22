@@ -1,15 +1,15 @@
-"""Dynamic AI-Authored Single-Sheet QTO Excel Renderer — Pure Basic Black & White Style & True Dynamic Row Heights."""
+"""Dynamic AI-Authored Single-Sheet QTO Excel Renderer: Pure Basic Black & White Style & True Dynamic Row Heights."""
 
 from __future__ import annotations
 
-from collections import defaultdict
 import math
 import os
-from pathlib import Path
 import re
 import tempfile
-from typing import Any
 import zipfile
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -244,7 +244,7 @@ def _estimate_wrapped_lines(text: str, col_width: float) -> int:
     """Computes exact number of wrapped lines for a text cell given its actual assigned column width."""
     if not text:
         return 1
-    usable_chars = max(7, int(math.floor((col_width - 3.0) * 0.88)))
+    usable_chars = max(7, math.floor((col_width - 3.0) * 0.88))
     total_lines = 0
     for paragraph in text.splitlines() or [""]:
         p = paragraph.strip()
@@ -534,7 +534,7 @@ def render_single_sheet_qto_excel(
 
     last_table_row = cur_row - 1
 
-    # Audit Notes Footer (2 Blank Rows below Table — Light Grey Header + Plain Black/White Rows)
+    # Audit Notes Footer (2 Blank Rows below Table: Light Grey Header + Plain Black/White Rows)
     footer_notes: list[str] = []
     if result.quarantined_defects:
         for qd in result.quarantined_defects[:12]:

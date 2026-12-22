@@ -198,13 +198,13 @@ def _iter_step_statements(raw_text: str) -> tuple[str, dict[int, tuple[str, str]
 
 
 def _detect_length_scale(entities: dict[int, tuple[str, str]]) -> float:
-    for _, (etype, args_raw) in entities.items():
+    for etype, args_raw in entities.values():
         if etype == "IFCSIUNIT":
             parts = _split_top_level(args_raw)
             if len(parts) >= 4 and "LENGTHUNIT" in parts[1].upper() and "METRE" in parts[3].upper():
                 pref = parts[2].strip(".").upper()
                 return _PREFIX_SCALE.get(pref, 1.0)
-    for _, (etype, args_raw) in entities.items():
+    for etype, args_raw in entities.values():
         if etype == "IFCCONVERSIONBASEDUNIT":
             up = args_raw.upper()
             if "LENGTHUNIT" in up:
@@ -237,7 +237,7 @@ def parse_ifc_step_file(spath: Path) -> tuple[str, dict[str, float | None], list
 
     # 2. Spatial containment (element -> storey)
     elem_to_storey: dict[int, tuple[str, float | None]] = {}
-    for _, (etype, args_raw) in entities.items():
+    for etype, args_raw in entities.values():
         if etype == "IFCRELCONTAINEDINSPATIALSTRUCTURE":
             parts = _split_top_level(args_raw)
             if len(parts) >= 6:
@@ -259,7 +259,7 @@ def parse_ifc_step_file(spath: Path) -> tuple[str, dict[str, float | None], list
                     type_names[eid] = t
 
     elem_to_type: dict[int, str] = {}
-    for _, (etype, args_raw) in entities.items():
+    for etype, args_raw in entities.values():
         if etype == "IFCRELDEFINESBYTYPE":
             parts = _split_top_level(args_raw)
             if len(parts) >= 6:
@@ -330,7 +330,7 @@ def parse_ifc_step_file(spath: Path) -> tuple[str, dict[str, float | None], list
 
     elem_qtos: dict[int, dict[str, float]] = {}
     elem_has_qto: dict[int, bool] = {}
-    for _, (etype, args_raw) in entities.items():
+    for etype, args_raw in entities.values():
         if etype == "IFCRELDEFINESBYPROPERTIES":
             parts = _split_top_level(args_raw)
             if len(parts) >= 6:
@@ -343,6 +343,20 @@ def parse_ifc_step_file(spath: Path) -> tuple[str, dict[str, float | None], list
                             elem_qtos.setdefault(oid, {}).update(qvals)
                             if is_qto:
                                 elem_has_qto[oid] = True
+
+    def _pick_ifc_qty(qlow: dict[str, float], keys: tuple[str, ...], scale_pow: int = 0) -> float:
+        for k in keys:
+            if k in qlow and qlow[k] > 0:
+                val = qlow[k]
+                # IFC Qto_* values exported by Revit/ArchiCAD are normally in project units when > plausible m
+                if scale_pow == 1 and l_scale < 0.05 and val > 50.0:
+                    val *= l_scale
+                elif scale_pow == 2 and l_scale < 0.05 and val > 10000.0:
+                    val *= l_scale * l_scale
+                elif scale_pow == 3 and l_scale < 0.05 and val > 100000.0:
+                    val *= l_scale ** 3
+                return round(float(val), 5)
+        return 0.0
 
     # 5. Extract building/MEP/civil elements
     raw_elements: list[dict[str, Any]] = []
@@ -361,27 +375,12 @@ def parse_ifc_step_file(spath: Path) -> tuple[str, dict[str, float | None], list
 
         storey_name, storey_elev = elem_to_storey.get(eid, ("Unassigned_Spatial_Container", None))
         qvals = dict(elem_qtos.get(eid, {}))
+        qlow = {k.lower(): v for k, v in qvals.items()}
         has_qto = bool(elem_has_qto.get(eid, False))
 
-        # Normalize key quantities from Qto_* / BaseQuantities
-        def _pick(keys: tuple[str, ...], scale_pow: int = 0) -> float:
-            qlow = {k.lower(): v for k, v in qvals.items()}
-            for k in keys:
-                if k in qlow and qlow[k] > 0:
-                    val = qlow[k]
-                    # IFC Qto_* values exported by Revit/ArchiCAD are normally in project units when > plausible m
-                    if scale_pow == 1 and l_scale < 0.05 and val > 50.0:
-                        val *= l_scale
-                    elif scale_pow == 2 and l_scale < 0.05 and val > 10000.0:
-                        val *= l_scale * l_scale
-                    elif scale_pow == 3 and l_scale < 0.05 and val > 100000.0:
-                        val *= l_scale ** 3
-                    return round(float(val), 5)
-            return 0.0
-
-        length_m = _pick(("length", "perimeter", "overalllength"), scale_pow=1)
-        width_m = _pick(("width", "thickness", "depth", "overallwidth"), scale_pow=1)
-        height_m = _pick(("height", "overallheight", "clearheight"), scale_pow=1)
+        length_m = _pick_ifc_qty(qlow, ("length", "perimeter", "overalllength"), scale_pow=1)
+        width_m = _pick_ifc_qty(qlow, ("width", "thickness", "depth", "overallwidth"), scale_pow=1)
+        height_m = _pick_ifc_qty(qlow, ("height", "overallheight", "clearheight"), scale_pow=1)
 
         # Direct OverallHeight / OverallWidth attributes on IFCDOOR / IFCWINDOW (indices 8, 9 in IFC2x3/IFC4)
         if etype in ("IFCDOOR", "IFCDOORSTANDARDCASE", "IFCWINDOW", "IFCWINDOWSTANDARDCASE"):
@@ -394,7 +393,8 @@ def parse_ifc_step_file(spath: Path) -> tuple[str, dict[str, float | None], list
                 if ow is not None and ow > 0:
                     width_m = round(ow * l_scale if (l_scale < 0.05 and ow > 20.0) else ow, 4)
 
-        net_area_m2 = _pick(
+        net_area_m2 = _pick_ifc_qty(
+            qlow,
             ("netarea", "netsidearea", "netfootprintarea", "area", "grossarea", "grosssidearea", "grossfootprintarea"),
             scale_pow=2,
         )
@@ -406,7 +406,7 @@ def parse_ifc_step_file(spath: Path) -> tuple[str, dict[str, float | None], list
         ):
             net_area_m2 = round(width_m * height_m, 4)
 
-        net_volume_m3 = _pick(("netvolume", "volume", "grossvolume"), scale_pow=3)
+        net_volume_m3 = _pick_ifc_qty(qlow, ("netvolume", "volume", "grossvolume"), scale_pow=3)
         if net_volume_m3 <= 0 and net_area_m2 > 0 and width_m > 0 and "WALL" in etype:
             net_volume_m3 = round(net_area_m2 * width_m, 5)
 

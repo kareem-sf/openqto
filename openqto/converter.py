@@ -12,7 +12,6 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-
 INT_GROUP_CODES = (
     set(range(60, 80))
     | set(range(90, 100))
@@ -133,7 +132,7 @@ def _find_oda_converter() -> str | None:
     candidates: list[Path] = []
     if system == "Windows":
         local_app = Path(os.environ.get("LOCALAPPDATA", ""))
-        prog_files = Path(os.environ.get("ProgramFiles", "C:/Program Files"))
+        prog_files = Path(os.environ.get("PROGRAMFILES", "C:/Program Files"))
         for root in (local_app / "qto-engine" / "tools", local_app / "ODA", prog_files / "ODA"):
             if root.exists():
                 candidates.extend(sorted(root.glob("**/ODAFileConverter.exe"), reverse=True))
@@ -305,7 +304,7 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
             cmd = [oda_bin, str(in_stage), str(out_stage), "ACAD2018", "DXF", "0", "1", src.name]
             if platform.system() == "Linux" and not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
                 cmd = ["xvfb-run", "-a", *cmd]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
             produced = out_stage / f"{src.stem}.dxf"
             if proc.returncode == 0 and produced.exists() and produced.stat().st_size > 0:
                 shutil.move(str(produced), str(target_dxf))
@@ -339,6 +338,7 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
             capture_output=True,
             text=True,
             timeout=120,
+            check=False,
         )
         if proc.returncode == 0 and target_dxf.exists() and target_dxf.stat().st_size > 128:
             if proc.stderr.strip():
@@ -358,7 +358,7 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
     if dwg2dxf_bin:
         raw_tmp = out_dir / f"{src.stem}_{sha}_raw.dxf"
         cmd = [dwg2dxf_bin, "-y", "-o", str(raw_tmp), str(src)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120, check=False)
         if raw_tmp.exists() and raw_tmp.stat().st_size > 128:
             fixed_cnt = sanitize_libredwg_dxf_inplace(raw_tmp, target_dxf)
             warnings.append(

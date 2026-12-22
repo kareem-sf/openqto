@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from .adapters import create_adapter
 from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
@@ -127,7 +127,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="openqto", description="OpenQTO — Deterministic CAD (DWG/DXF) & OpenBIM (IFC) Quantity Take-Off Engine")
+    p = argparse.ArgumentParser(prog="openqto", description="OpenQTO: Deterministic CAD (DWG/DXF) & OpenBIM (IFC) Quantity Take-Off Engine")
     sub = p.add_subparsers(dest="command", required=True)
 
     p_insp = sub.add_parser("inspect", help="Inspect DWG/DXF or IFC file(s) and emit canonical JSON + defect report")

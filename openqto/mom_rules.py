@@ -65,7 +65,7 @@ MOM_PROFILES: dict[str, MOMProfile] = {
     "LOCAL_EXACT": MOMProfile(
         code="LOCAL_EXACT",
         name="Exact Geometric Net (Local Engineering Strict Net / المصري الهندسي الصافي)",
-        description="100% geometric net deduction (0.00 m² threshold — deducts all openings regardless of size) while recording Gross, Deducted, and Net side-by-side.",
+        description="100% geometric net deduction (0.00 m² threshold: deducts all openings regardless of size) while recording Gross, Deducted, and Net side-by-side.",
         min_wall_opening_deduction_m2=0.0,
         min_slab_void_deduction_m2=0.0,
         deduct_columns_in_walls=True,

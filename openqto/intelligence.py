@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import ezdxf
-from ._geom_compat import Point, Polygon, STRtree, box
 
+from ._geom_compat import Point, Polygon, box
 from .arabic_text import decode_cad_text
 from .geometry_ops import ExtractedGeomItem
 from .models import (
@@ -23,7 +23,6 @@ from .models import (
     ViewCluster,
     ViewType,
 )
-
 
 INSUNITS_MAP: dict[int, tuple[str, float | None]] = {
     0: ("Unitless", None),
@@ -375,7 +374,7 @@ def extract_spot_levels(texts: list[DecodedTextEntity], views: list[ViewCluster]
         by_view[lv.view_id].append(lv.elevation_value)
 
     for vid, vals in by_view.items():
-        uniq = sorted(set(round(v, 3) for v in vals))
+        uniq = sorted({round(v, 3) for v in vals})
         for i in range(len(uniq) - 1):
             diff = round(uniq[i + 1] - uniq[i], 4)
             if diff > 0.15:
@@ -430,7 +429,7 @@ def reconstruct_cad_schedules(
     for y, xmin, xmax in horiz_segments:
         w = xmax - xmin
         tol = max(0.05, w * 0.03)
-        key = (int(round(xmin / tol)), int(round(xmax / tol)))
+        key = (round(xmin / tol), round(xmax / tol))
         span_groups[key].append((y, xmin, xmax))
 
     sched_idx = 1
@@ -615,7 +614,7 @@ def locate_on_grid(grid: GridAxisSystem, bbox: list[float]) -> str:
         labels = [str(a["label"]) for a in axes]
         span_total = max(1e-6, coords[-1] - coords[0])
         snap_tol = span_total * 0.02
-        for c_val, lbl in zip(coords, labels):
+        for c_val, lbl in zip(coords, labels, strict=True):
             if abs(val - c_val) <= snap_tol:
                 return lbl
         if val < coords[0]:
@@ -712,7 +711,6 @@ def check_dimensions_sanity(doc: ezdxf.document.Drawing) -> list[DimensionSanity
             if displayed <= 1e-6:
                 continue
 
-            ratio = round(displayed / geom_dist, 4)
             # Note: aligned distance vs rotated linear projection only triggers mismatch if displayed != actual_meas or DIMLFAC != 1
             ref_dist = actual_meas if actual_meas > 1e-6 else geom_dist
             ref_ratio = displayed / ref_dist

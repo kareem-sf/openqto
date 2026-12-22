@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import json
-import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,7 +11,6 @@ from typing import Any
 ENGINE_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_ROOT))
 
-import ezdxf
 import ifcopenshell
 import ifcopenshell.geom
 import numpy as np
@@ -64,7 +62,7 @@ def eval_calibrated_mena_ground_truth() -> dict[str, Any]:
     storey_h = float(deltas[0]["delta"]) if deltas else 0.0
 
     def _build_mapping(mom_code: str) -> dict[str, Any]:
-        disps = {l["name"]: {"status": "EXCLUDED"} for l in idict["layers_or_classes"]}
+        disps = {layer["name"]: {"status": "EXCLUDED"} for layer in idict["layers_or_classes"]}
         disps["A-WALL-200"] = {
             "status": "MAPPED",
             "code": "04 22 00",
@@ -186,7 +184,7 @@ def eval_real_world_independent_qto_audit() -> list[dict[str, Any]]:
     ]:
         fpath = rw_dir / ifc_name
         model = ifcopenshell.open(str(fpath))
-        raw_elems = [e for e in model.by_type(target_class)]
+        raw_elems = list(model.by_type(target_class))
         # Independently compute signed mesh volume sum via raw OpenCASCADE settings
         settings = ifcopenshell.geom.settings()
         settings.set(settings.USE_WORLD_COORDS, True)
@@ -211,11 +209,11 @@ def eval_real_world_independent_qto_audit() -> list[dict[str, Any]]:
         idict = insp.to_dict()
         idict["inspection_sha256"] = compute_inspection_hash(idict)
         disps = {}
-        for l in idict["layers_or_classes"]:
-            if l["name"].startswith(f"{target_class}::"):
-                disps[l["name"]] = {"status": "MAPPED", "measurement_mode": "ifc_net_volume"}
+        for layer in idict["layers_or_classes"]:
+            if layer["name"].startswith(f"{target_class}::"):
+                disps[layer["name"]] = {"status": "MAPPED", "measurement_mode": "ifc_net_volume"}
             else:
-                disps[l["name"]] = {"status": "EXCLUDED"}
+                disps[layer["name"]] = {"status": "EXCLUDED"}
         mp = {
             "inspection_id": idict["inspection_id"],
             "source_sha256": idict["source_sha256"],
@@ -248,7 +246,7 @@ def eval_real_world_independent_qto_audit() -> list[dict[str, Any]]:
     indep_idoors = sum(1 for e in doc10.modelspace().query("INSERT") if e.dxf.get("layer") == "I-DOORS")
     id10 = insp10.to_dict()
     id10["inspection_sha256"] = compute_inspection_hash(id10)
-    disps10 = {l["name"]: {"status": "EXCLUDED"} for l in id10["layers_or_classes"]}
+    disps10 = {layer["name"]: {"status": "EXCLUDED"} for layer in id10["layers_or_classes"]}
     disps10["I-DOORS"] = {"status": "MAPPED", "measurement_mode": "block_count"}
     qres10 = run_calculation([dwg10], id10, {
         "inspection_id": id10["inspection_id"],

@@ -2,7 +2,7 @@
 name: openqto
 description: Deterministic AutoCAD (DWG/DXF) and Revit/BIM (IFC) Quantity Take-Off (QTO) for engineers. Use for take-offs, counts, areas, lengths, volumes, and Excel QTO sheets in Arabic or English.
 ---
-# OpenQTO — Prompt-First Quantity Take-Off for Engineers
+# OpenQTO: Prompt-First Quantity Take-Off for Engineers
 
 Provide accurate, 100% deterministic engineering Quantity Take-Off (QTO) on AutoCAD (`DWG`/`DXF`) and Revit/OpenBIM (`IFC2x3`, `IFC4`, `IFC4.3`) files while speaking in plain, friendly engineering language tailored for non-technical Quantity Surveyors and Technical Office Engineers.
 
@@ -26,7 +26,7 @@ Provide accurate, 100% deterministic engineering Quantity Take-Off (QTO) on Auto
 - For any takeoff layer with an ambiguous name (`Layer1`, `0`, `Misc`), generate its highlighted visual preview (`disambiguate`) and display the image directly to the engineer.
 
 ### Step 2: Concise Engineering Check-In (or Best-Practices Mode)
-- **Engineer-in-the-Loop (Default)**: Present a brief 3–4 bullet summary of the drawing contents and ask **2–3 short multiple-choice engineering questions**:
+- **Engineer-in-the-Loop (Default)**: Present a brief 3-4 bullet summary of the drawing contents and ask **2-3 short multiple-choice engineering questions**:
   1. Preferred **Method of Measurement** (**POMI**, **NRM2**, **CESMM4**, or **Exact Net / Local Practice**).
   2. Clarification of any unclear layer shown in the highlighted image or any physical height/unit genuinely absent from the drawing.
   3. Let the engineer know they can also reply *"Use engineering best practices"* / *"اشتغل بأفضل الممارسات الهندسية"* to proceed immediately.

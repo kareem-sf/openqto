@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
 import sys
 import tempfile
 import zipfile
+from pathlib import Path
 
 
 def _bootstrap_vendor_bundle(scripts_dir: Path) -> None:

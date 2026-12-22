@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
-
 DefectSeverity = Literal["BLOCKER", "HIGH", "MEDIUM", "INFO"]
 LayerRoleHint = Literal["CANDIDATE_TAKEOFF", "CANDIDATE_ANNOTATION", "XREF_BACKGROUND", "AMBIGUOUS"]
 LayerDisposition = Literal["MAPPED", "EXCLUDED", "DEFERRED"]

@@ -7,11 +7,11 @@ import json
 import math
 import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any
 
 from ._geom_compat import LineString, Point, Polygon, box
-
 from .adapters import compute_sha256, create_adapter
 
 if TYPE_CHECKING:
@@ -43,7 +43,7 @@ def compute_inspection_hash(inspection_dict: dict[str, Any]) -> str:
         {
             "inspection_id": inspection_dict.get("inspection_id"),
             "source_sha256": inspection_dict.get("source_sha256"),
-            "layers": [l.get("name") for l in inspection_dict.get("layers_or_classes", [])],
+            "layers": [layer.get("name") for layer in inspection_dict.get("layers_or_classes", [])],
         },
         sort_keys=True,
     )
@@ -135,7 +135,7 @@ def validate_mapping_contract(
     )
 
     # 7. 100% Layer / Class Disposition Accounting & Zero-Invented-Dimension Gate
-    inspected_layers = {str(l.get("name")) for l in inspection_dict.get("layers_or_classes", [])}
+    inspected_layers = {str(layer.get("name")) for layer in inspection_dict.get("layers_or_classes", [])}
     dispositions = mapping.get("dispositions")
     if not isinstance(dispositions, dict):
         violations.append("Missing mandatory 'dispositions' dictionary accounting for every layer/class.")
@@ -162,12 +162,15 @@ def validate_mapping_contract(
                     violations.append(f"Mapped layer/class '{lname}' is missing mandatory 'measurement_mode'.")
 
                 # Hard block 2D floor height extrusion on Elevation or Section sheets
-                if mode in ("vertical_wall_area", "volume_extruded") and is_cad:
-                    if any(vt in ("ELEVATION", "SECTION") for vt in selected_view_types):
-                        violations.append(
-                            f"Layer '{lname}' requests '{mode}' on an ELEVATION/SECTION view ({selected_view_types}); "
-                            "extruding 2D vertical elevations by floor height is physically invalid."
-                        )
+                if (
+                    mode in ("vertical_wall_area", "volume_extruded")
+                    and is_cad
+                    and any(vt in ("ELEVATION", "SECTION") for vt in selected_view_types)
+                ):
+                    violations.append(
+                        f"Layer '{lname}' requests '{mode}' on an ELEVATION/SECTION view ({selected_view_types}); "
+                        "extruding 2D vertical elevations by floor height is physically invalid."
+                    )
 
                 # Verify vertical height / thickness presence and anti-hallucination evidence in DELEGATED mode
                 if mode == "vertical_wall_area":
@@ -176,12 +179,13 @@ def validate_mapping_contract(
                         violations.append(
                             f"Layer '{lname}' uses 'vertical_wall_area' without a valid positive height_m."
                         )
-                    elif approval_mode == "DELEGATED_BEST_PRACTICES":
-                        if not _verify_dimension_evidence_exists(inspection_dict, dcfg.get("dimension_evidence_ref")):
-                            violations.append(
-                                f"E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
-                                "in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref from the drawing."
-                            )
+                    elif approval_mode == "DELEGATED_BEST_PRACTICES" and not _verify_dimension_evidence_exists(
+                        inspection_dict, dcfg.get("dimension_evidence_ref")
+                    ):
+                        violations.append(
+                            f"E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
+                            "in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref from the drawing."
+                        )
 
                 if mode == "volume_extruded":
                     h_val = dcfg.get("height_m")
@@ -189,12 +193,13 @@ def validate_mapping_contract(
                         violations.append(
                             f"Layer '{lname}' uses 'volume_extruded' without a valid positive height_m/depth_m."
                         )
-                    elif approval_mode == "DELEGATED_BEST_PRACTICES":
-                        if not _verify_dimension_evidence_exists(inspection_dict, dcfg.get("dimension_evidence_ref")):
-                            violations.append(
-                                f"E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
-                                "in DELEGATED_BEST_PRACTICES mode without verified drawing evidence."
-                            )
+                    elif approval_mode == "DELEGATED_BEST_PRACTICES" and not _verify_dimension_evidence_exists(
+                        inspection_dict, dcfg.get("dimension_evidence_ref")
+                    ):
+                        violations.append(
+                            f"E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
+                            "in DELEGATED_BEST_PRACTICES mode without verified drawing evidence."
+                        )
 
     if violations:
         err_code = (
@@ -231,9 +236,7 @@ def _verify_dimension_evidence_exists(inspection_dict: dict[str, Any], evidence_
     if ref.startswith("CALLOUT:"):
         needle = ref.split(":", 1)[1].strip().lower()
         return any(needle in str(c.get("text", "")).lower() or needle == str(c.get("handle", "")).lower() for c in intel.get("inline_callouts", []))
-    if ref == "USER_EXPLICIT_PROMPT":
-        return True
-    return False
+    return ref == "USER_EXPLICIT_PROMPT"
 
 
 def run_calculation(

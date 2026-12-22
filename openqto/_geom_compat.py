@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from typing import Any
 
 _FORCE_PURE = os.environ.get("OPENQTO_FORCE_PURE_GEOM", "").strip().lower() in ("1", "true", "yes")
 
@@ -92,8 +93,8 @@ if not HAS_SHAPELY:
         o2 = _orient(a[0], a[1], b[0], b[1], d[0], d[1])
         o3 = _orient(c[0], c[1], d[0], d[1], a[0], a[1])
         o4 = _orient(c[0], c[1], d[0], d[1], b[0], b[1])
-        if (o1 > _EPS and o2 < -_EPS or o1 < -_EPS and o2 > _EPS) and (
-            o3 > _EPS and o4 < -_EPS or o3 < -_EPS and o4 > _EPS
+        if ((o1 > _EPS and o2 < -_EPS) or (o1 < -_EPS and o2 > _EPS)) and (
+            (o3 > _EPS and o4 < -_EPS) or (o3 < -_EPS and o4 > _EPS)
         ):
             return True
         if abs(o1) <= _EPS and _on_segment(a[0], a[1], b[0], b[1], c[0], c[1]):
@@ -102,9 +103,7 @@ if not HAS_SHAPELY:
             return True
         if abs(o3) <= _EPS and _on_segment(c[0], c[1], d[0], d[1], a[0], a[1]):
             return True
-        if abs(o4) <= _EPS and _on_segment(c[0], c[1], d[0], d[1], b[0], b[1]):
-            return True
-        return False
+        return abs(o4) <= _EPS and _on_segment(c[0], c[1], d[0], d[1], b[0], b[1])
 
     def _is_convex_ccw(ring: list[tuple[float, float]]) -> tuple[bool, list[tuple[float, float]]]:
         pts = ring[:-1] if len(ring) >= 2 and ring[0] == ring[-1] else list(ring)
@@ -188,13 +187,11 @@ if not HAS_SHAPELY:
             if den < 0:
                 if t > t1:
                     return None
-                if t > t0:
-                    t0 = t
+                t0 = max(t0, t)
             else:
                 if t < t0:
                     return None
-                if t < t1:
-                    t1 = t
+                t1 = min(t1, t)
         if t0 > t1:
             return None
         return (
@@ -350,8 +347,7 @@ if not HAS_SHAPELY:
                 for i in range(len(self.coords) - 1):
                     a, b = self.coords[i], self.coords[i + 1]
                     d = _point_to_seg_dist(other.x, other.y, a[0], a[1], b[0], b[1])
-                    if d < best:
-                        best = d
+                    best = min(best, d)
                 return best
             if isinstance(other, LineString):
                 if self.intersects(other):
@@ -536,10 +532,7 @@ if not HAS_SHAPELY:
                     return False
                 if not _point_in_ring(other.x, other.y, self.exterior.coords[:-1]):
                     return False
-                for h in self.interiors:
-                    if _point_in_ring(other.x, other.y, h.coords[:-1]):
-                        return False
-                return True
+                return all(not _point_in_ring(other.x, other.y, h.coords[:-1]) for h in self.interiors)
             if isinstance(other, Polygon):
                 return self.contains(other.representative_point())
             return False
@@ -618,10 +611,9 @@ if not HAS_SHAPELY:
             return Polygon([])
 
         def difference(self, other: BaseGeometry) -> BaseGeometry:
-            if isinstance(other, Polygon) and not other.is_empty:
-                if self.contains(other.representative_point()):
-                    new_holes = [h.coords[:-1] for h in self.interiors] + [other.exterior.coords[:-1]]
-                    return Polygon(self.exterior.coords[:-1], holes=new_holes)
+            if isinstance(other, Polygon) and not other.is_empty and self.contains(other.representative_point()):
+                new_holes = [h.coords[:-1] for h in self.interiors] + [other.exterior.coords[:-1]]
+                return Polygon(self.exterior.coords[:-1], holes=new_holes)
             return self
 
         def union(self, other: BaseGeometry) -> BaseGeometry:

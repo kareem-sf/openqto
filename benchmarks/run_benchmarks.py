@@ -220,7 +220,7 @@ def run_corpus_benchmark(tag: str) -> dict[str, Any]:
             str(res_file),
             *[str(p) for p in fpaths],
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
         if proc.returncode == 0 and res_file.exists():
             rec = json.loads(res_file.read_text(encoding="utf-8"))
         else:

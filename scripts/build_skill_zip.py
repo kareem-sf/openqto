@@ -20,7 +20,6 @@ Archive contains <= 10 files (~3.8 MB total):
 from __future__ import annotations
 
 import argparse
-from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -28,6 +27,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CADKIT_WASM_VERSION = "0.5.8"

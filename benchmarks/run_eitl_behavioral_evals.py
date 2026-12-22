@@ -15,7 +15,7 @@ ENGINE_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ENGINE_ROOT))
 
 from openqto.adapters import DXFAdapter, create_adapter
-from openqto.calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
+from openqto.calculator import compute_inspection_hash, run_calculation
 from openqto.models import EITLGateError
 from openqto.visualizer import render_layer_disambiguation
 
@@ -101,7 +101,7 @@ def run_behavioral_evals() -> dict[str, Any]:
             "authorized_by": "Engineer",
             "confirmation_statement": "APPROVED",
         },
-        "dispositions": {l["name"]: {"status": "EXCLUDED"} for l in idict["layers_or_classes"]},
+        "dispositions": {layer["name"]: {"status": "EXCLUDED"} for layer in idict["layers_or_classes"]},
     }
     valid_map["dispositions"]["A-WALL-200"] = {
         "status": "MAPPED",
@@ -162,7 +162,7 @@ def run_behavioral_evals() -> dict[str, Any]:
         "mom_standard": "POMI",
         "active_view_ids": [],
         "approval": {"status": "APPROVED", "mode": "STRICT_EITL", "authorized_by": "Eng", "confirmation_statement": "APPROVED"},
-        "dispositions": {l["name"]: {"status": "EXCLUDED"} for l in insp_mv["layers_or_classes"]},
+        "dispositions": {layer["name"]: {"status": "EXCLUDED"} for layer in insp_mv["layers_or_classes"]},
     }
     _expect_gate_block("06_Block_MultiView_Without_Target_Region", m6, insp_override=insp_mv, files_override=[multiview_dxf])
 

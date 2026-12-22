@@ -8,14 +8,25 @@ import pickle
 import tempfile
 import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
+from .. import __version__
 from .._geom_compat import STRtree, box
+from ..models import (
+    CanonicalInspection,
+    DefectItem,
+    DrawingIntelligence,
+    LayerOrClassProfile,
+    SpotLevelItem,
+    ViewCluster,
+)
 from ._ifc_step_fallback import parse_ifc_step_file
+from .base import BaseQTOAdapter, compute_sha256
 
 _FORCE_PURE_IFC = os.environ.get("OPENQTO_FORCE_PURE_IFC", "").strip().lower() in ("1", "true", "yes")
 HAS_IFCOPENSHELL = False
@@ -30,18 +41,6 @@ if not _FORCE_PURE_IFC:
     except ImportError:
         HAS_IFCOPENSHELL = False
 
-from .. import __version__
-from ..models import (
-    CanonicalInspection,
-    DefectItem,
-    DrawingIntelligence,
-    LayerOrClassProfile,
-    SpotLevelItem,
-    ViewCluster,
-)
-from .base import BaseQTOAdapter, compute_sha256
-
-
 SKIP_IFC_CLASSES = (
     "IfcOpeningElement",
     "IfcSpace",
@@ -55,7 +54,7 @@ SKIP_IFC_CLASSES = (
     "IfcVirtualElement",
 )
 
-_MEM_IFC_CACHE: dict[str, tuple[list["ExtractedIFCElement"], list[str], dict[str, float | None]]] = {}
+_MEM_IFC_CACHE: dict[str, tuple[list[ExtractedIFCElement], list[str], dict[str, float | None]]] = {}
 
 
 @dataclass

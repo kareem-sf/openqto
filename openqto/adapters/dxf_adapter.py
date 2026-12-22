@@ -13,9 +13,9 @@ from typing import Any
 
 import ezdxf
 from ezdxf import recover as ezrecover
-from .._geom_compat import HAS_SHAPELY, Point, STRtree
 
 from .. import __version__
+from .._geom_compat import HAS_SHAPELY, Point, STRtree
 from ..arabic_text import safe_cad_identifier
 from ..converter import ConversionResult, ensure_dxf
 from ..geometry_ops import (
@@ -28,8 +28,8 @@ from ..geometry_ops import (
     extract_xclip_polygon,
 )
 from ..intelligence import (
-    DecodedTextEntity,
     INSUNITS_MAP,
+    DecodedTextEntity,
     build_drawing_intelligence,
     detect_views_and_clusters,
     extract_all_texts,
@@ -41,7 +41,6 @@ from ..models import (
     LayerRoleHint,
 )
 from .base import BaseQTOAdapter, compute_sha256
-
 
 ANNOTATION_OR_ENTOURAGE_LAYER_RE = re.compile(
     r"(?:^defpoints$|dim|dims|anno|text|txt|note|title|border|frame|grid|axis|axes|sect|elev|symb|legend|north|tag|"
@@ -153,11 +152,8 @@ class DXFAdapter(BaseQTOAdapter):
         # 3. Expand non-uniformly scaled geometric blocks with modest primitive count (e.g., parametric slabs/panels)
         sx = float(entity.dxf.get("xscale", 1.0))
         sy = float(entity.dxf.get("yscale", 1.0))
-        if abs(abs(sx) - abs(sy)) > 1e-3 and bsize <= 40:
-            return True
-
         # Otherwise treat as a countable component block (Doors, Windows, Fixtures, Columns, Furniture, Trees)
-        return False
+        return abs(abs(sx) - abs(sy)) > 1e-3 and bsize <= 40
 
     def extract_entities(
         self, max_sagitta_m: float = 0.001

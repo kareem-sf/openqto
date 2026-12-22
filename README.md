@@ -4,9 +4,9 @@
 
 **English** | **[العربية](README.ar.md)**
 
-**OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate, 100% deterministic **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)** and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, Cursor, Antigravity, Claude Code, or Codex — using plain engineering prompts.**
+**OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate, 100% deterministic **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)** and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, Cursor, Antigravity, Claude Code, or Codex** using plain engineering prompts.
 
-No coding. No cloud servers. No MCP setup. No expensive QTO software licenses. Your drawings stay 100% private.
+No coding. No cloud servers. No complex setup. No expensive QTO software licenses. Your drawings stay 100% private.
 
 ---
 
@@ -19,7 +19,7 @@ Consumer chat apps run Python inside an offline sandbox (they cannot install pac
 1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (do not unzip it).
 2. **Upload it once** in your AI app:
    - **ChatGPT (Web / Desktop):** Sidebar → **Plugins** → **Skills** tab → **Add** → **Upload from your computer** → select `openqto-skill.zip`.
-   - **Claude (Web / Desktop — all plans incl. Free):** Make sure **Settings → Capabilities → Code execution** is ON → **Customize** → **Skills** → **+** → **Upload a skill** → select `openqto-skill.zip`.
+   - **Claude (Web / Desktop, all plans including Free):** Make sure **Settings → Capabilities → Code execution** is ON → **Customize** → **Skills** → **+** → **Upload a skill** → select `openqto-skill.zip`.
    - **Gemini (Web / Enterprise):** **Skills** → **+** → **Upload skill** → select `openqto-skill.zip`.
    - *(Tip: If your account does not show a Skills tab yet, upload `openqto-skill.zip` once into a **ChatGPT Project** or **Claude Project** as a Project File.)*
 3. **Start taking off with plain prompts:** Attach any **`.dwg`**, **`.dxf`**, or **`.ifc`** drawing and write:
@@ -31,7 +31,7 @@ Consumer chat apps run Python inside an offline sandbox (they cannot install pac
 
 ### Option 2: Cursor, Antigravity, Claude Code, Codex, or Gemini CLI (One Prompt Only)
 
-These AI assistants have built-in local tool execution — no manual downloads needed. Paste this single prompt once:
+These AI assistants have built-in local tool execution, so no manual downloads are needed. Paste this single prompt once:
 
 ```text
 Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md instructions so it is ready for my drawings, then confirm in one short sentence when done.
@@ -61,11 +61,11 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 
 ## What You Get Back
 
-- **Exact Engineering Calculations (Zero AI Guessing):** Every length, area, volume, opening deduction, and count is measured geometrically from the actual CAD/BIM elements — never estimated in the AI's head.
+- **Exact Engineering Calculations (Zero AI Guessing):** Every length, area, volume, opening deduction, and count is measured geometrically from the actual CAD/BIM elements, never estimated by the AI.
 - **Visual Highlights for Mystery Layers:** If your drawing has unclear layers like `Layer1` or `0`, the AI renders a high-contrast picture highlighting those elements in red and asks what they represent.
 - **Clean Black & White Single-Sheet Excel + Portable Proof Package (`QTO_Package.zip`):**
   - Classic Technical Office style: plain white cells, pure black text, light-grey header row, collapsible `[+/-]` item groups, **live Excel formulas** (`=ROUND` and `=SUBTOTAL`), and tight dynamic row heights with zero cut-off text.
-  - Pure physical QTO (`m`, `m²`, `m³`, `No.`) — free of commercial BOQ pricing clutter or unrequested waste percentages.
+  - Pure physical QTO (`m`, `m²`, `m³`, `No.`), free of commercial BOQ pricing clutter or unrequested waste percentages.
   - Delivered as a portable `QTO_Package.zip` (`QTO_Takeoff.xlsx` + `proofs/` with working relative hyperlinks) plus key visual proof images shown directly in chat.
 - **Built-In Drafting Safeguards:** Automatically handles double-line walls without counting twice, curved arches, dynamic blocks, 3D BIM door/window void deductions, scale (`DIMLFAC`) traps, duplicate overlapping lines, and corrupted Arabic AutoCAD text.
 
@@ -86,7 +86,7 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 OpenQTO (`v0.0.2+`) is **Source-Available** and dual-licensed:
 
 - **Free (Personal & Student Use Only):** Licensed under the [**PolyForm Noncommercial License 1.0.0**](LICENSE) strictly for personal study, students, learning, and noncommercial testing.
-- **Commercial License Required for Any Work Use:** Any commercial or professional work use — including **freelancers**, **companies**, **consulting offices**, **contractors**, or **any team of more than one user** — requires a paid commercial license.
+- **Commercial License Required for Any Work Use:** Any commercial or professional work use (including **freelancers**, **companies**, **consulting offices**, **contractors**, or **any team of more than one user**) requires a paid commercial license.
 - **Request a Commercial License:** Email [**kareem@kareemsafwat.com**](mailto:kareem@kareemsafwat.com) or message Kareem Safwat on LinkedIn (links at [kareemsafwat.com](https://kareemsafwat.com)).
 
 See [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md) for third-party attributions and trademark details.

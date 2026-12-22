@@ -26,10 +26,11 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run verification tests (full + offline fallback) & build artifacts
+      - name: Run lint, verification tests (full + offline fallback) & build artifacts
         run: |
           python -m pip install --upgrade pip build pytest
           python -m pip install -e ".[dev]"
+          ruff check openqto scripts skills tests benchmarks
           pytest
           OPENQTO_FORCE_PURE_GEOM=1 OPENQTO_FORCE_PURE_IFC=1 pytest
           python -m build

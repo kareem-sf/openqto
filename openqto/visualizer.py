@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-import math
 import re
+from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any
 
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
-from ._geom_compat import LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree, box
+
+from ._geom_compat import MultiPolygon, Point, Polygon, STRtree, box
 
 if TYPE_CHECKING:
     from .adapters.dxf_adapter import DXFAdapter
@@ -284,7 +286,7 @@ def render_layer_disambiguation(
             fontsize=7.5,
             color="#0044CC",
             fontweight="bold",
-            bbox=dict(boxstyle="round,pad=0.15", fc="#EFF6FF", ec="#93C5FD", alpha=0.88),
+            bbox={"boxstyle": "round,pad=0.15", "fc": "#EFF6FF", "ec": "#93C5FD", "alpha": 0.88},
             zorder=6,
         )
 
@@ -420,7 +422,7 @@ def render_dxf_quantity_proofs(
                 fontsize=6.8,
                 color="#1E293B",
                 fontweight="bold",
-                bbox=dict(boxstyle="round,pad=0.15", fc="#FEF9C3", ec="#CA8A04", alpha=0.88),
+                bbox={"boxstyle": "round,pad=0.15", "fc": "#FEF9C3", "ec": "#CA8A04", "alpha": 0.88},
                 zorder=7,
             )
 
@@ -477,7 +479,7 @@ def render_dxf_quantity_proofs(
                                 f"#{r.entity_handle_or_id}: {r.net_qty:.2f} {r.unit}",
                                 ((r.bbox_m[0] + r.bbox_m[2]) * 0.5, (r.bbox_m[1] + r.bbox_m[3]) * 0.5),
                                 fontsize=7,
-                                bbox=dict(boxstyle="round,pad=0.15", fc="#FEF9C3", ec="#CA8A04", alpha=0.9),
+                                bbox={"boxstyle": "round,pad=0.15", "fc": "#FEF9C3", "ec": "#CA8A04", "alpha": 0.9},
                             )
                     zx0, zy0 = min(b[0] for b in zb), min(b[1] for b in zb)
                     zx1, zy1 = max(b[2] for b in zb), max(b[3] for b in zb)
@@ -485,7 +487,7 @@ def render_dxf_quantity_proofs(
                     axz.set_xlim(zx0 - zw * 0.25, zx1 + zw * 0.25)
                     axz.set_ylim(zy0 - zh * 0.25, zy1 + zh * 0.25)
                     axz.set_aspect("equal", adjustable="datalim")
-                    axz.set_title(f"{grp.title} — Zone: {z_name}", fontsize=9, fontweight="bold")
+                    axz.set_title(f"{grp.title} | Zone: {z_name}", fontsize=9, fontweight="bold")
                     figz.tight_layout()
                     figz.savefig(str(z_file), dpi=180)
                     plt.close(figz)
@@ -548,7 +550,7 @@ def render_ifc_quantity_proofs(
                 el.global_id[:8],
                 (cx, cy),
                 fontsize=6.5,
-                bbox=dict(boxstyle="round,pad=0.12", fc="#FEF9C3", ec="#CA8A04", alpha=0.88),
+                bbox={"boxstyle": "round,pad=0.12", "fc": "#FEF9C3", "ec": "#CA8A04", "alpha": 0.88},
             )
         ax1.set_aspect("equal", adjustable="datalim")
         ax1.set_title(f"2D Plan Projection ({grp.location_storey})", fontsize=9, fontweight="bold")

@@ -5,14 +5,13 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Any
 
 import ezdxf
 from ezdxf import path as ezpath
 from ezdxf.entities import DXFEntity, Insert
 from ezdxf.math import Matrix44
-from ._geom_compat import BaseGeometry, LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree
 
+from ._geom_compat import BaseGeometry, LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree
 from .arabic_text import safe_cad_identifier
 
 
@@ -188,7 +187,6 @@ def entity_to_geometry(
         )
 
     if dxftype == "CIRCLE":
-        c = entity.dxf.center
         r = abs(float(entity.dxf.radius))
         if r <= 1e-9 or not math.isfinite(r):
             return None
@@ -530,8 +528,8 @@ def analyze_and_deduplicate_lines(
         t2 = p2[0] * ux + p2[1] * uy
         tmin, tmax = (t1, t2) if t1 <= t2 else (t2, t1)
 
-        a_bin = int(round(theta / angle_tol))
-        r_bin = int(round(rho / max(collinear_tol, 1e-6)))
+        a_bin = round(theta / angle_tol)
+        r_bin = round(rho / max(collinear_tol, 1e-6))
         buckets[(a_bin, r_bin)].append((tmin, tmax, h, ux, uy, rho, theta))
 
     dedup_total = 0.0
@@ -550,8 +548,7 @@ def analyze_and_deduplicate_lines(
                 if overlap_amt > max(collinear_tol * 2.0, 1e-4):
                     overlap_handles.add(cur_h)
                     overlap_handles.add(nh)
-                if ne > cur_e:
-                    cur_e = ne
+                cur_e = max(cur_e, ne)
             else:
                 dedup_total += cur_e - cur_s
                 merged_lines.append(
@@ -612,7 +609,7 @@ def compute_paired_wall_centerlines(
         t1 = p1[0] * ux + p1[1] * uy
         t2 = p2[0] * ux + p2[1] * uy
         tmin, tmax = (t1, t2) if t1 <= t2 else (t2, t1)
-        by_angle[int(round(theta / angle_tol))].append((rho, tmin, tmax, ux, uy, idx))
+        by_angle[round(theta / angle_tol)].append((rho, tmin, tmax, ux, uy, idx))
 
     total_raw_len = sum(seg_lengths)
     if total_raw_len <= 1e-9:
@@ -679,7 +676,7 @@ def compute_paired_wall_centerlines(
         centerline_length=centerline_acc + unpaired_run,
         paired_segments_length=centerline_acc,
         unpaired_segments_length=unpaired_run,
-        detected_thicknesses=sorted(set(round(t, 3) for t in thicknesses))[:8],
+        detected_thicknesses=sorted({round(t, 3) for t in thicknesses})[:8],
         pair_ratio=round(min(1.0, paired_both_faces / total_raw_len), 4),
     )
 
