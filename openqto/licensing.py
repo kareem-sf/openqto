@@ -32,7 +32,7 @@ DEFAULT_LICENSE_FILENAME = "openqto-license.json"
 # Maintainer generates their private signing key offline via:
 #     python scripts/issue_license.py keygen --out .openqto_signing_key.json
 # and pastes the resulting public key here before issuing commercial releases.
-OFFICIAL_PUBLIC_KEY_B64 = ""
+OFFICIAL_PUBLIC_KEY_B64 = "Sra83ukxykH6IrGZDR4eW0T9nVT0AAYN2dqqosrh46Y"
 
 TIER_LABELS_EN: dict[str, str] = {
     "small_office": "Small Office",
