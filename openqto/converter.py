@@ -418,14 +418,59 @@ def _find_libredwg() -> tuple[str | None, dict[str, str]]:
     return None, env
 
 
+def _detect_native_cadkit_slot() -> str | None:
+    sys_name = platform.system().lower()
+    mach = platform.machine().lower()
+    if sys_name == "linux":
+        if mach in ("x86_64", "amd64"):
+            return "linux_x86_64"
+        if mach in ("aarch64", "arm64"):
+            return "linux_aarch64"
+    return None
+
+
+def _load_cadkit_module() -> Any | None:
+    """Imports pycadkit (`cadkit`), auto-activating bundled Linux abi3 wheels when running in offline sandboxes."""
+    import sys
+
+    try:
+        import cadkit  # type: ignore[import-not-found]
+
+        return cadkit
+    except ImportError:
+        pass
+
+    slot = _detect_native_cadkit_slot()
+    if not slot:
+        return None
+
+    pkg_root = Path(__file__).resolve().parent.parent
+    candidate_roots = [pkg_root / "_native_cadkit" / slot]
+    skill_dir = os.environ.get("OPENQTO_SKILL_DIR", "").strip()
+    if skill_dir:
+        candidate_roots.append(Path(skill_dir) / "scripts" / "_native_cadkit" / slot)
+
+    for cand in candidate_roots:
+        if (cand / "cadkit").is_dir():
+            cand_str = str(cand)
+            if cand_str not in sys.path:
+                sys.path.insert(0, cand_str)
+            try:
+                import cadkit  # type: ignore[import-not-found]
+
+                return cadkit
+            except ImportError:
+                continue
+    return None
+
+
 def _convert_via_pycadkit(
     src: Path,
     target_dxf: Path,
 ) -> tuple[bool, list[str], dict[str, int], dict[str, int]]:
     """Converts DWG -> ASCII DXF directly in Python using pycadkit (MIT/Apache-2.0, zero external binaries)."""
-    try:
-        import cadkit  # type: ignore[import-not-found]
-    except ImportError:
+    cadkit = _load_cadkit_module()
+    if cadkit is None:
         return False, [], {}, {}
 
     try:
@@ -455,9 +500,38 @@ def _convert_via_pycadkit(
         return False, [f"pycadkit DWG conversion skipped: {exc}"], {}, {}
 
 
+def _find_node_binary() -> str | None:
+    """Locates Node.js across standard PATH and common non-login installation directories."""
+    for name in ("node", "nodejs"):
+        found = shutil.which(name)
+        if found:
+            return found
+
+    extra_candidates: list[Path] = [
+        Path("/usr/local/bin/node"),
+        Path("/opt/homebrew/bin/node"),
+        Path("/usr/bin/node"),
+        Path.home() / ".volta" / "bin" / "node",
+    ]
+    nvm_dir = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_dir.is_dir():
+        extra_candidates.extend(sorted(nvm_dir.glob("*/bin/node"), reverse=True))
+    if platform.system() == "Windows":
+        prog = Path(os.environ.get("PROGRAMFILES", "C:/Program Files"))
+        extra_candidates.append(prog / "nodejs" / "node.exe")
+
+    for cand in extra_candidates:
+        try:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
+    return None
+
+
 def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
     """Locates Node.js and a bundled dwg2dxf.mjs + cadkit-wasm runner for offline sandbox DWG conversion."""
-    node_bin = shutil.which("node")
+    node_bin = _find_node_binary()
     if not node_bin:
         return None
 
@@ -468,6 +542,9 @@ def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
     env_dir = os.environ.get("OPENQTO_CADKIT_WASM_DIR")
     if env_dir:
         candidates.append(Path(env_dir) / "dwg2dxf.mjs")
+    skill_dir = os.environ.get("OPENQTO_SKILL_DIR")
+    if skill_dir:
+        candidates.append(Path(skill_dir) / "scripts" / "dwg2dxf.mjs")
 
     pkg_dir = Path(__file__).resolve().parent
     candidates.extend([
@@ -475,6 +552,9 @@ def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
         pkg_dir.parent / "skills" / "openqto" / "scripts" / "dwg2dxf.mjs",
         pkg_dir.parent / "scripts" / "dwg2dxf.mjs",
         Path.cwd() / "scripts" / "dwg2dxf.mjs",
+        Path.cwd() / "openqto" / "scripts" / "dwg2dxf.mjs",
+        Path("/mnt/data/openqto/scripts/dwg2dxf.mjs"),
+        Path(tempfile.gettempdir()) / "openqto" / "scripts" / "dwg2dxf.mjs",
     ])
     for cand in candidates:
         try:
@@ -488,8 +568,9 @@ def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
 def _probe_dwg_pre_counts(src: Path) -> tuple[dict[str, int], dict[str, int]]:
     """Best-effort pre-conversion DWG entity count probe via pycadkit when external binary converters run."""
     try:
-        import cadkit  # type: ignore[import-not-found]
-
+        cadkit = _load_cadkit_module()
+        if cadkit is None:
+            return {}, {}
         doc = cadkit.read(str(src))
         return _extract_cadkit_pre_counts(doc)
     except Exception:
@@ -572,6 +653,21 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
 
     if suffix != ".dwg":
         raise ValueError(f"Unsupported CAD extension '{suffix}'. Expected .dwg or .dxf")
+
+    with src.open("rb") as fh:
+        head_bytes = fh.read(256)
+    stripped_head = head_bytes.lstrip()
+    if (
+        stripped_head.startswith((b"0\nSECTION", b"0\r\nSECTION", b"999\n", b"999\r\n", b"AutoCAD Binary DXF"))
+        and b"SECTION" in head_bytes
+    ):
+        return ConversionResult(
+            dxf_path=src,
+            converter_used="native_dxf",
+            elapsed_sec=0.0,
+            warnings=["Input file has a .dwg extension but already contains DXF content; read directly."],
+            is_temporary=False,
+        )
 
     # Use system temp directory by default to avoid polluting or filling user project directories
     sha = _file_sha256(src)[:20]

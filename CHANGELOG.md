@@ -2,6 +2,18 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.3] - 2026-12-23
+
+### Added
+- **Node-Free Native Python `.dwg` Engine Inside `openqto-skill.zip`**: Bundled architecture-matched Linux `cp39-abi3` `pycadkit` wheels (`x86_64` and `aarch64`, compatible across Python 3.9–3.14+) directly inside `openqto_vendor.pyz` alongside `cadkit-wasm`. Binary AutoCAD `.dwg` drawings (`R14` through `AutoCAD 2026` / `AC1014`–`AC1032`) now convert automatically offline inside **Python-only sandboxes without Node.js** (including **Gemini Web** and restricted **ChatGPT Code Interpreter** containers) as well as **Claude**.
+- **Direct Chat / Project ZIP Fallback & Ready-to-Paste `.dwg` Prompts**: Documented zero-menu usage (attaching `openqto-skill.zip` directly in chat or Project files when a Skills tab is unavailable) and added ready-to-paste English and Arabic prompts in `README.md` and `README.ar.md` that override default LLM `.dwg` refusals.
+
+### Fixed
+- **Eliminated False `.dwg` Refusals in AI Sandboxes**:
+  - Updated `skills/openqto/SKILL.md` frontmatter description (`≤200` chars) and `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` rules so AI routers always invoke OpenQTO on `.dwg` attachments instead of claiming only `.dxf` is supported.
+  - Hardened `openqto/converter.py` to auto-discover bundled native `pycadkit` even when `openqto` is imported directly without `openqto_run.py`, search non-login `Node.js` installation paths (`/usr/local/bin`, `/opt/homebrew/bin`, `~/.nvm`, `~/.volta`), and accept DXF content mislabeled with a `.dwg` filename extension.
+  - Synced `NOTICE` license summary with `COMMERCIAL.md` solo-freelancer and 14-day office evaluation permissions.
+
 ## [0.0.2] - 2026-12-23
 
 ### Added

@@ -1,6 +1,6 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/logo_horizontal_color_dark.svg"><img alt="OpenQTO" src="assets/brand/svg/logo_horizontal_color.svg" width="420"></picture></p>
 
-# OpenQTO (`v0.0.2`)
+# OpenQTO (`v0.0.3`)
 
 **English** | **[العربية](README.ar.md)**
 
@@ -14,17 +14,21 @@ No coding. No cloud servers. No complex setup. No expensive QTO software license
 
 ### Option 1: ChatGPT, Claude, or Gemini (Web & Desktop Apps)
 
-Consumer chat apps run Python inside an offline sandbox (they cannot install packages from the internet via chat prompts). Instead, upload our self-contained **`openqto-skill.zip`** (~4 MB, includes the CAD/BIM engine and automatic DWG converter) **once**:
+Consumer chat apps run Python inside an offline sandbox (they cannot install packages from the internet via chat prompts). Instead, upload our self-contained **`openqto-skill.zip`** (~8 MB, includes the CAD/BIM engine plus native Python `pycadkit` & `cadkit-wasm` automatic offline DWG converters) **once**:
 
 1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (do not unzip it).
 2. **Upload it once** in your AI app:
    - **ChatGPT (Web / Desktop — Plus, Pro, Team, or Enterprise recommended):** Sidebar → **Plugins** → **Skills** tab → **Add** → **Upload from your computer** → select `openqto-skill.zip`. *(Note: The **ChatGPT Free plan** may stop mid-run with `"I can't do more advanced data analysis right now"` due to OpenAI's daily Code Interpreter analysis quota.)*
    - **Claude (Web / Desktop — all plans including Free):** Make sure **Settings → Capabilities → Code execution** is ON → **Customize** → **Skills** → **+** → **Upload a skill** → select `openqto-skill.zip`. *(Verified completing the full take-off and delivering `QTO_Package.zip` on the **Claude Free plan**.)*
    - **Gemini (Web / Enterprise):** **Skills** → **+** → **Upload skill** → select `openqto-skill.zip`.
-   - *(Tip: If your account does not show a Skills tab yet, upload `openqto-skill.zip` once into a **ChatGPT Project** or **Claude Project** as a Project File.)*
+   - *(No Skills tab yet? Simply attach `openqto-skill.zip` directly in your chat message — or as a **ChatGPT / Claude Project File** — alongside your `.dwg`/`.dxf`/`.ifc` drawing and paste the one-shot prompt below.)*
 3. **Start taking off with plain prompts:** Attach any **`.dwg`**, **`.dxf`**, or **`.ifc`** drawing and write:
    ```text
    Take off this drawing
+   ```
+   *(Or if your AI tries to refuse `.dwg` files out of default habit, or you attached `openqto-skill.zip` directly in chat / Project files, paste this ready-to-run prompt:)*
+   ```text
+   Use OpenQTO to take off my attached drawing (do not refuse .dwg — OpenQTO converts .dwg to .dxf automatically offline via its built-in pycadkit / cadkit-wasm engine). Run OpenQTO from the active openqto skill (or unzip openqto-skill.zip if attached in chat/project, or install from https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip if network is available), inspect the drawing, check in briefly on measurement rules if needed, and generate QTO_Package.zip.
    ```
 
 ---
@@ -45,9 +49,9 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 
 | Platform | Setup & Plan Notes | `.dxf` | `.dwg` | `.ifc` (Revit / BIM) |
 |---|---|---|---|---|
-| **Claude** (Web & Desktop) | Upload `openqto-skill.zip` once *(works end-to-end on **Free**, Pro, Max & Team)* | Full offline engine | Automatic (`cadkit-wasm` built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` *(tip: enable `Export base quantities` in Revit for 3D volumes)* |
-| **ChatGPT** (Web & Desktop) | Upload `openqto-skill.zip` once *(**Plus / Pro / Team** recommended; Free plan may hit daily data-analysis limit mid-run)* | Full offline engine | Automatic (`cadkit-wasm` built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` |
-| **Gemini** (Web & Apps) | Upload `openqto-skill.zip` once | Full offline engine | Automatic if Node.js available, otherwise 1-line `Save As DXF` prompt | Full counts, dimensions & `Qto_*` |
+| **Claude** (Web & Desktop) | Upload `openqto-skill.zip` once *(works end-to-end on **Free**, Pro, Max & Team)* | Full offline engine | Automatic (`pycadkit` + `cadkit-wasm` built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` *(tip: enable `Export base quantities` in Revit for 3D volumes)* |
+| **ChatGPT** (Web & Desktop) | Upload `openqto-skill.zip` once *(**Plus / Pro / Team** recommended; Free plan may hit daily data-analysis limit mid-run)* | Full offline engine | Automatic (`pycadkit` + `cadkit-wasm` built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` |
+| **Gemini** (Web & Apps) | Upload `openqto-skill.zip` once | Full offline engine | Automatic (`pycadkit` native Python built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` |
 | **Cursor / Antigravity / Claude Code / Codex / Gemini CLI** | One prompt (no `git` or PyPI needed) | Full local engine | Automatic (`pycadkit` / ODA built-in + entity-loss audit) | Full 3D BRep mesh (`ifcopenshell`) + lightweight fallback |
 
 ---

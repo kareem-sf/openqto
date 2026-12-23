@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqto"
-version = "0.0.2"
+version = "0.0.3"
 description = "Prompt-first, deterministic Quantity Take-Off (QTO) for AutoCAD (DWG/DXF) & BIM (IFC) inside ChatGPT, Claude, Gemini, or any AI"
 readme = "README.md"
 license = "PolyForm-Noncommercial-1.0.0"

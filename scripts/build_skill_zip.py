@@ -11,7 +11,7 @@ Archive contains <= 10 files (~3.8 MB total):
   openqto/NOTICE
   openqto/references/mapping_and_sheetspec.md
   openqto/scripts/openqto_run.py
-  openqto/scripts/openqto_vendor.pyz      (openqto + pure-Python ezdxf/fontTools/pyparsing/typing_extensions)
+  openqto/scripts/openqto_vendor.pyz      (openqto + pure-Python ezdxf/fontTools/pyparsing + Linux abi3 pycadkit)
   openqto/scripts/dwg2dxf.mjs
   openqto/scripts/cadkit_wasm/node/cadkit_wasm.js
   openqto/scripts/cadkit_wasm/web/cadkit_wasm_bg.wasm
@@ -41,17 +41,58 @@ PURE_VENDOR_SPECS = [
     "fonttools>=4.40.0",
     "typing_extensions>=4.8.0",
 ]
+NATIVE_CADKIT_PLATFORMS: tuple[tuple[str, str], ...] = (
+    ("linux_x86_64", "manylinux2014_x86_64"),
+    ("linux_aarch64", "manylinux2014_aarch64"),
+)
 KEEP_TOP_DIRS = {"ezdxf", "fontTools", "pyparsing"}
 KEEP_TOP_FILES = {"typing_extensions.py"}
 
 
-def _build_vendor_pyz(work_dir: Path, out_pyz: Path) -> None:
+def _stage_native_cadkit_wheels(work_dir: Path, stage_dir: Path) -> None:
+    """Downloads cp39-abi3 Linux pycadkit wheels (Python 3.9-3.14+ portable) for Node-free sandbox DWG support."""
+    for slot, pip_platform in NATIVE_CADKIT_PLATFORMS:
+        plat_wheels = work_dir / "native_wheels" / slot
+        plat_wheels.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "download",
+                "--only-binary=:all:",
+                f"--platform={pip_platform}",
+                "--python-version=3.11",
+                "--implementation=cp",
+                "--no-deps",
+                "-d",
+                str(plat_wheels),
+                f"pycadkit=={CADKIT_WASM_VERSION}",
+            ],
+            check=True,
+        )
+        whls = sorted(plat_wheels.glob("pycadkit-*.whl"))
+        if not whls:
+            raise FileNotFoundError(f"Failed to download pycadkit wheel for {pip_platform}")
+        slot_stage = stage_dir / "_native_cadkit" / slot
+        with zipfile.ZipFile(str(whls[0]), "r") as zf:
+            for member in zf.infolist():
+                name = member.filename
+                if name.endswith("/") or "__pycache__" in name:
+                    continue
+                if name.split("/", 1)[0] == "cadkit":
+                    target = slot_stage / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(member))
+
+
+def _build_vendor_pyz(work_dir: Path, out_pyz: Path, *, include_native_cadkit: bool = True) -> None:
     wheels_dir = work_dir / "wheels"
     wheels_dir.mkdir(parents=True, exist_ok=True)
     stage_dir = work_dir / "vendor_stage"
     stage_dir.mkdir(parents=True, exist_ok=True)
 
-    # Download pure-Python wheels only (no platform-specific C extensions)
+    # Download pure-Python wheels only (no platform-specific C extensions in top-level vendor path)
     subprocess.run(
         [
             sys.executable,
@@ -76,12 +117,15 @@ def _build_vendor_pyz(work_dir: Path, out_pyz: Path) -> None:
                     continue
                 top = name.split("/", 1)[0]
                 if top in KEEP_TOP_DIRS or name in KEEP_TOP_FILES:
-                    # Skip compiled .so/.pyd accelerators so bundle stays 100% OS/Python-version portable
+                    # Skip compiled .so/.pyd accelerators for pure-Python packages
                     if name.endswith((".so", ".pyd", ".dll", ".dylib")):
                         continue
                     target = stage_dir / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(zf.read(member))
+
+    if include_native_cadkit:
+        _stage_native_cadkit_wheels(work_dir, stage_dir)
 
     # Copy openqto package source cleanly
     openqto_dst = stage_dir / "openqto"
@@ -167,7 +211,8 @@ def build_skill_zip(
             for src_file, arcname in entries:
                 if not src_file.exists():
                     raise FileNotFoundError(f"Missing asset for skill archive: {src_file}")
-                zf.write(str(src_file), arcname=arcname)
+                comp = zipfile.ZIP_STORED if arcname.endswith(".pyz") else zipfile.ZIP_DEFLATED
+                zf.write(str(src_file), arcname=arcname, compress_type=comp)
 
     size_mb = out_zip.stat().st_size / (1024 * 1024)
     with zipfile.ZipFile(str(out_zip), "r") as zf:

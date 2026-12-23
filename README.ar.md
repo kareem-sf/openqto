@@ -2,7 +2,7 @@
 
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/logo_horizontal_color_dark.svg"><img alt="OpenQTO" src="assets/brand/svg/logo_horizontal_color.svg" width="420"></picture></p>
 
-# OpenQTO (`v0.0.2`)
+# OpenQTO (`v0.0.3`)
 
 **[English](README.md)** | **العربية**
 
@@ -16,17 +16,21 @@
 
 ### الطريقة الأولى: ChatGPT أو Claude أو Gemini (الويب أو برنامج الكمبيوتر)
 
-لأن تطبيقات الشات دي بتشغّل الكود جوه صندوق مقفول بدون إنترنت (فمش مسموحلها تحمّل أدوات من GitHub عن طريق الشات)، عملنالك ملف جاهز اسمه **`openqto-skill.zip`** (حجمه ~4 ميجا بس، وجواه محرك الحصر ومحوّل الـ DWG التلقائي) بترفعه **مرة واحدة فقط**:
+لأن تطبيقات الشات دي بتشغّل الكود جوه صندوق مقفول بدون إنترنت (فمش مسموحلها تحمّل أدوات من GitHub عن طريق الشات)، عملنالك ملف جاهز اسمه **`openqto-skill.zip`** (حجمه ~8 ميجا بس، وجواه محرك الحصر + محوّل الـ DWG التلقائي المدمج بـ Python مباشرة `pycadkit` و`cadkit-wasm`) بترفعه **مرة واحدة فقط**:
 
 1. **حمّل ملف [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (سيبه مضغوط زي ما هو، متفكش ضغطه).
 2. **ارفعه مرة واحدة** في برنامج الذكاء الاصطناعي بتاعك:
    - **ChatGPT (ويب أو ديسكتوب — يُفضّل باقات Plus أو Pro أو Team):** من القائمة الجانبية ← **Plugins** ← تبويب **Skills** ← **Add** ← **Upload from your computer** ← اختار `openqto-skill.zip`. *(تنبيه: **الباقة المجانية في ChatGPT** قد تتوقف في منتصف التشغيل برسالة `"I can't do more advanced data analysis right now"` بسبب حد تحليل البيانات اليومي المجاني).*
    - **Claude (ويب أو ديسكتوب — كل الباقات بما فيها المجانية Free):** اتأكد إن **Settings ← Capabilities ← Code execution** متفعّلة ← **Customize** ← **Skills** ← **+** ← **Upload a skill** ← اختار `openqto-skill.zip`. *(تم التحقق من إتمام الحصر بالكامل وإخراج ملف `QTO_Package.zip` بنجاح على **الباقة المجانية في Claude**).*
    - **Gemini (ويب أو تطبيقات):** **Skills** ← **+** ← **Upload skill** ← اختار `openqto-skill.zip`.
-   - *(ملاحظة: لو حسابك لسه مفيهوش تبويب Skills، ارفع ملف `openqto-skill.zip` مرة واحدة جوه **Project** في ChatGPT أو Claude كملف مشروع).*
+   - *(لو حسابك لسه مفيهوش تبويب Skills: ارفع ملف `openqto-skill.zip` مباشرةً في رسالة الشات — أو كملف داخل **Project** في ChatGPT أو Claude — مع لوحة الـ `.dwg` / `.dxf` / `.ifc` وانسخ البرومبت الجاهز اللي تحت).*
 3. **ابدأ الحصر بالكلام العادي:** ارفع أي لوحة **`.dwg`** أو **`.dxf`** أو **`.ifc`** في الشات واكتب:
    ```text
    احصرلي اللوحة دي
+   ```
+   *(ولو الـ AI رفض ملف `.dwg` من عادته الافتراضية، أو لو رفعت `openqto-skill.zip` مباشرةً في الشات/الـ Project، انسخ البرومبت ده وهيشغّله علطول:)*
+   ```text
+   استخدم OpenQTO لحصر اللوحة المرفقة (لا ترفض صيغة .dwg — أداة OpenQTO تحوّل ملفات .dwg إلى .dxf تلقائياً أوفلاين عبر محرك pycadkit / cadkit-wasm المدمج). شغّل OpenQTO من الـ Skill المفعّلة (أو فك ضغط openqto-skill.zip لو مرفق في الشات/المشروع، أو سطّبه من https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip لو الإنترنت متاح)، افحص اللوحة واسألني باختصار لو في قاعدة قياس تحتاج تأكيد ثم جهّز ملف QTO_Package.zip.
    ```
 
 ---
@@ -47,9 +51,9 @@
 
 | المنصة | طريقة التفعيل والباقات | ملفات `.dxf` | ملفات `.dwg` | ملفات `.ifc` (Revit / BIM) |
 |---|---|---|---|---|
-| **Claude** (ويب وديسكتوب) | رفع `openqto-skill.zip` مرة واحدة *(يعمل بالكامل على **الباقة المجانية Free** وPro وMax وTeam)* | شغال 100% أوفلاين | تحويل تلقائي مدمج (`cadkit-wasm` + تدقيق عدم فقدان العناصر) | قارئ مدمج للأعداد والأبعاد و`Qto_*` *(يفضل تفعيل `Export base quantities` في Revit)* |
-| **ChatGPT** (ويب وديسكتوب) | رفع `openqto-skill.zip` مرة واحدة *(يُفضّل **Plus / Pro / Team**؛ الباقة المجانية قد تصل لحد تحليل البيانات اليومي)* | شغال 100% أوفلاين | تحويل تلقائي مدمج (`cadkit-wasm` + تدقيق عدم فقدان العناصر) | قارئ مدمج للأعداد والأبعاد و`Qto_*` |
-| **Gemini** (ويب وتطبيقات) | رفع `openqto-skill.zip` مرة واحدة | شغال 100% أوفلاين | تلقائي لو Node.js متاح، وإلا تنبيه بسيط لحفظه `.dxf` | قارئ مدمج للأعداد والأبعاد و`Qto_*` |
+| **Claude** (ويب وديسكتوب) | رفع `openqto-skill.zip` مرة واحدة *(يعمل بالكامل على **الباقة المجانية Free** وPro وMax وTeam)* | شغال 100% أوفلاين | تحويل تلقائي مدمج (`pycadkit` + `cadkit-wasm` + تدقيق عدم فقدان العناصر) | قارئ مدمج للأعداد والأبعاد و`Qto_*` *(يفضل تفعيل `Export base quantities` في Revit)* |
+| **ChatGPT** (ويب وديسكتوب) | رفع `openqto-skill.zip` مرة واحدة *(يُفضّل **Plus / Pro / Team**؛ الباقة المجانية قد تصل لحد تحليل البيانات اليومي)* | شغال 100% أوفلاين | تحويل تلقائي مدمج (`pycadkit` + `cadkit-wasm` + تدقيق عدم فقدان العناصر) | قارئ مدمج للأعداد والأبعاد و`Qto_*` |
+| **Gemini** (ويب وتطبيقات) | رفع `openqto-skill.zip` مرة واحدة | شغال 100% أوفلاين | تحويل تلقائي مدمج بـ Python مباشرة (`pycadkit` + تدقيق عدم فقدان العناصر) | قارئ مدمج للأعداد والأبعاد و`Qto_*` |
 | **Cursor / Antigravity / Claude Code / Codex / Gemini CLI** | برومبت واحد (بدون `git` وبدون PyPI) | شغال 100% محلياً | تحويل تلقائي مدمج (`pycadkit` / ODA + تدقيق عدم فقدان العناصر) | حساب ثلاثي الأبعاد كامل (`ifcopenshell`) + قارئ احتياطي مدمج |
 
 ---

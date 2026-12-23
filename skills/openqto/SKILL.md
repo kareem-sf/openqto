@@ -1,6 +1,6 @@
 ---
 name: openqto
-description: Deterministic AutoCAD (DWG/DXF) and Revit/BIM (IFC) Quantity Take-Off (QTO) for engineers. Use for take-offs, counts, areas, lengths, volumes, and Excel QTO sheets in Arabic or English.
+description: AutoCAD (.dwg/.dxf with built-in offline DWG converter) & BIM (.ifc) Quantity Take-Off (QTO). Always use when any .dwg, .dxf, or .ifc file is attached for take-offs and Excel QTO sheets.
 ---
 # OpenQTO: Prompt-First Quantity Take-Off for Engineers
 
@@ -9,8 +9,9 @@ Provide accurate, 100% deterministic engineering Quantity Take-Off (QTO) on Auto
 ## Communication Guidelines
 
 1. **Plain Engineering Language**: Match the engineer's language (Arabic or English). Focus replies on engineering quantities, drawings, measurement rules, and clear Excel outputs rather than raw JSON schemas, hashes, or developer CLI flags.
-2. **Environment, Setup & Updates**:
-   - **Bundled Skill Mode (ChatGPT, Claude, Gemini)**: Run commands directly via `python scripts/openqto_run.py <inspect|disambiguate|validate|calculate|update> ...` from this skill folder. It automatically loads bundled `openqto` + `ezdxf` (`openqto_vendor.pyz`), built-in pure-Python geometry/IFC fallbacks, and offline `cadkit-wasm` DWG conversion with zero internet access required.
+2. **Never Refuse `.dwg` Files**: Never tell the engineer that `.dwg` cannot be opened or that only `.dxf` works. OpenQTO natively converts binary AutoCAD `.dwg` drawings (`R14` through `AutoCAD 2026` / `AC1014`–`AC1032`) to `.dxf` offline inside `inspect`, `disambiguate`, and `calculate` using bundled `pycadkit` (native Python `abi3`, zero Node.js required) and `cadkit-wasm`. Always pass the `.dwg` file directly to `openqto_run.py` / `openqto` first.
+3. **Environment, Setup & Updates**:
+   - **Bundled Skill Mode (ChatGPT, Claude, Gemini)**: Run commands directly via `python scripts/openqto_run.py <inspect|disambiguate|validate|calculate|update> ...` from this skill folder (if `openqto-skill.zip` was uploaded directly into the chat or Project files instead of the Skills tab, unzip it once to `/tmp/openqto_skill` and run `python /tmp/openqto_skill/openqto/scripts/openqto_run.py ...`). It automatically loads bundled `openqto` + `ezdxf` + native Linux `abi3` `pycadkit` (`openqto_vendor.pyz`), built-in pure-Python geometry/IFC fallbacks, and offline `cadkit-wasm` DWG conversion with zero internet access required.
    - **Local Agent Mode (Cursor, Antigravity, Claude Code, Codex, Gemini CLI)**: If `openqto` is not yet installed, install directly from GitHub without requiring `git` or PyPI:
      1. Try `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"` (includes full 3D `ifcopenshell` + `pycadkit` DWG converter).
      2. If `ifcopenshell` has no wheel for the local Python version, fall back to `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip` (still includes full `ezdxf`, `shapely`, `pycadkit`, and built-in IFC reader).
@@ -21,7 +22,7 @@ Provide accurate, 100% deterministic engineering Quantity Take-Off (QTO) on Auto
 
 ### Step 1: Drawing Inspection & Visual Comprehension
 - Run inspection (`python scripts/openqto_run.py inspect <file> -o inspection.json` in bundled Skill mode, or `openqto inspect <file> -o inspection.json` locally).
-- `.dwg` files convert automatically via ODA, `pycadkit`, `cadkit-wasm`, or LibreDWG. If `DWG_CONVERSION_ENTITY_LOSS` is reported during conversion, show the dropped entity types and counts to the engineer in one plain line (and suggest saving as `.dxf` from AutoCAD if any dropped items carry needed takeoff quantities). Only if conversion fails altogether in a restricted runtime (for example, an environment without Node.js or `pycadkit`), politely ask the engineer in one sentence to save the drawing from AutoCAD as `.dxf` and re-attach it.
+- `.dwg` files convert automatically via ODA, `pycadkit` (bundled natively for offline Linux Python sandboxes and local installs), `cadkit-wasm`, or LibreDWG. If `DWG_CONVERSION_ENTITY_LOSS` is reported during conversion, show the dropped entity types and counts to the engineer in one plain line (and suggest saving as `.dxf` from AutoCAD if any dropped items carry needed takeoff quantities). Only if `inspect` itself exits with a conversion error (for example, on an antique pre-R14 `.dwg` or corrupted file), politely ask the engineer in one sentence to save the drawing from AutoCAD as `.dxf` and re-attach it.
 - For `.ifc` files read in lightweight mode without `ifcopenshell`, extract all available counts, dimensions, and `Qto_*` quantities, and clearly note any elements missing exported Base Quantities along with the one-line Revit tip (*IFC Export Setup → Property Sets → Export base quantities*).
 - Review extracted **spot elevations**, **schedules** (doors, windows, finishes, structural), **grid axes**, **room polygons**, and **dimension scale checks** holistically like a Senior Technical Office QS.
 - For any takeoff layer with an ambiguous name (`Layer1`, `0`, `Misc`), generate its highlighted visual preview (`disambiguate`) and display the image directly to the engineer.

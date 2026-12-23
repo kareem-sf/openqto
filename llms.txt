@@ -1,8 +1,8 @@
-# OpenQTO (v0.0.2)
+# OpenQTO (v0.0.3)
 > Prompt-first deterministic 2D AutoCAD (DWG/DXF) and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine and Universal Agent Skill for non-technical Quantity Surveyors and Engineers.
 
 ## Installation & Distribution
-- **Offline Agent Skill Archive (Claude, ChatGPT, Gemini)**: [openqto-skill.zip](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) — verified end-to-end on **Claude Free/Pro/Max/Team** and **ChatGPT Plus/Pro/Team** (note: **ChatGPT Free** may hit its daily Code Interpreter data-analysis quota mid-run).
+- **Offline Agent Skill Archive (Claude, ChatGPT, Gemini)**: [openqto-skill.zip](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) — bundles `openqto`, `ezdxf`, native Linux `cp39-abi3` `pycadkit` (zero Node.js required), and `cadkit-wasm` so binary `.dwg` (`R14`–`2026`), `.dxf`, and `.ifc` files work out of the box offline across **Claude Free/Pro/Max/Team**, **ChatGPT Plus/Pro/Team**, and **Gemini** (note: **ChatGPT Free** may hit its daily Code Interpreter data-analysis quota mid-run).
 - **Direct Python Install (No Git, No PyPI)**: `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"` (fallback without `ifcopenshell`: `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`)
 - **Update to Latest Release**: `openqto update` (`openqto update --check` for status only; passive weekly release notice in `openqto inspect -o ...`)
 

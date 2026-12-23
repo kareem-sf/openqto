@@ -2,8 +2,8 @@ OpenQTO
 Required Notice: Copyright 2026 Kareem Safwat (https://kareemsafwat.com)
 
 This product includes software developed by Kareem Safwat (https://github.com/kareem-sf).
-Licensed under the PolyForm Noncommercial License 1.0.0 (personal/student noncommercial use only).
-Commercial license required for any work, freelance, company, office, contractor, or multi-user use: kareem@kareemsafwat.com
+Licensed under the PolyForm Noncommercial License 1.0.0 plus Additional Permissions in COMMERCIAL.md (free for personal/student use, independent one-person solo freelancers, and 14-day office evaluations).
+Commercial license required for offices, consultancies, contractors, and organizations with 2+ people: kareem@kareemsafwat.com
 
 Third-Party Open-Source Components (bundled in openqto-skill.zip or installed as dependencies):
 - ezdxf (https://github.com/mozman/ezdxf): MIT License

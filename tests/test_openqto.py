@@ -649,3 +649,42 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     cli_ver = json.loads(capsys.readouterr().out)
     assert cli_ver["license_id"] == "OQTO-2026-0001"
 
+
+def test_mislabeled_dxf_as_dwg_and_bundled_native_cadkit_loader(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from openqto import converter as conv_mod
+
+    # 1. ASCII DXF saved with a .dwg extension should be read directly without external converters
+    fake_dwg_dxf = tmp_path / "mislabeled_plan.dwg"
+    fake_dwg_dxf.write_bytes(CALIBRATED_DXF.read_bytes())
+    conv = conv_mod.ensure_dxf(fake_dwg_dxf, cache_dir=tmp_path / "cache")
+    assert conv.converter_used == "native_dxf"
+    assert conv.dxf_path == fake_dwg_dxf.resolve()
+    assert any("already contains DXF content" in w for w in conv.warnings)
+
+    # 2. Bundled _native_cadkit/<slot> loader activates cleanly when cadkit is absent from site-packages
+    monkeypatch.setattr(conv_mod, "_detect_native_cadkit_slot", lambda: "linux_x86_64")
+    fake_skill = tmp_path / "skill_bundle"
+    fake_pkg = fake_skill / "scripts" / "_native_cadkit" / "linux_x86_64" / "cadkit"
+    fake_pkg.mkdir(parents=True)
+    (fake_pkg / "__init__.py").write_text("SENTINEL = 'bundled_abi3'\n", encoding="utf-8")
+
+    import importlib
+
+    monkeypatch.setenv("OPENQTO_SKILL_DIR", str(fake_skill))
+    for mod_name in list(sys.modules):
+        if mod_name == "cadkit" or mod_name.startswith("cadkit."):
+            monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    clean_path = [p for p in sys.path if not (p and (Path(p) / "cadkit").exists())]
+    monkeypatch.setattr(sys, "path", clean_path)
+    importlib.invalidate_caches()
+
+    loaded = conv_mod._load_cadkit_module()
+    assert loaded is not None
+    assert getattr(loaded, "SENTINEL", None) == "bundled_abi3"
+
+
