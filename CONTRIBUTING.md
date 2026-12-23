@@ -1,6 +1,6 @@
 # Contributing to OpenQTO
 
-Contributions to `OpenQTO` are welcome, provided they preserve our core engineering invariants:
+Contributions to `OpenQTO` are welcome, provided they preserve its core engineering invariants:
 
 1. **100% Deterministic Geometry Math**: Every length, area, volume, void subtraction, and block count must be computed deterministically in Python (`ezdxf`, `pycadkit`, `shapely`, `ifcopenshell`, or the built-in pure-Python fallbacks), with zero heuristic LLM math.
 2. **Hard Engine Lock Gate (`EITL`)**: Never weaken `validate_mapping_contract()` in `openqto/calculator.py`. Unaccounted layers, tampered SHA-256 hashes, invalid zero/negative scales, elevation extrusions, and ungrounded 3rd-axis dimensions in delegated mode must always fail closed.

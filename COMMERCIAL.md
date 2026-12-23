@@ -52,7 +52,7 @@ Commercial licenses are priced **per legal entity (by office/team size)** — no
 - **Renewal Pricing:** Renewal is optional and billed at the prevailing list price at the time of renewal (no mandatory auto-lock-in).
 - **100% Offline & Private:** OpenQTO never phones home, collects zero telemetry, and keeps every `.dwg`, `.dxf`, and `.ifc` drawing strictly inside your environment. Your commercial license is verified locally using an offline Ed25519 cryptographic signature.
 - **Instant Activation Across All AI Platforms:**
-  - **ChatGPT, Claude & Gemini (Web / Desktop):** We deliver a ready-to-upload **`openqto-skill-<company>.zip`** pre-loaded with your `openqto-license.json` — upload once and every Excel takeoff sheet automatically displays `Licensed to: <Your Company>`.
+  - **ChatGPT, Claude & Gemini (Web / Desktop):** You receive a ready-to-upload **`openqto-skill-<company>.zip`** pre-loaded with your `openqto-license.json` — upload once and every Excel takeoff sheet automatically displays `Licensed to: <Your Company>`.
   - **Cursor, Antigravity, Claude Code, Codex & Local CLI:** Run `openqto license activate openqto-license.json` once (or set `OPENQTO_LICENSE_KEY`), and verify anytime offline with `openqto license status`.
 
 ---

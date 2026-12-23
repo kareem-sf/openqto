@@ -14,7 +14,7 @@ No coding. No cloud servers. No complex setup. No expensive QTO software license
 
 ### Option 1: ChatGPT, Claude, or Gemini (Web & Desktop Apps)
 
-Consumer chat apps run Python inside an offline sandbox (they cannot install packages from the internet via chat prompts). Instead, upload our self-contained **`openqto-skill.zip`** (~8 MB, includes the CAD/BIM engine plus native Python `pycadkit` & `cadkit-wasm` automatic offline DWG converters) **once**:
+Consumer chat apps run Python inside an offline sandbox (they cannot install packages from the internet via chat prompts). Instead, upload the self-contained **`openqto-skill.zip`** (~8 MB, includes the CAD/BIM engine plus native Python `pycadkit` & `cadkit-wasm` automatic offline DWG converters) **once**:
 
 1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (do not unzip it).
 2. **Upload it once** in your AI app:
