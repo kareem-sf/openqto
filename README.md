@@ -28,7 +28,7 @@ Consumer chat apps run Python inside an offline sandbox (they cannot install pac
    ```
    *(Or if your AI tries to refuse `.dwg` files out of default habit, or you attached `openqto-skill.zip` directly in chat / Project files, paste this ready-to-run prompt:)*
    ```text
-   Use OpenQTO to take off my attached drawing (do not refuse .dwg — OpenQTO converts .dwg to .dxf automatically offline via its built-in pycadkit / cadkit-wasm engine). Run OpenQTO from the active openqto skill (or unzip openqto-skill.zip if attached in chat/project, or install from https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip if network is available), inspect the drawing, check in briefly on measurement rules if needed, and generate QTO_Package.zip.
+   Take off my attached .dwg using OpenQTO (it converts .dwg offline automatically — run the openqto skill, unzip attached openqto-skill.zip, or use https://github.com/kareem-sf/openqto).
    ```
 
 ---

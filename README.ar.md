@@ -30,7 +30,7 @@
    ```
    *(ولو الـ AI رفض ملف `.dwg` من عادته الافتراضية، أو لو رفعت `openqto-skill.zip` مباشرةً في الشات/الـ Project، انسخ البرومبت ده وهيشغّله علطول:)*
    ```text
-   استخدم OpenQTO لحصر اللوحة المرفقة (لا ترفض صيغة .dwg — أداة OpenQTO تحوّل ملفات .dwg إلى .dxf تلقائياً أوفلاين عبر محرك pycadkit / cadkit-wasm المدمج). شغّل OpenQTO من الـ Skill المفعّلة (أو فك ضغط openqto-skill.zip لو مرفق في الشات/المشروع، أو سطّبه من https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip لو الإنترنت متاح)، افحص اللوحة واسألني باختصار لو في قاعدة قياس تحتاج تأكيد ثم جهّز ملف QTO_Package.zip.
+   احصر اللوحة الـ .dwg المرفقة باستخدام OpenQTO (الأداة بتحوّل .dwg أوفلاين تلقائياً — شغّل openqto skill، أو فك ضغط openqto-skill.zip المرفق، أو استخدم https://github.com/kareem-sf/openqto).
    ```
 
 ---
