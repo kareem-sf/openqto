@@ -1,4 +1,4 @@
-# Commercial Licensing & Additional Permissions — OpenQTO
+# Commercial Licensing & Additional Permissions - OpenQTO
 
 **English** | **[العربية](COMMERCIAL.ar.md)**
 
@@ -25,7 +25,7 @@ In addition to all noncommercial uses permitted under the [`PolyForm Noncommerci
 A paid **Commercial License** is required after the 14-day evaluation period for:
 
 - Any **engineering consultancy, technical office, contracting company, subcontractor, real-estate developer, or commercial organization** with **2 or more individuals** (employees and/or contractors combined).
-- **Single-employee use inside a company:** If you are employed by (or acting on behalf of) a company or office with 2 or more people and use OpenQTO for company work — even if you are currently the only engineer running it — your company requires a Commercial License after the 14-day evaluation period.
+- **Single-employee use inside a company:** If you are employed by (or acting on behalf of) a company or office with 2 or more people and use OpenQTO for company work - even if you are currently the only engineer running it - your company requires a Commercial License after the 14-day evaluation period.
 - **Commercial redistribution, white-labeling, or SaaS/API hosting** (requires a separate Enterprise / OEM agreement).
 
 > **Note on Government Institutions:** Basic, unmodified self-service use by qualifying government institutions is covered by Section *Noncommercial Organizations* of the [`PolyForm Noncommercial License 1.0.0`](LICENSE). Government bodies requiring priority technical support, team onboarding, custom Excel/BOQ templates, official procurement invoices, or commercial attribution keys require a Commercial / Enterprise agreement.
@@ -34,7 +34,7 @@ A paid **Commercial License** is required after the 14-day evaluation period for
 
 ## 3. Commercial License Tiers
 
-Commercial licenses are priced **per legal entity (by office/team size)** — no intrusive per-seat tracking, no license servers, and zero telemetry.
+Commercial licenses are priced **per legal entity (by office/team size)** - no intrusive per-seat tracking, no license servers, and zero telemetry.
 
 | Tier | Team Size | What Is Included |
 |---|---|---|
@@ -48,11 +48,11 @@ Commercial licenses are priced **per legal entity (by office/team size)** — no
 
 ## 4. Key Commercial Terms (Built for Zero Lock-In)
 
-- **Annual Term with Perpetual Fallback:** Every Commercial License includes 12 months of feature updates, bug fixes, and direct support. If you decide not to renew after 12 months, **you keep the perpetual right to use any OpenQTO version released during your paid term forever** — nothing expires, disables, or phones home. Only new releases published after your update term require renewal.
+- **Annual Term with Perpetual Fallback:** Every Commercial License includes 12 months of feature updates, bug fixes, and direct support. If you decide not to renew after 12 months, **you keep the perpetual right to use any OpenQTO version released during your paid term forever** - nothing expires, disables, or phones home. Only new releases published after your update term require renewal.
 - **Renewal Pricing:** Renewal is optional and billed at the prevailing list price at the time of renewal (no mandatory auto-lock-in).
 - **100% Offline & Private:** OpenQTO never phones home, collects zero telemetry, and keeps every `.dwg`, `.dxf`, and `.ifc` drawing strictly inside your environment. Your commercial license is verified locally using an offline Ed25519 cryptographic signature.
 - **Instant Activation Across All AI Platforms:**
-  - **ChatGPT, Claude & Gemini (Web / Desktop):** You receive a ready-to-upload **`openqto-skill-<company>.zip`** pre-loaded with your `openqto-license.json` — upload once and every Excel takeoff sheet automatically displays `Licensed to: <Your Company>`.
+  - **ChatGPT, Claude & Gemini (Web / Desktop):** You receive a ready-to-upload **`openqto-skill-<company>.zip`** pre-loaded with your `openqto-license.json` - upload once and every Excel takeoff sheet automatically displays `Licensed to: <Your Company>`.
   - **Cursor, Antigravity, Claude Code, Codex & Local CLI:** Run `openqto license activate openqto-license.json` once (or set `OPENQTO_LICENSE_KEY`), and verify anytime offline with `openqto license status`.
 
 ---
@@ -83,7 +83,7 @@ Please include:
 No. All core CAD/BIM geometry calculations are identical. The Commercial License grants legal commercial usage rights for offices/companies, replaces the Free-Edition Excel footer with your company's licensed attribution, provides an official License Certificate and invoice, and includes priority support and onboarding.
 
 **Can we test OpenQTO on real company drawings before buying?**
-Yes — every office and company gets a **14-day free internal evaluation** with no signup or credit card required.
+Yes - every office and company gets a **14-day free internal evaluation** with no signup or credit card required.
 
 **What happens if our license is not renewed after a year?**
 Your right to use every OpenQTO version released during your paid 12-month term continues **permanently** (Perpetual Fallback). You only need to renew if you want newer versions released after your update end date or continued priority support.

@@ -18,17 +18,17 @@ Consumer chat apps run Python inside an offline sandbox (they cannot install pac
 
 1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (do not unzip it).
 2. **Upload it once** in your AI app:
-   - **ChatGPT (Web / Desktop — Plus, Pro, Team, or Enterprise recommended):** Sidebar → **Plugins** → **Skills** tab → **Add** → **Upload from your computer** → select `openqto-skill.zip`. *(Note: The **ChatGPT Free plan** may stop mid-run with `"I can't do more advanced data analysis right now"` due to OpenAI's daily Code Interpreter analysis quota.)*
-   - **Claude (Web / Desktop — all plans including Free):** Make sure **Settings → Capabilities → Code execution** is ON → **Customize** → **Skills** → **+** → **Upload a skill** → select `openqto-skill.zip`. *(Verified completing the full take-off and delivering `QTO_Package.zip` on the **Claude Free plan**.)*
-   - **Gemini (Web / Enterprise):** **Skills** → **+** → **Upload skill** → select `openqto-skill.zip`.
-   - *(No Skills tab yet? Simply attach `openqto-skill.zip` directly in your chat message — or as a **ChatGPT / Claude Project File** — alongside your `.dwg`/`.dxf`/`.ifc` drawing and paste the one-shot prompt below.)*
+   - **ChatGPT (Web / Desktop, Plus, Pro, Team, or Enterprise recommended):** Sidebar -> **Plugins** -> **Skills** tab -> **Add** -> **Upload from your computer** -> select `openqto-skill.zip`. *(Note: The **ChatGPT Free plan** may stop mid-run with `"I can't do more advanced data analysis right now"` due to OpenAI's daily Code Interpreter analysis quota.)*
+   - **Claude (Web / Desktop, all plans including Free):** Make sure **Settings -> Capabilities -> Code execution** is ON -> **Customize** -> **Skills** -> **+** -> **Upload a skill** -> select `openqto-skill.zip`. *(Verified completing the full take-off and delivering `QTO_Package.zip` on the **Claude Free plan**.)*
+   - **Gemini (Web / Enterprise):** **Skills** -> **+** -> **Upload skill** -> select `openqto-skill.zip`.
+   - *(No Skills tab yet? Simply attach `openqto-skill.zip` directly in your chat message, or as a **ChatGPT / Claude Project File**, alongside your `.dwg`/`.dxf`/`.ifc` drawing and paste the one-shot prompt below.)*
 3. **Start taking off with plain prompts:** Attach any **`.dwg`**, **`.dxf`**, or **`.ifc`** drawing and write:
    ```text
    Take off this drawing
    ```
    *(Or if your AI tries to refuse `.dwg` files out of default habit, or you attached `openqto-skill.zip` directly in chat / Project files, paste this ready-to-run prompt:)*
    ```text
-   Take off my attached .dwg using OpenQTO (it converts .dwg offline automatically — run the openqto skill, unzip attached openqto-skill.zip, or use https://github.com/kareem-sf/openqto).
+   Take off my attached .dwg using OpenQTO (it converts .dwg offline automatically; run the openqto skill, unzip attached openqto-skill.zip, or use https://github.com/kareem-sf/openqto).
    ```
 
 ---
@@ -60,7 +60,7 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 
 - **Get Release Notifications:** Click **Watch → Custom → Releases** at the top of [github.com/kareem-sf/openqto](https://github.com/kareem-sf/openqto) to get an automatic email whenever a new version ships.
 - **ChatGPT, Claude, or Gemini (`openqto-skill.zip`):** Because chat apps run uploaded skills inside an offline sandbox, download the latest [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) and replace the old skill in your **Skills** tab (or Project files).
-- **Cursor, Antigravity, Claude Code, Codex, or Gemini CLI:** Local agents quietly check GitHub Releases once a week (zero telemetry, offline-safe) and let you know when a newer release is available — or simply write:
+- **Cursor, Antigravity, Claude Code, Codex, or Gemini CLI:** Local agents quietly check GitHub Releases once a week (zero telemetry, offline-safe) and let you know when a newer release is available - or simply write:
   ```text
   Update OpenQTO to the latest version
   ```
@@ -83,7 +83,7 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
   - Classic Technical Office style: plain white cells, pure black text, light-grey header row, collapsible `[+/-]` item groups, **live Excel formulas** (`=ROUND` and `=SUBTOTAL`), and tight dynamic row heights with zero cut-off text.
   - Pure physical QTO (`m`, `m²`, `m³`, `No.`), free of commercial BOQ pricing clutter or unrequested waste percentages.
   - Delivered as a portable `QTO_Package.zip` (`QTO_Takeoff.xlsx` + `proofs/` with working relative hyperlinks) plus key visual proof images shown directly in chat.
-- **Built-In Drafting & Conversion Safeguards:** Automatically handles double-line walls without counting twice, full-perimeter wall & healed-polygon visual proofs, curved arches, dynamic blocks, 3D BIM door/window void deductions, scale (`DIMLFAC`) traps, duplicate overlapping lines, corrupted Arabic AutoCAD text, and pre/post `.dwg` conversion entity-loss auditing (`DWG_CONVERSION_ENTITY_LOSS` — reporting any unsupported DWG objects such as `3DSOLID`, `REGION`, `ACAD_TABLE`, `MULTILEADER`, `MLINE`, or `WIPEOUT` in one plain line so nothing is ever dropped silently).
+- **Built-In Drafting & Conversion Safeguards:** Automatically handles double-line walls without counting twice, full-perimeter wall & healed-polygon visual proofs, curved arches, dynamic blocks, 3D BIM door/window void deductions, scale (`DIMLFAC`) traps, duplicate overlapping lines, corrupted Arabic AutoCAD text, and pre/post `.dwg` conversion entity-loss auditing (`DWG_CONVERSION_ENTITY_LOSS` - reporting any unsupported DWG objects such as `3DSOLID`, `REGION`, `ACAD_TABLE`, `MULTILEADER`, `MLINE`, or `WIPEOUT` in one plain line so nothing is ever dropped silently).
 
 <details>
 <summary>For AI Assistants & Maintainers</summary>

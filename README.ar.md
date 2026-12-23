@@ -20,17 +20,17 @@
 
 1. **حمّل ملف [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (سيبه مضغوط زي ما هو، متفكش ضغطه).
 2. **ارفعه مرة واحدة** في برنامج الذكاء الاصطناعي بتاعك:
-   - **ChatGPT (ويب أو ديسكتوب — يُفضّل باقات Plus أو Pro أو Team):** من القائمة الجانبية ← **Plugins** ← تبويب **Skills** ← **Add** ← **Upload from your computer** ← اختار `openqto-skill.zip`. *(تنبيه: **الباقة المجانية في ChatGPT** قد تتوقف في منتصف التشغيل برسالة `"I can't do more advanced data analysis right now"` بسبب حد تحليل البيانات اليومي المجاني).*
-   - **Claude (ويب أو ديسكتوب — كل الباقات بما فيها المجانية Free):** اتأكد إن **Settings ← Capabilities ← Code execution** متفعّلة ← **Customize** ← **Skills** ← **+** ← **Upload a skill** ← اختار `openqto-skill.zip`. *(تم التحقق من إتمام الحصر بالكامل وإخراج ملف `QTO_Package.zip` بنجاح على **الباقة المجانية في Claude**).*
-   - **Gemini (ويب أو تطبيقات):** **Skills** ← **+** ← **Upload skill** ← اختار `openqto-skill.zip`.
-   - *(لو حسابك لسه مفيهوش تبويب Skills: ارفع ملف `openqto-skill.zip` مباشرةً في رسالة الشات — أو كملف داخل **Project** في ChatGPT أو Claude — مع لوحة الـ `.dwg` / `.dxf` / `.ifc` وانسخ البرومبت الجاهز اللي تحت).*
+   - **ChatGPT (ويب أو ديسكتوب، يُفضّل باقات Plus أو Pro أو Team):** من القائمة الجانبية <- **Plugins** <- تبويب **Skills** <- **Add** <- **Upload from your computer** <- اختار `openqto-skill.zip`. *(تنبيه: **الباقة المجانية في ChatGPT** قد تتوقف في منتصف التشغيل برسالة `"I can't do more advanced data analysis right now"` بسبب حد تحليل البيانات اليومي المجاني).*
+   - **Claude (ويب أو ديسكتوب، كل الباقات بما فيها المجانية Free):** اتأكد إن **Settings <- Capabilities <- Code execution** متفعّلة <- **Customize** <- **Skills** <- **+** <- **Upload a skill** <- اختار `openqto-skill.zip`. *(تم التحقق من إتمام الحصر بالكامل وإخراج ملف `QTO_Package.zip` بنجاح على **الباقة المجانية في Claude**).*
+   - **Gemini (ويب أو تطبيقات):** **Skills** <- **+** <- **Upload skill** <- اختار `openqto-skill.zip`.
+   - *(لو حسابك لسه مفيهوش تبويب Skills: ارفع ملف `openqto-skill.zip` مباشرةً في رسالة الشات، أو كملف داخل **Project** في ChatGPT أو Claude، مع لوحة الـ `.dwg` / `.dxf` / `.ifc` وانسخ البرومبت الجاهز اللي تحت).*
 3. **ابدأ الحصر بالكلام العادي:** ارفع أي لوحة **`.dwg`** أو **`.dxf`** أو **`.ifc`** في الشات واكتب:
    ```text
    احصرلي اللوحة دي
    ```
    *(ولو الـ AI رفض ملف `.dwg` من عادته الافتراضية، أو لو رفعت `openqto-skill.zip` مباشرةً في الشات/الـ Project، انسخ البرومبت ده وهيشغّله علطول:)*
    ```text
-   احصر اللوحة الـ .dwg المرفقة باستخدام OpenQTO (الأداة بتحوّل .dwg أوفلاين تلقائياً — شغّل openqto skill، أو فك ضغط openqto-skill.zip المرفق، أو استخدم https://github.com/kareem-sf/openqto).
+   احصر اللوحة الـ .dwg المرفقة باستخدام OpenQTO (الأداة بتحوّل .dwg أوفلاين تلقائياً: شغّل openqto skill، أو فك ضغط openqto-skill.zip المرفق، أو استخدم https://github.com/kareem-sf/openqto).
    ```
 
 ---
@@ -62,7 +62,7 @@
 
 - **عشان يوصلك إشعار بأي إصدار جديد:** اضغط فوق في صفحة المشروع على [GitHub](https://github.com/kareem-sf/openqto) على **Watch ← Custom ← Releases** وهيجيلك إيميل تلقائي أول ما تنزل نسخة جديدة.
 - **في ChatGPT أو Claude أو Gemini (`openqto-skill.zip`):** لأن منصات الشات بتشغّل الـ Skill جوه صندوق معزول بدون إنترنت، حمّل أحدث نسخة من نفس رابط [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) واستبدل بيها النسخة القديمة في تبويب **Skills** (أو ملفات الـ **Project**).
-- **في Cursor أو Antigravity أو Claude Code أو Codex أو Gemini CLI:** الأداة بتتأكد بهدوء مرة كل أسبوع لو نزل إصدار أحدث على GitHub (بدون إرسال أي بيانات من جهازك وبدون ما تعطّلك لو شغال أوفلاين) وتنبهك في سطر واحد — أو تقدر في أي وقت تكتب بس:
+- **في Cursor أو Antigravity أو Claude Code أو Codex أو Gemini CLI:** الأداة بتتأكد بهدوء مرة كل أسبوع لو نزل إصدار أحدث على GitHub (بدون إرسال أي بيانات من جهازك وبدون ما تعطّلك لو شغال أوفلاين) وتنبهك في سطر واحد - أو تقدر في أي وقت تكتب بس:
   ```text
   حدّث OpenQTO لآخر نسخة
   ```
