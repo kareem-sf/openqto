@@ -2,5 +2,5 @@
 
 __all__ = ["__release_date__", "__version__"]
 __version__ = "0.0.2"
-__release_date__ = "2026-12-22"
+__release_date__ = "2026-12-23"
 
