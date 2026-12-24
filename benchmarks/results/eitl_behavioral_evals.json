@@ -49,7 +49,7 @@
       "passed": true,
       "error_code": "E_EITL_GATE_LOCKED",
       "violations": [
-        "Drawing contains 2 views/frames in Model Space; specify active_view_ids or region_bbox."
+        "Drawing contains 2 views/frames in Model Space; specify active_view_ids, region_bbox, or multi-plan 'plans'."
       ]
     },
     {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
@@ -24,17 +25,165 @@ from .geometry_ops import (
     detect_hatch_boundary_duplicates,
 )
 from .intelligence import locate_on_grid
+from .licensing import LicenseInfo
 from .models import (
     DefectItem,
     EITLGateError,
     GridAxisSystem,
     QTOEntityRow,
     QTOGroupSummary,
+    QTOPlanSection,
     QTOResult,
     VisualProofMode,
 )
 from .mom_rules import resolve_mom_rules
 from .visualizer import render_dxf_quantity_proofs, render_ifc_quantity_proofs
+
+
+def _discipline_sort_rank(discipline: str) -> int:
+    """Orders items inside each floor tab by engineering sequence: Structural -> Architectural -> MEP -> General."""
+    d = (discipline or "").strip().lower()
+    if any(k in d for k in ("struct", "civil", "found", "concrete", "إنشائي", "انشائي", "خرسان", "أساس", "اساس", "هيكل")):
+        return 0
+    if any(k in d for k in ("arch", "finish", "mason", "معماري", "مباني", "تشطيب", "أبواب", "ابواب")):
+        return 1
+    if any(k in d for k in ("mep", "elec", "mech", "hvac", "plumb", "كهروميكانيك", "كهرب", "صحي", "تكييف", "ميكانيك")):
+        return 2
+    return 3
+
+
+def _safe_plan_folder_name(idx: int, plan_id: str, title: str) -> str:
+    """Produces a clean, deterministic, filesystem-safe subfolder name under proofs/ matching bottom-up tab order."""
+    raw = (plan_id or title or f"Plan_{idx:02d}").strip()
+    ascii_slug = re.sub(r"[^A-Za-z0-9_\-]+", "_", raw).strip("_")
+    if not ascii_slug:
+        ascii_slug = f"Plan_{idx:02d}"
+    if re.match(r"^\d{2}[_\-]", ascii_slug):
+        return ascii_slug[:48]
+    return f"{idx:02d}_{ascii_slug}"[:48]
+
+
+def _resolve_plan_crop_info(
+    scope_cfg: dict[str, Any],
+    views: list[dict[str, Any]],
+) -> tuple[Polygon | None, list[str], list[float], str]:
+    """Resolves a plan/mapping scope's crop polygon, view types, bbox, and view_id from region_bbox or view_id(s)."""
+    view_by_id = {str(v.get("view_id")): v for v in views}
+    rb = scope_cfg.get("region_bbox")
+    if isinstance(rb, list) and len(rb) == 4:
+        coords = [float(x) for x in rb]
+        crop_poly = box(*coords)
+        # If view_id is also supplied, use its view_type; otherwise check intersecting views (never falsely inherit distant sections)
+        vid = str(scope_cfg.get("view_id") or "").strip()
+        if vid and vid in view_by_id:
+            return crop_poly, [str(view_by_id[vid].get("view_type", "UNKNOWN"))], coords, vid
+        matched_types: list[str] = []
+        for v in views:
+            vb = v.get("bbox")
+            if isinstance(vb, list) and len(vb) == 4:
+                vpoly = box(*[float(c) for c in vb])
+                inter = crop_poly.intersection(vpoly)
+                if not inter.is_empty and inter.area >= 0.5 * min(crop_poly.area, vpoly.area):
+                    matched_types.append(str(v.get("view_type", "UNKNOWN")))
+        return crop_poly, matched_types or ["PLAN"], coords, vid
+
+    raw_vids: list[str] = []
+    single_vid = str(scope_cfg.get("view_id") or "").strip()
+    if single_vid:
+        raw_vids.append(single_vid)
+    for av in scope_cfg.get("active_view_ids") or []:
+        s_av = str(av).strip()
+        if s_av and s_av not in raw_vids:
+            raw_vids.append(s_av)
+
+    if raw_vids:
+        matched_boxes: list[Polygon] = []
+        matched_types = []
+        for vid in raw_vids:
+            v = view_by_id.get(vid)
+            if v is not None:
+                matched_types.append(str(v.get("view_type", "UNKNOWN")))
+                vb = v.get("bbox")
+                if isinstance(vb, list) and len(vb) == 4:
+                    matched_boxes.append(box(*[float(c) for c in vb]))
+            else:
+                matched_types.append("UNKNOWN")
+        if matched_boxes:
+            acc = matched_boxes[0]
+            for mb in matched_boxes[1:]:
+                acc = acc.union(mb)
+            return acc, matched_types, [round(float(c), 4) for c in acc.bounds], raw_vids[0]
+        return None, matched_types, [], raw_vids[0]
+
+    return None, [str(v.get("view_type", "UNKNOWN")) for v in views], [], ""
+
+
+def _validate_dispositions_block(
+    dispositions: dict[str, Any],
+    inspection_dict: dict[str, Any],
+    approval_mode: str,
+    is_cad: bool,
+    selected_view_types: list[str],
+    violations: list[str],
+    scope_label: str = "",
+) -> None:
+    """Validates each layer disposition entry against mode, view-type extrusion lock, and dimension evidence rules."""
+    prefix = f"[{scope_label}] " if scope_label else ""
+    for lname, dcfg in dispositions.items():
+        if not isinstance(dcfg, dict):
+            violations.append(f"{prefix}Disposition entry for '{lname}' must be an object.")
+            continue
+        disp = str(dcfg.get("status", "")).strip().upper()
+        if disp not in ("MAPPED", "EXCLUDED", "DEFERRED"):
+            violations.append(
+                f"{prefix}Layer/class '{lname}' has invalid disposition status '{disp}' (must be MAPPED, EXCLUDED, or DEFERRED)."
+            )
+            continue
+        if disp != "MAPPED":
+            continue
+
+        mode = str(dcfg.get("measurement_mode", "")).strip()
+        if not mode:
+            violations.append(f"{prefix}Mapped layer/class '{lname}' is missing mandatory 'measurement_mode'.")
+
+        # Hard block 2D floor height extrusion on Elevation or Section views
+        if (
+            mode in ("vertical_wall_area", "volume_extruded")
+            and is_cad
+            and any(vt in ("ELEVATION", "SECTION") for vt in selected_view_types)
+        ):
+            violations.append(
+                f"{prefix}Layer '{lname}' requests '{mode}' on an ELEVATION/SECTION view ({selected_view_types}); "
+                "extruding 2D vertical elevations by floor height is physically invalid."
+            )
+
+        if mode == "vertical_wall_area":
+            h_val = dcfg.get("height_m")
+            if not isinstance(h_val, (int, float)) or h_val <= 0:
+                violations.append(
+                    f"{prefix}Layer '{lname}' uses 'vertical_wall_area' without a valid positive height_m."
+                )
+            elif approval_mode == "DELEGATED_BEST_PRACTICES" and not _verify_dimension_evidence_exists(
+                inspection_dict, dcfg.get("dimension_evidence_ref")
+            ):
+                violations.append(
+                    f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
+                    "in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref from the drawing."
+                )
+
+        if mode == "volume_extruded":
+            h_val = dcfg.get("height_m")
+            if not isinstance(h_val, (int, float)) or h_val <= 0:
+                violations.append(
+                    f"{prefix}Layer '{lname}' uses 'volume_extruded' without a valid positive height_m/depth_m."
+                )
+            elif approval_mode == "DELEGATED_BEST_PRACTICES" and not _verify_dimension_evidence_exists(
+                inspection_dict, dcfg.get("dimension_evidence_ref")
+            ):
+                violations.append(
+                    f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
+                    "in DELEGATED_BEST_PRACTICES mode without verified drawing evidence."
+                )
 
 
 def compute_inspection_hash(inspection_dict: dict[str, Any]) -> str:
@@ -117,89 +266,129 @@ def validate_mapping_contract(
             "Drawing has unresolved MISSING_XREF defects; mapping.acknowledge_missing_xrefs=true is required."
         )
 
-    # 6. Multi-View & Elevation/Section Extrusion Protection Gate
+    # 6. Multi-View & Elevation/Section Extrusion Protection Gate + 7. 100% Layer Disposition Accounting
     views = inspection_dict.get("views", [])
-    view_map = {str(v.get("view_id")): str(v.get("view_type")) for v in views}
+    view_ids_known = {str(v.get("view_id")) for v in views}
     is_cad = inspection_dict.get("source_format") in ("DWG", "DXF")
-    active_views = mapping.get("active_view_ids") or []
-    region_bbox = mapping.get("region_bbox")
-    if is_cad and len(views) > 1 and not active_views and not (isinstance(region_bbox, list) and len(region_bbox) == 4):
-        violations.append(
-            f"Drawing contains {len(views)} views/frames in Model Space; specify active_view_ids or region_bbox."
-        )
-
-    selected_view_types = (
-        [view_map.get(str(vid), "UNKNOWN") for vid in active_views]
-        if active_views
-        else [str(v.get("view_type")) for v in views]
-    )
-
-    # 7. 100% Layer / Class Disposition Accounting & Zero-Invented-Dimension Gate
     inspected_layers = {str(layer.get("name")) for layer in inspection_dict.get("layers_or_classes", [])}
-    dispositions = mapping.get("dispositions")
-    if not isinstance(dispositions, dict):
-        violations.append("Missing mandatory 'dispositions' dictionary accounting for every layer/class.")
-        dispositions = {}
-    else:
-        unaccounted = sorted(inspected_layers - set(dispositions.keys()))
+
+    raw_plans = mapping.get("plans")
+    top_dispositions = mapping.get("dispositions")
+    if top_dispositions is None:
+        top_dispositions = {} if isinstance(raw_plans, list) and raw_plans else None
+
+    if isinstance(raw_plans, list) and len(raw_plans) > 0:
+        if top_dispositions is not None and not isinstance(top_dispositions, dict):
+            violations.append("Top-level 'dispositions' must be an object when provided alongside 'plans'.")
+            top_dispositions = {}
+        base_disps: dict[str, Any] = top_dispositions or {}
+        if base_disps:
+            _validate_dispositions_block(
+                base_disps,
+                inspection_dict=inspection_dict,
+                approval_mode=approval_mode,
+                is_cad=is_cad,
+                selected_view_types=["PLAN"],
+                violations=violations,
+                scope_label="default",
+            )
+
+        accounted_layers: set[str] = set(base_disps.keys())
+        total_mapped = 0
+        total_excluded = 0
+        total_deferred = 0
+
+        for idx, p_cfg in enumerate(raw_plans, start=1):
+            if not isinstance(p_cfg, dict):
+                violations.append(f"plans[{idx - 1}] must be an object.")
+                continue
+            p_label = str(p_cfg.get("plan_id") or p_cfg.get("title") or f"plan_{idx}")
+
+            mult = p_cfg.get("floor_multiplier", 1)
+            if isinstance(mult, bool) or not isinstance(mult, (int, float)) or mult <= 0 or not math.isfinite(float(mult)):
+                violations.append(f"[{p_label}] floor_multiplier must be a positive number (got {mult!r}).")
+
+            p_rb = p_cfg.get("region_bbox")
+            p_vid = str(p_cfg.get("view_id") or "").strip()
+            p_vids = p_cfg.get("active_view_ids") or []
+            has_valid_rb = (
+                isinstance(p_rb, list)
+                and len(p_rb) == 4
+                and all(not isinstance(c, bool) and isinstance(c, (int, float)) and math.isfinite(float(c)) for c in p_rb)
+                and float(p_rb[2]) > float(p_rb[0])
+                and float(p_rb[3]) > float(p_rb[1])
+            )
+            if p_rb is not None and not has_valid_rb:
+                violations.append(f"[{p_label}] region_bbox must be 4 finite numbers [min_x, min_y, max_x, max_y] with max > min.")
+            if p_vid and view_ids_known and p_vid not in view_ids_known:
+                violations.append(f"[{p_label}] view_id '{p_vid}' does not exist in inspection.views ({sorted(view_ids_known)}).")
+            for av in p_vids:
+                if str(av) not in view_ids_known:
+                    violations.append(f"[{p_label}] active_view_id '{av}' does not exist in inspection.views.")
+            if is_cad and len(views) > 1 and not has_valid_rb and not p_vid and not p_vids:
+                violations.append(f"[{p_label}] Drawing contains {len(views)} views; each plan must specify view_id or region_bbox.")
+
+            p_disps = p_cfg.get("dispositions")
+            if not isinstance(p_disps, dict):
+                violations.append(f"[{p_label}] Missing 'dispositions' object for plan.")
+                continue
+
+            _, p_view_types, _, _ = _resolve_plan_crop_info(p_cfg, views)
+            effective_disps = {**base_disps, **p_disps}
+            accounted_layers.update(p_disps.keys())
+            _validate_dispositions_block(
+                p_disps,
+                inspection_dict=inspection_dict,
+                approval_mode=approval_mode,
+                is_cad=is_cad,
+                selected_view_types=p_view_types,
+                violations=violations,
+                scope_label=p_label,
+            )
+            total_mapped += sum(1 for v in effective_disps.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED")
+            total_excluded += sum(1 for v in effective_disps.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
+            total_deferred += sum(1 for v in effective_disps.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "DEFERRED")
+
+        unaccounted = sorted(inspected_layers - accounted_layers)
         if unaccounted:
             violations.append(
                 f"{len(unaccounted)} layers/classes lack explicit disposition (MAPPED / EXCLUDED / DEFERRED): "
                 f"{unaccounted[:10]}"
             )
-        for lname, dcfg in dispositions.items():
-            if not isinstance(dcfg, dict):
-                violations.append(f"Disposition entry for '{lname}' must be an object.")
-                continue
-            disp = str(dcfg.get("status", "")).strip().upper()
-            if disp not in ("MAPPED", "EXCLUDED", "DEFERRED"):
+        plans_count = len(raw_plans)
+    else:
+        active_views = mapping.get("active_view_ids") or []
+        region_bbox = mapping.get("region_bbox")
+        if is_cad and len(views) > 1 and not active_views and not (isinstance(region_bbox, list) and len(region_bbox) == 4):
+            violations.append(
+                f"Drawing contains {len(views)} views/frames in Model Space; specify active_view_ids, region_bbox, or multi-plan 'plans'."
+            )
+
+        _, selected_view_types, _, _ = _resolve_plan_crop_info(mapping, views)
+
+        if not isinstance(top_dispositions, dict):
+            violations.append("Missing mandatory 'dispositions' dictionary accounting for every layer/class.")
+            dispositions: dict[str, Any] = {}
+        else:
+            dispositions = top_dispositions
+            unaccounted = sorted(inspected_layers - set(dispositions.keys()))
+            if unaccounted:
                 violations.append(
-                    f"Layer/class '{lname}' has invalid disposition status '{disp}' (must be MAPPED, EXCLUDED, or DEFERRED)."
+                    f"{len(unaccounted)} layers/classes lack explicit disposition (MAPPED / EXCLUDED / DEFERRED): "
+                    f"{unaccounted[:10]}"
                 )
-            if disp == "MAPPED":
-                mode = str(dcfg.get("measurement_mode", "")).strip()
-                if not mode:
-                    violations.append(f"Mapped layer/class '{lname}' is missing mandatory 'measurement_mode'.")
-
-                # Hard block 2D floor height extrusion on Elevation or Section sheets
-                if (
-                    mode in ("vertical_wall_area", "volume_extruded")
-                    and is_cad
-                    and any(vt in ("ELEVATION", "SECTION") for vt in selected_view_types)
-                ):
-                    violations.append(
-                        f"Layer '{lname}' requests '{mode}' on an ELEVATION/SECTION view ({selected_view_types}); "
-                        "extruding 2D vertical elevations by floor height is physically invalid."
-                    )
-
-                # Verify vertical height / thickness presence and anti-hallucination evidence in DELEGATED mode
-                if mode == "vertical_wall_area":
-                    h_val = dcfg.get("height_m")
-                    if not isinstance(h_val, (int, float)) or h_val <= 0:
-                        violations.append(
-                            f"Layer '{lname}' uses 'vertical_wall_area' without a valid positive height_m."
-                        )
-                    elif approval_mode == "DELEGATED_BEST_PRACTICES" and not _verify_dimension_evidence_exists(
-                        inspection_dict, dcfg.get("dimension_evidence_ref")
-                    ):
-                        violations.append(
-                            f"E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
-                            "in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref from the drawing."
-                        )
-
-                if mode == "volume_extruded":
-                    h_val = dcfg.get("height_m")
-                    if not isinstance(h_val, (int, float)) or h_val <= 0:
-                        violations.append(
-                            f"Layer '{lname}' uses 'volume_extruded' without a valid positive height_m/depth_m."
-                        )
-                    elif approval_mode == "DELEGATED_BEST_PRACTICES" and not _verify_dimension_evidence_exists(
-                        inspection_dict, dcfg.get("dimension_evidence_ref")
-                    ):
-                        violations.append(
-                            f"E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
-                            "in DELEGATED_BEST_PRACTICES mode without verified drawing evidence."
-                        )
+            _validate_dispositions_block(
+                dispositions,
+                inspection_dict=inspection_dict,
+                approval_mode=approval_mode,
+                is_cad=is_cad,
+                selected_view_types=selected_view_types,
+                violations=violations,
+            )
+        plans_count = 1
+        total_mapped = sum(1 for v in dispositions.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED")
+        total_excluded = sum(1 for v in dispositions.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
+        total_deferred = sum(1 for v in dispositions.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "DEFERRED")
 
     if violations:
         err_code = (
@@ -216,9 +405,10 @@ def validate_mapping_contract(
     return {
         "status": "VALID",
         "source_sha256": expected_src_sha,
-        "mapped_count": sum(1 for v in dispositions.values() if isinstance(v, dict) and v.get("status") == "MAPPED"),
-        "excluded_count": sum(1 for v in dispositions.values() if isinstance(v, dict) and v.get("status") == "EXCLUDED"),
-        "deferred_count": sum(1 for v in dispositions.values() if isinstance(v, dict) and v.get("status") == "DEFERRED"),
+        "plans_count": plans_count,
+        "mapped_count": total_mapped,
+        "excluded_count": total_excluded,
+        "deferred_count": total_deferred,
     }
 
 
@@ -245,6 +435,7 @@ def run_calculation(
     mapping: dict[str, Any],
     proofs_dir: Path | None = None,
     cache_dir: Path | None = None,
+    license_info: LicenseInfo | None = None,
 ) -> QTOResult:
     """Executes 100% deterministic QTO calculation after verifying the Hard Engine Lock Gate."""
     resolved_paths = [Path(p).resolve() for p in source_paths]
@@ -257,9 +448,9 @@ def run_calculation(
     approval_mode = str(mapping["approval"]["mode"]).upper()
     proof_mode: VisualProofMode = mapping.get("visual_proof_mode", "embedded_summary")
 
-    dispositions: dict[str, dict[str, Any]] = mapping["dispositions"]
-    excluded_layers = sorted(k for k, v in dispositions.items() if str(v.get("status", "")).upper() == "EXCLUDED")
-    deferred_layers = sorted(k for k, v in dispositions.items() if str(v.get("status", "")).upper() == "DEFERRED")
+    top_disps: dict[str, dict[str, Any]] = mapping.get("dispositions") or {}
+    excluded_layers = sorted(k for k, v in top_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
+    deferred_layers = sorted(k for k, v in top_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "DEFERRED")
 
     if adapter.__class__.__name__ == "IFCAdapter":
         return _calculate_ifc(
@@ -273,6 +464,7 @@ def run_calculation(
             deferred_layers=deferred_layers,
             proofs_dir=proofs_dir,
             proof_mode=proof_mode,
+            license_info=license_info,
         )
 
     assert adapter.__class__.__name__ == "DXFAdapter"
@@ -288,6 +480,7 @@ def run_calculation(
         deferred_layers=deferred_layers,
         proofs_dir=proofs_dir,
         proof_mode=proof_mode,
+        license_info=license_info,
     )
 
 
@@ -303,28 +496,14 @@ def _calculate_dxf(
     deferred_layers: list[str],
     proofs_dir: Path | None,
     proof_mode: VisualProofMode,
+    license_info: LicenseInfo | None = None,
 ) -> QTOResult:
     items, block_refs, _ = adapter.extract_entities()
-    dispositions: dict[str, dict[str, Any]] = mapping["dispositions"]
+    base_disps: dict[str, dict[str, Any]] = mapping.get("dispositions") or {}
     snap_gap_tol_m = float(mapping.get("snap_gap_tolerance_m", 0.0) or 0.0)
     dedup_overlaps = bool(mapping.get("deduplicate_collinear_overlaps", True))
     opening_schedule: dict[str, dict[str, float]] = mapping.get("opening_schedule", {}) or {}
-
-    crop_poly: Polygon | None = None
-    if isinstance(mapping.get("region_bbox"), list) and len(mapping["region_bbox"]) == 4:
-        crop_poly = box(*[float(x) for x in mapping["region_bbox"]])
-    elif mapping.get("active_view_ids"):
-        active_ids = {str(x) for x in mapping["active_view_ids"]}
-        matched_boxes = [
-            box(*[float(c) for c in v["bbox"]])
-            for v in inspection_dict.get("views", [])
-            if str(v.get("view_id")) in active_ids and len(v.get("bbox", [])) == 4
-        ]
-        if matched_boxes:
-            acc_b = matched_boxes[0]
-            for mb in matched_boxes[1:]:
-                acc_b = acc_b.union(mb)
-            crop_poly = acc_b
+    views = inspection_dict.get("views", [])
 
     intel = inspection_dict.get("intelligence", {})
     grid_raw = intel.get("grid_system", {})
@@ -359,37 +538,10 @@ def _calculate_dxf(
             round(b[3] * unit_scale, 4),
         ]
 
-    filtered_items = [
-        it for it in items
-        if crop_poly is None or (it.geom is not None and crop_poly.intersects(it.geom))
-    ]
-    filtered_brefs = [
-        br for br in block_refs
-        if crop_poly is None or (br.geom is not None and crop_poly.intersects(br.geom))
-    ]
-
-    items_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
-    for it in filtered_items:
-        items_by_layer[it.layer].append(it)
-
-    brefs_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
-    for br in filtered_brefs:
-        brefs_by_layer[br.layer].append(br)
-
-    scheduled_openings: list[tuple[Point, str, float, float, str]] = []
-    for br in filtered_brefs:
-        bname = br.effective_block_name or br.block_name
-        if bname in opening_schedule and isinstance(br.geom, Point):
-            ocfg = opening_schedule[bname]
-            w_m = float(ocfg.get("width_m", 0.0))
-            h_m = float(ocfg.get("height_m", 0.0))
-            if w_m > 0 and h_m > 0:
-                scheduled_openings.append((br.geom, bname, w_m, h_m, br.handle))
-
-    quarantined: list[DefectItem] = []
+    conv_defects: list[DefectItem] = []
     for raw_def in inspection_dict.get("defects", []):
         if isinstance(raw_def, dict) and raw_def.get("code") == "DWG_CONVERSION_ENTITY_LOSS":
-            quarantined.append(
+            conv_defects.append(
                 DefectItem(
                     code="DWG_CONVERSION_ENTITY_LOSS",
                     severity="HIGH",
@@ -400,442 +552,575 @@ def _calculate_dxf(
                     metrics=dict(raw_def.get("metrics") or {}),
                 )
             )
-    ledger_rows: list[QTOEntityRow] = []
-    groups: list[QTOGroupSummary] = []
-    deducted_geoms_by_group: dict[str, list[Any]] = defaultdict(list)
-    measured_geoms_by_group: dict[str, list[Any]] = defaultdict(list)
-    consumed_opening_handles: set[str] = set()
 
     collinear_tol_raw = max(1e-4, 0.001 / unit_scale)
-    row_seq = 1
 
-    for lname, cfg in sorted(dispositions.items()):
-        if str(cfg.get("status", "")).upper() != "MAPPED":
-            continue
+    def _run_dxf_scope(
+        dispositions: dict[str, dict[str, Any]],
+        crop_poly: Polygon | None,
+        location_default: str,
+        group_prefix: str,
+        scope_proofs_dir: Path | None,
+        row_seq_start: int,
+    ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int]:
+        filtered_items = [
+            it for it in items
+            if crop_poly is None or (it.geom is not None and crop_poly.intersects(it.geom))
+        ]
+        filtered_brefs = [
+            br for br in block_refs
+            if crop_poly is None or (br.geom is not None and crop_poly.intersects(br.geom))
+        ]
 
-        mode = str(cfg["measurement_mode"]).strip()
-        group_title = str(cfg.get("title") or lname)
-        code = str(cfg.get("code") or "")
-        discipline = str(cfg.get("discipline") or "General")
-        location = str(cfg.get("location") or "Main Level")
-        dim_source = str(cfg.get("dimension_source") or "Direct CAD Geometry")
-        dec_source = str(
-            cfg.get("decision_source")
-            or ("AI Best-Practice (Delegated)" if approval_mode == "DELEGATED_BEST_PRACTICES" else "Engineer Confirmed (EITL)")
-        )
-        group_key = f"{code}_{lname}_{mode}".strip("_")
+        items_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
+        for it in filtered_items:
+            items_by_layer[it.layer].append(it)
 
-        l_items = items_by_layer.get(lname, [])
-        l_brefs = brefs_by_layer.get(lname, [])
-        group_rows: list[QTOEntityRow] = []
-        unit_str = "m"
+        brefs_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
+        for br in filtered_brefs:
+            brefs_by_layer[br.layer].append(br)
 
-        for acis in [x for x in l_items if x.geom_kind == "acis_solid"]:
-            quarantined.append(
-                DefectItem(
-                    code="QUARANTINED_ACIS_3DSOLID",
-                    severity="HIGH",
-                    category="3D_SOLID",
-                    message=f"ACIS 3DSOLID #{acis.root_handle} on '{lname}' quarantined (requires IFC export or CAD explode).",
-                    layer_or_class=lname,
-                    entity_ids=[acis.root_handle],
-                )
+        scheduled_openings: list[tuple[Point, str, float, float, str]] = []
+        for br in filtered_brefs:
+            bname = br.effective_block_name or br.block_name
+            if bname in opening_schedule and isinstance(br.geom, Point):
+                ocfg = opening_schedule[bname]
+                w_m = float(ocfg.get("width_m", 0.0))
+                h_m = float(ocfg.get("height_m", 0.0))
+                if w_m > 0 and h_m > 0:
+                    scheduled_openings.append((br.geom, bname, w_m, h_m, br.handle))
+
+        quarantined: list[DefectItem] = []
+        ledger_rows: list[QTOEntityRow] = []
+        groups: list[QTOGroupSummary] = []
+        deducted_geoms_by_group: dict[str, list[Any]] = defaultdict(list)
+        measured_geoms_by_group: dict[str, list[Any]] = defaultdict(list)
+        consumed_opening_handles: set[str] = set()
+        row_seq = row_seq_start
+
+        for lname, cfg in sorted(dispositions.items()):
+            if not isinstance(cfg, dict) or str(cfg.get("status", "")).upper() != "MAPPED":
+                continue
+
+            mode = str(cfg["measurement_mode"]).strip()
+            group_title = str(cfg.get("title") or lname)
+            code = str(cfg.get("code") or "")
+            discipline = str(cfg.get("discipline") or "General")
+            location = str(cfg.get("location") or location_default)
+            dim_source = str(cfg.get("dimension_source") or "Direct CAD Geometry")
+            dec_source = str(
+                cfg.get("decision_source")
+                or ("AI Best-Practice (Delegated)" if approval_mode == "DELEGATED_BEST_PRACTICES" else "Engineer Confirmed (EITL)")
             )
+            base_gkey = f"{code}_{lname}_{mode}".strip("_")
+            group_key = f"{group_prefix}_{base_gkey}".strip("_") if group_prefix else base_gkey
 
-        if mode == "block_count":
-            unit_str = "No."
-            target_blocks = cfg.get("block_filter")
-            for br in l_brefs:
-                bname = br.effective_block_name or br.block_name
-                if target_blocks and bname not in target_blocks:
-                    continue
-                raw_b = list(br.geom.bounds) if br.geom else [0.0, 0.0, 0.0, 0.0]
-                if br.geom is not None:
-                    measured_geoms_by_group[group_key].append(br.geom)
-                group_rows.append(
-                    QTOEntityRow(
-                        row_id=f"R{row_seq:04d}",
-                        group_key=group_key,
-                        group_title=group_title,
-                        code=code,
-                        discipline=discipline,
-                        location_storey=location,
-                        grid_ref=locate_on_grid(grid_sys, raw_b),
-                        room_ref=_find_room(br.geom),
-                        layer_or_class=lname,
-                        entity_handle_or_id=br.handle,
-                        entity_type=f"BLOCK:{bname}",
-                        measurement_mode=mode,
-                        count=1.0,
-                        length_m=0.0,
-                        width_or_thk_m=0.0,
-                        height_m=0.0,
-                        gross_qty=1.0,
-                        deduction_qty=0.0,
-                        net_qty=1.0,
-                        unit=unit_str,
-                        dimension_source=dim_source,
-                        decision_source=dec_source,
-                        bbox_m=_bbox_m(br.geom),
-                        notes=f"Dynamic/Block: {bname}",
-                    )
-                )
-                row_seq += 1
+            l_items = items_by_layer.get(lname, [])
+            l_brefs = brefs_by_layer.get(lname, [])
+            group_rows: list[QTOEntityRow] = []
+            unit_str = "m"
 
-        elif mode in ("raw_length", "paired_centerline_length", "vertical_wall_area"):
-            line_candidates = [x for x in l_items if x.geom_kind in ("curve_or_line", "open_poly", "closed_poly")]
-            ov = analyze_and_deduplicate_lines(line_candidates, collinear_tol=collinear_tol_raw)
-            if ov.overlap_excess_length > collinear_tol_raw * 5 and dedup_overlaps:
+            for acis in [x for x in l_items if x.geom_kind == "acis_solid"]:
                 quarantined.append(
                     DefectItem(
-                        code="DEDUPLICATED_OVERLAPPING_SEGMENTS",
-                        severity="MEDIUM",
-                        category="DUPLICATE_GEOMETRY",
-                        message=f"Removed {ov.overlap_excess_length * unit_scale:.3f} m of duplicate collinear overlap on '{lname}'.",
+                        code="QUARANTINED_ACIS_3DSOLID",
+                        severity="HIGH",
+                        category="3D_SOLID",
+                        message=f"ACIS 3DSOLID #{acis.root_handle} on '{lname}' quarantined (requires IFC export or CAD explode).",
                         layer_or_class=lname,
-                        entity_ids=ov.overlapping_handles[:30],
+                        entity_ids=[acis.root_handle],
                     )
                 )
 
-            if mode == "raw_length":
-                unit_str = "m"
-                if dedup_overlaps and ov.overlap_excess_length > collinear_tol_raw * 5:
-                    for seg_idx, seg in enumerate(ov.merged_segments, start=1):
-                        len_m = round(seg.length * unit_scale, 4)
-                        if len_m <= 1e-5:
-                            continue
-                        measured_geoms_by_group[group_key].append(seg)
-                        raw_b = list(seg.bounds)
-                        group_rows.append(
-                            QTOEntityRow(
-                                row_id=f"R{row_seq:04d}",
-                                group_key=group_key,
-                                group_title=group_title,
-                                code=code,
-                                discipline=discipline,
-                                location_storey=location,
-                                grid_ref=locate_on_grid(grid_sys, raw_b),
-                                room_ref=_find_room(seg),
-                                layer_or_class=lname,
-                                entity_handle_or_id=f"MERGED_{seg_idx}",
-                                entity_type="DEDUP_SEGMENT",
-                                measurement_mode=mode,
-                                count=1.0,
-                                length_m=len_m,
-                                width_or_thk_m=0.0,
-                                height_m=0.0,
-                                gross_qty=len_m,
-                                deduction_qty=0.0,
-                                net_qty=len_m,
-                                unit=unit_str,
-                                dimension_source=dim_source,
-                                decision_source=dec_source,
-                                bbox_m=_bbox_m(seg),
-                            )
-                        )
-                        row_seq += 1
-                else:
-                    for it in line_candidates:
-                        len_m = round(it.raw_length * unit_scale, 4)
-                        if len_m <= 1e-5:
-                            continue
-                        if it.geom is not None:
-                            measured_geoms_by_group[group_key].append(it.geom)
-                        raw_b = list(it.geom.bounds) if it.geom else [0.0] * 4
-                        group_rows.append(
-                            QTOEntityRow(
-                                row_id=f"R{row_seq:04d}",
-                                group_key=group_key,
-                                group_title=group_title,
-                                code=code,
-                                discipline=discipline,
-                                location_storey=location,
-                                grid_ref=locate_on_grid(grid_sys, raw_b),
-                                room_ref=_find_room(it.geom),
-                                layer_or_class=lname,
-                                entity_handle_or_id=it.root_handle,
-                                entity_type=it.dxftype,
-                                measurement_mode=mode,
-                                count=1.0,
-                                length_m=len_m,
-                                width_or_thk_m=0.0,
-                                height_m=0.0,
-                                gross_qty=len_m,
-                                deduction_qty=0.0,
-                                net_qty=len_m,
-                                unit=unit_str,
-                                dimension_source=dim_source,
-                                decision_source=dec_source,
-                                bbox_m=_bbox_m(it.geom),
-                            )
-                        )
-                        row_seq += 1
-
-            elif mode in ("paired_centerline_length", "vertical_wall_area"):
-                min_thk_m = float(cfg.get("min_wall_thickness_m", 0.07))
-                max_thk_m = float(cfg.get("max_wall_thickness_m", 0.50))
-                use_pairing = bool(cfg.get("double_line_wall", True))
-                base_segs = ov.merged_segments if dedup_overlaps else [
-                    LineString(it.geom.coords) for it in line_candidates if isinstance(it.geom, LineString)
-                ]
-                wall_geoms = list(base_segs) if base_segs else [it.geom for it in line_candidates if it.geom is not None]
-                measured_geoms_by_group[group_key].extend(wall_geoms)
-
-                if use_pairing:
-                    pw = compute_paired_wall_centerlines(
-                        base_segs,
-                        min_thickness_raw=min_thk_m / unit_scale,
-                        max_thickness_raw=max_thk_m / unit_scale,
-                    )
-                    eff_len_m = round(pw.centerline_length * unit_scale, 4)
-                    thk_m = (
-                        round(pw.detected_thicknesses[0] * unit_scale, 3)
-                        if pw.detected_thicknesses
-                        else round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
-                    )
-                else:
-                    eff_len_m = round(sum(s.length for s in base_segs) * unit_scale, 4)
-                    thk_m = round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
-
-                if mode == "paired_centerline_length":
-                    unit_str = "m"
-                    ded_len_m = 0.0
-                    snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / unit_scale
-                    for op_pt, _, w_m, _, op_h in scheduled_openings:
-                        if op_h in consumed_opening_handles:
-                            continue
-                        if any(s.distance(op_pt) <= snap_r_raw for s in base_segs):
-                            consumed_opening_handles.add(op_h)
-                            ded_len_m += w_m
-                            deducted_geoms_by_group[group_key].append(op_pt)
-                    net_l = max(0.0, round(eff_len_m - ded_len_m, 4))
-                    all_b = [it.geom.bounds for it in line_candidates if it.geom]
-                    agg_raw_b = [
-                        min(b[0] for b in all_b), min(b[1] for b in all_b),
-                        max(b[2] for b in all_b), max(b[3] for b in all_b),
-                    ] if all_b else [0.0] * 4
-                    sample_handles = ",".join(it.root_handle for it in line_candidates[:5])
-                    group_rows.append(
-                        QTOEntityRow(
-                            row_id=f"R{row_seq:04d}",
-                            group_key=group_key,
-                            group_title=group_title,
-                            code=code,
-                            discipline=discipline,
-                            location_storey=location,
-                            grid_ref=locate_on_grid(grid_sys, agg_raw_b),
-                            room_ref="",
-                            layer_or_class=lname,
-                            entity_handle_or_id=sample_handles or lname,
-                            entity_type="PAIRED_WALL_CENTERLINE",
-                            measurement_mode=mode,
-                            count=1.0,
-                            length_m=eff_len_m,
-                            width_or_thk_m=thk_m,
-                            height_m=0.0,
-                            gross_qty=eff_len_m,
-                            deduction_qty=round(ded_len_m, 4),
-                            net_qty=net_l,
-                            unit=unit_str,
-                            dimension_source=dim_source,
-                            decision_source=dec_source,
-                            bbox_m=[round(v * unit_scale, 4) for v in agg_raw_b],
-                            notes=f"Paired wall faces ({len(line_candidates)} segments)",
-                        )
-                    )
-                    row_seq += 1
-                else:
-                    unit_str = "m2"
-                    h_m = float(cfg["height_m"])
-                    gross_area = round(eff_len_m * h_m, 4)
-                    min_ded_area = float(mom_rules.get("min_wall_opening_deduction_m2", 0.0))
-                    snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / unit_scale
-                    ded_area = 0.0
-                    skipped_small_openings = 0
-
-                    for op_pt, _, w_m, oh_m, op_h in scheduled_openings:
-                        if op_h in consumed_opening_handles:
-                            continue
-                        if any(s.distance(op_pt) <= snap_r_raw for s in base_segs):
-                            consumed_opening_handles.add(op_h)
-                            op_area = round(w_m * min(oh_m, h_m), 4)
-                            if op_area >= min_ded_area:
-                                ded_area += op_area
-                                deducted_geoms_by_group[group_key].append(op_pt)
-                            else:
-                                skipped_small_openings += 1
-
-                    net_area = max(0.0, round(gross_area - ded_area, 4))
-                    all_b = [it.geom.bounds for it in line_candidates if it.geom]
-                    agg_raw_b = [
-                        min(b[0] for b in all_b), min(b[1] for b in all_b),
-                        max(b[2] for b in all_b), max(b[3] for b in all_b),
-                    ] if all_b else [0.0] * 4
-                    sample_handles = ",".join(it.root_handle for it in line_candidates[:5])
-                    note_parts = [f"MOM={mom_rules['code']} (min opening>={min_ded_area}m2)"]
-                    if skipped_small_openings:
-                        note_parts.append(f"{skipped_small_openings} openings < threshold not deducted")
-                    group_rows.append(
-                        QTOEntityRow(
-                            row_id=f"R{row_seq:04d}",
-                            group_key=group_key,
-                            group_title=group_title,
-                            code=code,
-                            discipline=discipline,
-                            location_storey=location,
-                            grid_ref=locate_on_grid(grid_sys, agg_raw_b),
-                            room_ref="",
-                            layer_or_class=lname,
-                            entity_handle_or_id=sample_handles or lname,
-                            entity_type="WALL_ELEVATION_EXTRUSION",
-                            measurement_mode=mode,
-                            count=1.0,
-                            length_m=eff_len_m,
-                            width_or_thk_m=thk_m,
-                            height_m=h_m,
-                            gross_qty=gross_area,
-                            deduction_qty=round(ded_area, 4),
-                            net_qty=net_area,
-                            unit=unit_str,
-                            dimension_source=dim_source,
-                            decision_source=dec_source,
-                            bbox_m=[round(v * unit_scale, 4) for v in agg_raw_b],
-                            notes="; ".join(note_parts),
-                        )
-                    )
-                    row_seq += 1
-
-        elif mode in ("closed_polygon_area", "hatch_area", "volume_extruded"):
-            is_vol = mode == "volume_extruded"
-            unit_str = "m3" if is_vol else "m2"
-            h_m = float(cfg.get("height_m", 0.0) or 0.0) if is_vol else 0.0
-
-            closed_polys = [x for x in l_items if x.geom_kind == "closed_poly"]
-            open_polys = [x for x in l_items if x.geom_kind == "open_poly"]
-            hatches = [x for x in l_items if x.geom_kind == "hatch"]
-
-            healed_polys: list[ExtractedGeomItem] = []
-            for op in open_polys:
-                gap_m = op.open_gap_raw * unit_scale
-                if 0 < gap_m <= snap_gap_tol_m and isinstance(op.geom, LineString) and len(op.geom.coords) >= 3:
-                    ring = list(op.geom.coords) + [op.geom.coords[0]]
-                    poly = Polygon(ring)
-                    if not poly.is_valid:
-                        poly = poly.buffer(0)
-                    if not poly.is_empty and poly.area > 1e-9:
-                        healed_polys.append(
-                            ExtractedGeomItem(
-                                handle=op.handle,
-                                root_handle=op.root_handle,
-                                layer=op.layer,
-                                dxftype=f"{op.dxftype}_HEALED",
-                                geom_kind="closed_poly",
-                                geom=poly,
-                                raw_length=poly.length,
-                                raw_area=poly.area,
-                                is_closed=True,
-                            )
-                        )
+            if mode == "block_count":
+                unit_str = "No."
+                target_blocks = cfg.get("block_filter")
+                for br in l_brefs:
+                    bname = br.effective_block_name or br.block_name
+                    if target_blocks and bname not in target_blocks:
                         continue
-                if op.open_gap_raw > 0:
+                    raw_b = list(br.geom.bounds) if br.geom else [0.0, 0.0, 0.0, 0.0]
+                    if br.geom is not None:
+                        measured_geoms_by_group[group_key].append(br.geom)
+                    group_rows.append(
+                        QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=group_key,
+                            group_title=group_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=locate_on_grid(grid_sys, raw_b),
+                            room_ref=_find_room(br.geom),
+                            layer_or_class=lname,
+                            entity_handle_or_id=br.handle,
+                            entity_type=f"BLOCK:{bname}",
+                            measurement_mode=mode,
+                            count=1.0,
+                            length_m=0.0,
+                            width_or_thk_m=0.0,
+                            height_m=0.0,
+                            gross_qty=1.0,
+                            deduction_qty=0.0,
+                            net_qty=1.0,
+                            unit=unit_str,
+                            dimension_source=dim_source,
+                            decision_source=dec_source,
+                            bbox_m=_bbox_m(br.geom),
+                            notes=f"Dynamic/Block: {bname}",
+                        )
+                    )
+                    row_seq += 1
+
+            elif mode in ("raw_length", "paired_centerline_length", "vertical_wall_area"):
+                line_candidates = [x for x in l_items if x.geom_kind in ("curve_or_line", "open_poly", "closed_poly")]
+                ov = analyze_and_deduplicate_lines(line_candidates, collinear_tol=collinear_tol_raw)
+                if ov.overlap_excess_length > collinear_tol_raw * 5 and dedup_overlaps:
                     quarantined.append(
                         DefectItem(
-                            code="QUARANTINED_OPEN_POLYLINE",
-                            severity="HIGH",
-                            category="GEOMETRY_CLOSURE",
-                            message=(
-                                f"Open polyline #{op.root_handle} on '{lname}' quarantined "
-                                f"(gap {gap_m*1000:.1f} mm > authorized tolerance {snap_gap_tol_m*1000:.1f} mm)."
-                            ),
+                            code="DEDUPLICATED_OVERLAPPING_SEGMENTS",
+                            severity="MEDIUM",
+                            category="DUPLICATE_GEOMETRY",
+                            message=f"Removed {ov.overlap_excess_length * unit_scale:.3f} m of duplicate collinear overlap on '{lname}'.",
                             layer_or_class=lname,
-                            entity_ids=[op.root_handle],
-                            metrics={"gap_m": round(gap_m, 5)},
+                            entity_ids=ov.overlapping_handles[:30],
                         )
                     )
 
-            if mode == "hatch_area":
-                target_area_items = hatches
-            else:
-                target_area_items = closed_polys + healed_polys
-                if not target_area_items and hatches:
-                    target_area_items = hatches
-                elif target_area_items and hatches:
-                    dups = detect_hatch_boundary_duplicates(hatches, target_area_items)
-                    dup_hatch_handles = {d[0] for d in dups}
-                    non_dup_hatches = [h for h in hatches if h.root_handle not in dup_hatch_handles]
-                    target_area_items.extend(non_dup_hatches)
+                if mode == "raw_length":
+                    unit_str = "m"
+                    if dedup_overlaps and ov.overlap_excess_length > collinear_tol_raw * 5:
+                        for seg_idx, seg in enumerate(ov.merged_segments, start=1):
+                            len_m = round(seg.length * unit_scale, 4)
+                            if len_m <= 1e-5:
+                                continue
+                            measured_geoms_by_group[group_key].append(seg)
+                            raw_b = list(seg.bounds)
+                            group_rows.append(
+                                QTOEntityRow(
+                                    row_id=f"R{row_seq:04d}",
+                                    group_key=group_key,
+                                    group_title=group_title,
+                                    code=code,
+                                    discipline=discipline,
+                                    location_storey=location,
+                                    grid_ref=locate_on_grid(grid_sys, raw_b),
+                                    room_ref=_find_room(seg),
+                                    layer_or_class=lname,
+                                    entity_handle_or_id=f"MERGED_{seg_idx}",
+                                    entity_type="DEDUP_SEGMENT",
+                                    measurement_mode=mode,
+                                    count=1.0,
+                                    length_m=len_m,
+                                    width_or_thk_m=0.0,
+                                    height_m=0.0,
+                                    gross_qty=len_m,
+                                    deduction_qty=0.0,
+                                    net_qty=len_m,
+                                    unit=unit_str,
+                                    dimension_source=dim_source,
+                                    decision_source=dec_source,
+                                    bbox_m=_bbox_m(seg),
+                                )
+                            )
+                            row_seq += 1
+                    else:
+                        for it in line_candidates:
+                            len_m = round(it.raw_length * unit_scale, 4)
+                            if len_m <= 1e-5:
+                                continue
+                            if it.geom is not None:
+                                measured_geoms_by_group[group_key].append(it.geom)
+                            raw_b = list(it.geom.bounds) if it.geom else [0.0] * 4
+                            group_rows.append(
+                                QTOEntityRow(
+                                    row_id=f"R{row_seq:04d}",
+                                    group_key=group_key,
+                                    group_title=group_title,
+                                    code=code,
+                                    discipline=discipline,
+                                    location_storey=location,
+                                    grid_ref=locate_on_grid(grid_sys, raw_b),
+                                    room_ref=_find_room(it.geom),
+                                    layer_or_class=lname,
+                                    entity_handle_or_id=it.root_handle,
+                                    entity_type=it.dxftype,
+                                    measurement_mode=mode,
+                                    count=1.0,
+                                    length_m=len_m,
+                                    width_or_thk_m=0.0,
+                                    height_m=0.0,
+                                    gross_qty=len_m,
+                                    deduction_qty=0.0,
+                                    net_qty=len_m,
+                                    unit=unit_str,
+                                    dimension_source=dim_source,
+                                    decision_source=dec_source,
+                                    bbox_m=_bbox_m(it.geom),
+                                )
+                            )
+                            row_seq += 1
 
-            for it in target_area_items:
-                area_m2 = round(it.raw_area * (unit_scale ** 2), 4)
-                perim_m = round(it.raw_length * unit_scale, 4)
-                if area_m2 <= 1e-6:
-                    continue
-                if it.geom is not None:
-                    measured_geoms_by_group[group_key].append(it.geom)
-                gross_q = round(area_m2 * h_m, 4) if is_vol else area_m2
-                raw_b = list(it.geom.bounds) if it.geom else [0.0] * 4
-                group_rows.append(
-                    QTOEntityRow(
-                        row_id=f"R{row_seq:04d}",
+                elif mode in ("paired_centerline_length", "vertical_wall_area"):
+                    min_thk_m = float(cfg.get("min_wall_thickness_m", 0.07))
+                    max_thk_m = float(cfg.get("max_wall_thickness_m", 0.50))
+                    use_pairing = bool(cfg.get("double_line_wall", True))
+                    base_segs = ov.merged_segments if dedup_overlaps else [
+                        LineString(it.geom.coords) for it in line_candidates if isinstance(it.geom, LineString)
+                    ]
+                    wall_geoms = list(base_segs) if base_segs else [it.geom for it in line_candidates if it.geom is not None]
+                    measured_geoms_by_group[group_key].extend(wall_geoms)
+
+                    if use_pairing:
+                        pw = compute_paired_wall_centerlines(
+                            base_segs,
+                            min_thickness_raw=min_thk_m / unit_scale,
+                            max_thickness_raw=max_thk_m / unit_scale,
+                        )
+                        eff_len_m = round(pw.centerline_length * unit_scale, 4)
+                        thk_m = (
+                            round(pw.detected_thicknesses[0] * unit_scale, 3)
+                            if pw.detected_thicknesses
+                            else round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
+                        )
+                    else:
+                        eff_len_m = round(sum(s.length for s in base_segs) * unit_scale, 4)
+                        thk_m = round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
+
+                    if mode == "paired_centerline_length":
+                        unit_str = "m"
+                        ded_len_m = 0.0
+                        snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / unit_scale
+                        for op_pt, _, w_m, _, op_h in scheduled_openings:
+                            if op_h in consumed_opening_handles:
+                                continue
+                            if any(s.distance(op_pt) <= snap_r_raw for s in base_segs):
+                                consumed_opening_handles.add(op_h)
+                                ded_len_m += w_m
+                                deducted_geoms_by_group[group_key].append(op_pt)
+                        net_l = max(0.0, round(eff_len_m - ded_len_m, 4))
+                        all_b = [it.geom.bounds for it in line_candidates if it.geom]
+                        agg_raw_b = [
+                            min(b[0] for b in all_b), min(b[1] for b in all_b),
+                            max(b[2] for b in all_b), max(b[3] for b in all_b),
+                        ] if all_b else [0.0] * 4
+                        sample_handles = ",".join(it.root_handle for it in line_candidates[:5])
+                        group_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=group_key,
+                                group_title=group_title,
+                                code=code,
+                                discipline=discipline,
+                                location_storey=location,
+                                grid_ref=locate_on_grid(grid_sys, agg_raw_b),
+                                room_ref="",
+                                layer_or_class=lname,
+                                entity_handle_or_id=sample_handles or lname,
+                                entity_type="PAIRED_WALL_CENTERLINE",
+                                measurement_mode=mode,
+                                count=1.0,
+                                length_m=eff_len_m,
+                                width_or_thk_m=thk_m,
+                                height_m=0.0,
+                                gross_qty=eff_len_m,
+                                deduction_qty=round(ded_len_m, 4),
+                                net_qty=net_l,
+                                unit=unit_str,
+                                dimension_source=dim_source,
+                                decision_source=dec_source,
+                                bbox_m=[round(v * unit_scale, 4) for v in agg_raw_b],
+                                notes=f"Paired wall faces ({len(line_candidates)} segments)",
+                            )
+                        )
+                        row_seq += 1
+                    else:
+                        unit_str = "m2"
+                        h_m = float(cfg["height_m"])
+                        gross_area = round(eff_len_m * h_m, 4)
+                        min_ded_area = float(mom_rules.get("min_wall_opening_deduction_m2", 0.0))
+                        snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / unit_scale
+                        ded_area = 0.0
+                        skipped_small_openings = 0
+
+                        for op_pt, _, w_m, oh_m, op_h in scheduled_openings:
+                            if op_h in consumed_opening_handles:
+                                continue
+                            if any(s.distance(op_pt) <= snap_r_raw for s in base_segs):
+                                consumed_opening_handles.add(op_h)
+                                op_area = round(w_m * min(oh_m, h_m), 4)
+                                if op_area >= min_ded_area:
+                                    ded_area += op_area
+                                    deducted_geoms_by_group[group_key].append(op_pt)
+                                else:
+                                    skipped_small_openings += 1
+
+                        net_area = max(0.0, round(gross_area - ded_area, 4))
+                        all_b = [it.geom.bounds for it in line_candidates if it.geom]
+                        agg_raw_b = [
+                            min(b[0] for b in all_b), min(b[1] for b in all_b),
+                            max(b[2] for b in all_b), max(b[3] for b in all_b),
+                        ] if all_b else [0.0] * 4
+                        sample_handles = ",".join(it.root_handle for it in line_candidates[:5])
+                        note_parts = [f"MOM={mom_rules['code']} (min opening>={min_ded_area}m2)"]
+                        if skipped_small_openings:
+                            note_parts.append(f"{skipped_small_openings} openings < threshold not deducted")
+                        group_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=group_key,
+                                group_title=group_title,
+                                code=code,
+                                discipline=discipline,
+                                location_storey=location,
+                                grid_ref=locate_on_grid(grid_sys, agg_raw_b),
+                                room_ref="",
+                                layer_or_class=lname,
+                                entity_handle_or_id=sample_handles or lname,
+                                entity_type="WALL_ELEVATION_EXTRUSION",
+                                measurement_mode=mode,
+                                count=1.0,
+                                length_m=eff_len_m,
+                                width_or_thk_m=thk_m,
+                                height_m=h_m,
+                                gross_qty=gross_area,
+                                deduction_qty=round(ded_area, 4),
+                                net_qty=net_area,
+                                unit=unit_str,
+                                dimension_source=dim_source,
+                                decision_source=dec_source,
+                                bbox_m=[round(v * unit_scale, 4) for v in agg_raw_b],
+                                notes="; ".join(note_parts),
+                            )
+                        )
+                        row_seq += 1
+
+            elif mode in ("closed_polygon_area", "hatch_area", "volume_extruded"):
+                is_vol = mode == "volume_extruded"
+                unit_str = "m3" if is_vol else "m2"
+                h_m = float(cfg.get("height_m", 0.0) or 0.0) if is_vol else 0.0
+
+                closed_polys = [x for x in l_items if x.geom_kind == "closed_poly"]
+                open_polys = [x for x in l_items if x.geom_kind == "open_poly"]
+                hatches = [x for x in l_items if x.geom_kind == "hatch"]
+
+                healed_polys: list[ExtractedGeomItem] = []
+                for op in open_polys:
+                    gap_m = op.open_gap_raw * unit_scale
+                    if 0 < gap_m <= snap_gap_tol_m and isinstance(op.geom, LineString) and len(op.geom.coords) >= 3:
+                        ring = list(op.geom.coords) + [op.geom.coords[0]]
+                        poly = Polygon(ring)
+                        if not poly.is_valid:
+                            poly = poly.buffer(0)
+                        if not poly.is_empty and poly.area > 1e-9:
+                            healed_polys.append(
+                                ExtractedGeomItem(
+                                    handle=op.handle,
+                                    root_handle=op.root_handle,
+                                    layer=op.layer,
+                                    dxftype=f"{op.dxftype}_HEALED",
+                                    geom_kind="closed_poly",
+                                    geom=poly,
+                                    raw_length=poly.length,
+                                    raw_area=poly.area,
+                                    is_closed=True,
+                                )
+                            )
+                            continue
+                    if op.open_gap_raw > 0:
+                        quarantined.append(
+                            DefectItem(
+                                code="QUARANTINED_OPEN_POLYLINE",
+                                severity="HIGH",
+                                category="GEOMETRY_CLOSURE",
+                                message=(
+                                    f"Open polyline #{op.root_handle} on '{lname}' quarantined "
+                                    f"(gap {gap_m*1000:.1f} mm > authorized tolerance {snap_gap_tol_m*1000:.1f} mm)."
+                                ),
+                                layer_or_class=lname,
+                                entity_ids=[op.root_handle],
+                                metrics={"gap_m": round(gap_m, 5)},
+                            )
+                        )
+
+                if mode == "hatch_area":
+                    target_area_items = hatches
+                else:
+                    target_area_items = closed_polys + healed_polys
+                    if not target_area_items and hatches:
+                        target_area_items = hatches
+                    elif target_area_items and hatches:
+                        dups = detect_hatch_boundary_duplicates(hatches, target_area_items)
+                        dup_hatch_handles = {d[0] for d in dups}
+                        non_dup_hatches = [h for h in hatches if h.root_handle not in dup_hatch_handles]
+                        target_area_items.extend(non_dup_hatches)
+
+                for it in target_area_items:
+                    area_m2 = round(it.raw_area * (unit_scale ** 2), 4)
+                    perim_m = round(it.raw_length * unit_scale, 4)
+                    if area_m2 <= 1e-6:
+                        continue
+                    if it.geom is not None:
+                        measured_geoms_by_group[group_key].append(it.geom)
+                    gross_q = round(area_m2 * h_m, 4) if is_vol else area_m2
+                    raw_b = list(it.geom.bounds) if it.geom else [0.0] * 4
+                    group_rows.append(
+                        QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=group_key,
+                            group_title=group_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=locate_on_grid(grid_sys, raw_b),
+                            room_ref=_find_room(it.geom),
+                            layer_or_class=lname,
+                            entity_handle_or_id=it.root_handle,
+                            entity_type=it.dxftype,
+                            measurement_mode=mode,
+                            count=1.0,
+                            length_m=perim_m if not is_vol else round(math.sqrt(area_m2), 4),
+                            width_or_thk_m=round(area_m2, 4) if is_vol else 0.0,
+                            height_m=h_m,
+                            gross_qty=gross_q,
+                            deduction_qty=0.0,
+                            net_qty=gross_q,
+                            unit=unit_str,
+                            dimension_source=dim_source,
+                            decision_source=dec_source,
+                            bbox_m=_bbox_m(it.geom),
+                            notes=f"Area={area_m2:.3f} m2, Perim={perim_m:.2f} m" if is_vol else f"Perim={perim_m:.2f} m",
+                        )
+                    )
+                    row_seq += 1
+
+            if group_rows:
+                ledger_rows.extend(group_rows)
+                groups.append(
+                    QTOGroupSummary(
                         group_key=group_key,
-                        group_title=group_title,
                         code=code,
+                        title=group_title,
                         discipline=discipline,
                         location_storey=location,
-                        grid_ref=locate_on_grid(grid_sys, raw_b),
-                        room_ref=_find_room(it.geom),
                         layer_or_class=lname,
-                        entity_handle_or_id=it.root_handle,
-                        entity_type=it.dxftype,
                         measurement_mode=mode,
-                        count=1.0,
-                        length_m=perim_m if not is_vol else round(math.sqrt(area_m2), 4),
-                        width_or_thk_m=round(area_m2, 4) if is_vol else 0.0,
-                        height_m=h_m,
-                        gross_qty=gross_q,
-                        deduction_qty=0.0,
-                        net_qty=gross_q,
                         unit=unit_str,
+                        item_count=len(group_rows),
+                        gross_total=round(sum(r.gross_qty for r in group_rows), 4),
+                        deduction_total=round(sum(r.deduction_qty for r in group_rows), 4),
+                        net_total=round(sum(r.net_qty for r in group_rows), 4),
                         dimension_source=dim_source,
                         decision_source=dec_source,
-                        bbox_m=_bbox_m(it.geom),
-                        notes=f"Area={area_m2:.3f} m2, Perim={perim_m:.2f} m" if is_vol else f"Perim={perim_m:.2f} m",
                     )
                 )
-                row_seq += 1
 
-        if group_rows:
-            ledger_rows.extend(group_rows)
-            groups.append(
-                QTOGroupSummary(
-                    group_key=group_key,
-                    code=code,
-                    title=group_title,
-                    discipline=discipline,
-                    location_storey=location,
-                    layer_or_class=lname,
-                    measurement_mode=mode,
-                    unit=unit_str,
-                    item_count=len(group_rows),
-                    gross_total=round(sum(r.gross_qty for r in group_rows), 4),
-                    deduction_total=round(sum(r.deduction_qty for r in group_rows), 4),
-                    net_total=round(sum(r.net_qty for r in group_rows), 4),
-                    dimension_source=dim_source,
-                    decision_source=dec_source,
+        groups.sort(key=lambda g: (_discipline_sort_rank(g.discipline), g.code, g.title))
+        if scope_proofs_dir is not None and groups:
+            render_dxf_quantity_proofs(
+                all_items=filtered_items + filtered_brefs,
+                groups=groups,
+                ledger_rows=ledger_rows,
+                unit_scale_to_m=unit_scale,
+                out_dir=scope_proofs_dir,
+                proof_mode=proof_mode,
+                deducted_geoms_by_group=deducted_geoms_by_group,
+                measured_geoms_by_group=measured_geoms_by_group,
+                license_info=license_info,
+            )
+        return groups, ledger_rows, quarantined, row_seq
+
+    raw_plans = mapping.get("plans")
+    if isinstance(raw_plans, list) and len(raw_plans) > 0:
+        all_groups: list[QTOGroupSummary] = []
+        all_rows: list[QTOEntityRow] = []
+        all_quarantined: list[DefectItem] = list(conv_defects)
+        plan_sections: list[QTOPlanSection] = []
+        all_excluded: set[str] = set(excluded_layers)
+        all_deferred: set[str] = set(deferred_layers)
+        use_subdirs = len(raw_plans) >= 2
+        row_seq = 1
+
+        for idx, p_cfg in enumerate(raw_plans, start=1):
+            plan_id = str(p_cfg.get("plan_id") or f"PLAN_{idx:02d}").strip()
+            plan_title = str(p_cfg.get("title") or plan_id).strip()
+            tab_name = str(p_cfg.get("tab_name") or plan_title).strip()
+            floor_mult = float(p_cfg.get("floor_multiplier", 1.0) or 1.0)
+            p_crop, _, p_bbox, p_vid = _resolve_plan_crop_info(p_cfg, views)
+            p_disps_raw = p_cfg.get("dispositions") or {}
+            eff_disps = {**base_disps, **p_disps_raw}
+
+            p_excl = sorted(k for k, v in eff_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
+            p_def = sorted(k for k, v in eff_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "DEFERRED")
+            all_excluded.update(p_excl)
+            all_deferred.update(p_def)
+
+            proof_subdir = _safe_plan_folder_name(idx, plan_id, plan_title) if use_subdirs else ""
+            scope_proofs_dir = (proofs_dir / proof_subdir) if (proofs_dir is not None and proof_subdir) else proofs_dir
+            g_prefix = _safe_plan_folder_name(idx, plan_id, plan_title) if use_subdirs else ""
+
+            p_groups, p_rows, p_quar, row_seq = _run_dxf_scope(
+                dispositions=eff_disps,
+                crop_poly=p_crop,
+                location_default=plan_title,
+                group_prefix=g_prefix,
+                scope_proofs_dir=scope_proofs_dir,
+                row_seq_start=row_seq,
+            )
+            all_groups.extend(p_groups)
+            all_rows.extend(p_rows)
+            all_quarantined.extend(p_quar)
+            plan_sections.append(
+                QTOPlanSection(
+                    plan_id=plan_id,
+                    title=plan_title,
+                    tab_name=tab_name,
+                    proof_subdir=proof_subdir,
+                    floor_multiplier=floor_mult,
+                    view_id=p_vid,
+                    region_bbox=p_bbox,
+                    groups=p_groups,
+                    ledger_rows=p_rows,
+                    quarantined_defects=p_quar,
+                    excluded_layers=p_excl,
+                    deferred_layers=p_def,
                 )
             )
 
-    if proofs_dir is not None and groups:
-        render_dxf_quantity_proofs(
-            all_items=filtered_items + filtered_brefs,
-            groups=groups,
-            ledger_rows=ledger_rows,
+        return QTOResult(
+            calculation_id=f"CALC-{uuid.uuid4().hex[:12].upper()}",
+            source_files=inspection_dict.get("source_files", []),
+            source_sha256=str(inspection_dict["source_sha256"]),
+            inspection_sha256=compute_inspection_hash(inspection_dict),
+            mom_standard=mom_rules["code"],
+            mom_rules_applied=mom_rules,
+            coding_system=coding_system,
+            approval_mode=approval_mode,  # type: ignore[arg-type]
             unit_scale_to_m=unit_scale,
-            out_dir=proofs_dir,
-            proof_mode=proof_mode,
-            deducted_geoms_by_group=deducted_geoms_by_group,
-            measured_geoms_by_group=measured_geoms_by_group,
+            groups=all_groups,
+            ledger_rows=all_rows,
+            quarantined_defects=all_quarantined,
+            excluded_layers=sorted(all_excluded),
+            deferred_layers=sorted(all_deferred),
+            audit_metadata={
+                "snap_gap_tolerance_m": snap_gap_tol_m,
+                "deduplicate_collinear_overlaps": dedup_overlaps,
+                "visual_proof_mode": proof_mode,
+                "multi_plan_count": len(plan_sections),
+            },
+            plan_sections=plan_sections if len(plan_sections) >= 2 else [],
         )
+
+    crop_poly, _, _, _ = _resolve_plan_crop_info(mapping, views)
+    groups, ledger_rows, scope_quar, _ = _run_dxf_scope(
+        dispositions=base_disps,
+        crop_poly=crop_poly,
+        location_default="Main Level",
+        group_prefix="",
+        scope_proofs_dir=proofs_dir,
+        row_seq_start=1,
+    )
+    quarantined = list(conv_defects) + scope_quar
 
     return QTOResult(
         calculation_id=f"CALC-{uuid.uuid4().hex[:12].upper()}",
@@ -871,6 +1156,7 @@ def _calculate_ifc(
     deferred_layers: list[str],
     proofs_dir: Path | None,
     proof_mode: VisualProofMode,
+    license_info: LicenseInfo | None = None,
 ) -> QTOResult:
     elements = adapter.extract_elements()
     dispositions: dict[str, dict[str, Any]] = mapping["dispositions"]
@@ -1027,12 +1313,59 @@ def _calculate_ifc(
                     )
                 )
 
-    if proofs_dir is not None and groups:
+    groups.sort(key=lambda g: (g.location_storey, _discipline_sort_rank(g.discipline), g.code, g.title))
+    distinct_storeys: list[str] = []
+    view_order = [str(v.get("title") or "") for v in inspection_dict.get("views", []) if v.get("detected_from") == "ifc_storey"]
+    seen_st: set[str] = set()
+    for st in view_order:
+        if any(g.location_storey == st for g in groups) and st not in seen_st:
+            distinct_storeys.append(st)
+            seen_st.add(st)
+    for g in groups:
+        if g.location_storey not in seen_st:
+            distinct_storeys.append(g.location_storey)
+            seen_st.add(g.location_storey)
+
+    plan_sections: list[QTOPlanSection] = []
+    if len(distinct_storeys) >= 2 and not bool(mapping.get("single_sheet", False)):
+        storey_multipliers: dict[str, Any] = mapping.get("storey_multipliers") or {}
+        for idx, st_name in enumerate(distinct_storeys, start=1):
+            st_groups = sorted(
+                [g for g in groups if g.location_storey == st_name],
+                key=lambda g: (_discipline_sort_rank(g.discipline), g.code, g.title),
+            )
+            st_gkeys = {g.group_key for g in st_groups}
+            st_rows = [r for r in ledger_rows if r.group_key in st_gkeys]
+            proof_subdir = _safe_plan_folder_name(idx, st_name, st_name)
+            if proofs_dir is not None and st_groups:
+                render_ifc_quantity_proofs(
+                    all_elements=unique_elements,
+                    groups=st_groups,
+                    ledger_rows=st_rows,
+                    out_dir=proofs_dir / proof_subdir,
+                    license_info=license_info,
+                )
+            mult_val = float(storey_multipliers.get(st_name, 1.0) or 1.0)
+            plan_sections.append(
+                QTOPlanSection(
+                    plan_id=proof_subdir,
+                    title=st_name,
+                    tab_name=f"{idx:02d}_{st_name}"[:31],
+                    proof_subdir=proof_subdir,
+                    floor_multiplier=mult_val,
+                    groups=st_groups,
+                    ledger_rows=st_rows,
+                    excluded_layers=excluded_layers,
+                    deferred_layers=deferred_layers,
+                )
+            )
+    elif proofs_dir is not None and groups:
         render_ifc_quantity_proofs(
             all_elements=unique_elements,
             groups=groups,
             ledger_rows=ledger_rows,
             out_dir=proofs_dir,
+            license_info=license_info,
         )
 
     return QTOResult(
@@ -1050,5 +1383,9 @@ def _calculate_ifc(
         quarantined_defects=quarantined,
         excluded_layers=excluded_layers,
         deferred_layers=deferred_layers,
-        audit_metadata={"visual_proof_mode": proof_mode},
+        audit_metadata={
+            "visual_proof_mode": proof_mode,
+            "multi_plan_count": len(plan_sections),
+        },
+        plan_sections=plan_sections,
     )

@@ -157,25 +157,37 @@ def test_deterministic_qto_accuracy_and_basic_monochrome_excel(calibrated_inspec
     assert xlsx_path.exists()
 
     wb = openpyxl.load_workbook(str(xlsx_path), data_only=False)
-    assert len(wb.sheetnames) == 1
+    visible_tabs = [ws_i.title for ws_i in wb.worksheets if ws_i.sheet_state == "visible"]
+    assert len(visible_tabs) == 1
+    assert wb["_OpenQTO_Audit"].sheet_state == "veryHidden"
     ws = wb.active
 
-    # Strict Basic Black & White Aesthetic Verification:
-    # Only Row 4 (table header) and Audit Footer Header may have #E5E5E5 Light Grey fill; all other rows have fill_type=None, and ALL text is #000000
+    # Tufte/Few Minimal Horizontal Aesthetic Verification:
+    # Default gridlines OFF, ONLY table header has #F3F4F6 fill, zero vertical/double borders, calm charcoal/slate/blue ink, zero em-dashes or pipes
+    assert ws.views.sheetView[0].showGridLines is False
+    allowed_fonts = ("111827", "6B7280", "1D4ED8")
     for r_idx in range(1, ws.max_row + 1):
         for c_idx in range(1, ws.max_column + 1):
             cell = ws.cell(row=r_idx, column=c_idx)
             f_type = cell.fill.fill_type
             if f_type is not None:
                 assert f_type == "solid"
-                assert cell.fill.start_color.rgb.endswith("E5E5E5")
+                assert cell.fill.start_color.rgb.endswith("F3F4F6")
             if cell.value is not None and cell.font and cell.font.color and cell.font.color.rgb:
-                assert cell.font.color.rgb.endswith("000000")
+                assert any(cell.font.color.rgb.endswith(hx) for hx in allowed_fonts)
+            if cell.border:
+                assert getattr(cell.border.left, "style", None) is None
+                assert getattr(cell.border.right, "style", None) is None
+                assert getattr(cell.border.top, "style", None) != "double"
+                assert getattr(cell.border.bottom, "style", None) != "double"
+            if isinstance(cell.value, str):
+                assert "\u2014" not in cell.value
+                assert "|" not in cell.value
 
-    # Verify OOXML theme hyperlinks are patched to pure #000000 black
+    # Verify OOXML theme hyperlinks are patched to calm #111827 charcoal
     with zipfile.ZipFile(str(xlsx_path), "r") as zf:
         theme_xml = zf.read("xl/theme/theme1.xml").decode("utf-8")
-        assert '<a:hlink><a:srgbClr val="000000"/></a:hlink>' in theme_xml
+        assert '<a:hlink><a:srgbClr val="111827"/></a:hlink>' in theme_xml
 
 
 def test_visual_layer_disambiguation(tmp_path: Path) -> None:
@@ -583,53 +595,146 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     assert bad.status == "INVALID"
     assert bad.is_commercial is False
 
-    # 3. Verify Excel rendering in Free, Commercial EN, and Commercial AR RTL modes (keeping strict monochrome rules)
-    mapping = _valid_mapping(calibrated_inspection)
-    proofs_dir = tmp_path / "proofs"
-    res = run_calculation([CALIBRATED_DXF], copy.deepcopy(calibrated_inspection), mapping, proofs_dir=proofs_dir)
+    # 3. Verify layered IP protection & forensic provenance in Free, Commercial EN, and Commercial AR RTL modes
+    import zipfile
 
+    from openqto.excel_renderer import package_qto_deliverable_zip
+
+    mapping = _valid_mapping(calibrated_inspection)
+    free_lic = licensing.LicenseInfo(status="FREE_NONCOMMERCIAL_SOLO", is_commercial=False)
+
+    free_proofs_dir = tmp_path / "proofs_free"
+    res_free = run_calculation(
+        [CALIBRATED_DXF],
+        copy.deepcopy(calibrated_inspection),
+        mapping,
+        proofs_dir=free_proofs_dir,
+        license_info=free_lic,
+    )
     free_xlsx = tmp_path / "free.xlsx"
     free_info = render_single_sheet_qto_excel(
-        res,
+        res_free,
         free_xlsx,
-        proofs_dir=proofs_dir,
-        license_info=licensing.LicenseInfo(status="FREE_NONCOMMERCIAL_SOLO", is_commercial=False),
+        proofs_dir=free_proofs_dir,
+        license_info=free_lic,
     )
     assert free_info["license"]["status"] == "FREE_NONCOMMERCIAL_SOLO"
+    assert free_info["watermark_applied"] is True
     wb_free = openpyxl.load_workbook(str(free_xlsx), data_only=False)
     ws_free = wb_free.active
-    assert "Free Personal & Solo Freelancer Edition" in str(ws_free.cell(row=ws_free.max_row, column=1).value)
+    # Bottom visible cell row MUST NOT carry the old clunky license footer text
+    all_free_cells = " ".join(
+        str(ws_free.cell(row=r, column=c).value or "")
+        for r in range(1, ws_free.max_row + 1)
+        for c in range(1, ws_free.max_column + 1)
+    )
+    assert "kareemsafwat.com" not in all_free_cells
+    assert "Free Personal & Solo" not in all_free_cells
     assert "Free Personal && Solo Edition" in (ws_free.oddFooter.center.text or "")
+    assert wb_free["_OpenQTO_Audit"].sheet_state == "veryHidden"
 
+    free_report = licensing.inspect_deliverable_provenance(free_xlsx)
+    assert free_report["openqto_detected"] is True
+    assert free_report["edition_status"] == "FREE_NONCOMMERCIAL_SOLO"
+    assert free_report["is_commercial"] is False
+    assert free_report["digest_valid"] is True
+    assert free_report["tamper_indicators"] == []
+    assert free_report["layers"]["audit_sheet_state"] == "veryHidden"
+    assert free_report["layers"]["sheets_with_background_watermark"] == 1
+    assert free_report["layers"]["sheets_with_print_watermark"] == 1
+    assert free_report["layers"]["custom_properties"]["OpenQTO_Edition"] == "FREE_NONCOMMERCIAL_SOLO"
+
+    # Proof PNG carries embedded Free provenance metadata
+    free_png = next(free_proofs_dir.glob("*.png"))
+    free_png_report = licensing.inspect_deliverable_provenance(free_png)
+    assert free_png_report["openqto_detected"] is True
+    assert free_png_report["edition_status"] == "FREE_NONCOMMERCIAL_SOLO"
+    assert free_png_report["is_commercial"] is False
+
+    # ZIP package carries archive comment and consistent multi-layer provenance
+    free_zip = package_qto_deliverable_zip(
+        free_xlsx,
+        free_proofs_dir,
+        tmp_path / "QTO_Package_Free.zip",
+        license_info=free_lic,
+        calculation_id=res_free.calculation_id,
+        source_files=res_free.source_files,
+    )
+    free_zip_report = licensing.inspect_deliverable_provenance(free_zip)
+    assert free_zip_report["edition_status"] == "FREE_NONCOMMERCIAL_SOLO"
+    assert free_zip_report["digest_valid"] is True
+    assert free_zip_report["tamper_indicators"] == []
+    assert "FREE_NONCOMMERCIAL_SOLO" in free_zip_report["layers"]["zip_comment"]
+
+    # Stripping docProps/custom.xml is detected via the veryHidden audit sheet
+    stripped_xlsx = tmp_path / "free_stripped.xlsx"
+    with zipfile.ZipFile(str(free_xlsx), "r") as zin, zipfile.ZipFile(str(stripped_xlsx), "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            if item.filename == "docProps/custom.xml":
+                continue
+            zout.writestr(item, zin.read(item.filename))
+    stripped_report = licensing.inspect_deliverable_provenance(stripped_xlsx)
+    assert stripped_report["edition_status"] == "FREE_NONCOMMERCIAL_SOLO"
+    assert any("custom.xml" in t for t in stripped_report["tamper_indicators"])
+
+    # Commercial Active EN & AR: completely clean sheets & proofs (zero watermark, zero cell footer), company in print footer & hidden layers
+    comm_proofs_dir = tmp_path / "proofs_comm"
+    res_comm = run_calculation(
+        [CALIBRATED_DXF],
+        copy.deepcopy(calibrated_inspection),
+        mapping,
+        proofs_dir=comm_proofs_dir,
+        license_info=active,
+    )
     comm_xlsx = tmp_path / "commercial.xlsx"
     comm_info = render_single_sheet_qto_excel(
-        res,
+        res_comm,
         comm_xlsx,
-        proofs_dir=proofs_dir,
+        proofs_dir=comm_proofs_dir,
         license_info=active,
     )
     assert comm_info["license"]["status"] == "COMMERCIAL_ACTIVE"
+    assert comm_info["watermark_applied"] is False
     wb_comm = openpyxl.load_workbook(str(comm_xlsx), data_only=False)
     ws_comm = wb_comm.active
-    last_val = str(ws_comm.cell(row=ws_comm.max_row, column=1).value)
-    assert "Licensed to: A&B Consulting Engineers" in last_val
-    assert "Free Personal" not in last_val
+    all_comm_cells = " ".join(
+        str(ws_comm.cell(row=r, column=c).value or "")
+        for r in range(1, ws_comm.max_row + 1)
+        for c in range(1, ws_comm.max_column + 1)
+    )
+    assert "Licensed to:" not in all_comm_cells
+    assert "Free Personal" not in all_comm_cells
     assert "A&&B Consulting Engineers" in (ws_comm.oddFooter.center.text or "")
-    # Verify monochrome invariant holds on the license footer row too
-    lic_cell = ws_comm.cell(row=ws_comm.max_row, column=1)
-    assert lic_cell.fill.fill_type is None
-    assert lic_cell.font.color.rgb.endswith("000000")
+    assert "\u2014" not in (ws_comm.oddFooter.center.text or "") and "|" not in (ws_comm.oddFooter.center.text or "")
+
+    comm_report = licensing.inspect_deliverable_provenance(comm_xlsx)
+    assert comm_report["edition_status"] == "COMMERCIAL_ACTIVE"
+    assert comm_report["is_commercial"] is True
+    assert comm_report["licensee"] == "A&B Consulting Engineers"
+    assert comm_report["license_id"] == "OQTO-2026-0001"
+    assert comm_report["digest_valid"] is True
+    assert comm_report["tamper_indicators"] == []
+    assert comm_report["layers"]["sheets_with_background_watermark"] == 0
+    assert comm_report["layers"]["sheets_with_print_watermark"] == 0
+    assert comm_report["layers"]["app_properties"]["Company"] == "A&B Consulting Engineers"
+
+    comm_png = next(comm_proofs_dir.glob("*.png"))
+    comm_png_report = licensing.inspect_deliverable_provenance(comm_png)
+    assert comm_png_report["is_commercial"] is True
+    assert comm_png_report["licensee"] == "A&B Consulting Engineers"
+    assert comm_png.read_bytes() != free_png.read_bytes()
 
     ar_xlsx = tmp_path / "commercial_ar.xlsx"
     render_single_sheet_qto_excel(
-        res,
+        res_comm,
         ar_xlsx,
         sheet_spec={"sheet_title": "حصر_الكميات", "rtl": True, "columns": [{"field": "group_title", "label": "البند"}, {"field": "net_qty", "label": "الصافي"}]},
-        proofs_dir=proofs_dir,
+        proofs_dir=comm_proofs_dir,
         license_info=active,
     )
     ws_ar = openpyxl.load_workbook(str(ar_xlsx), data_only=False).active
-    assert "مرخّص لـ: A&B Consulting Engineers" in str(ws_ar.cell(row=ws_ar.max_row, column=1).value)
+    assert "مرخّص لـ: A&&B Consulting Engineers" in (ws_ar.oddFooter.center.text or "")
+    assert "مرخّص لـ:" not in str(ws_ar.cell(row=ws_ar.max_row, column=1).value or "")
 
     # 4. Verify OPENQTO_SKILL_DIR auto-discovery (branded openqto-skill-<company>.zip workflow) & CLI commands
     skill_dir = tmp_path / "branded_skill"
@@ -648,6 +753,16 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     assert cli_main(["license", "verify", token]) == 0
     cli_ver = json.loads(capsys.readouterr().out)
     assert cli_ver["license_id"] == "OQTO-2026-0001"
+
+    assert cli_main(["license", "inspect", str(free_zip)]) == 0
+    cli_ins = json.loads(capsys.readouterr().out)
+    assert cli_ins["edition_status"] == "FREE_NONCOMMERCIAL_SOLO"
+    assert cli_ins["digest_valid"] is True
+
+    assert cli_main(["license", "inspect", str(comm_xlsx)]) == 0
+    cli_ins_comm = json.loads(capsys.readouterr().out)
+    assert cli_ins_comm["is_commercial"] is True
+    assert cli_ins_comm["licensee"] == "A&B Consulting Engineers"
 
 
 def test_mislabeled_dxf_as_dwg_and_bundled_native_cadkit_loader(
@@ -686,5 +801,264 @@ def test_mislabeled_dxf_as_dwg_and_bundled_native_cadkit_loader(
     loaded = conv_mod._load_cadkit_module()
     assert loaded is not None
     assert getattr(loaded, "SENTINEL", None) == "bundled_abi3"
+
+
+def test_multi_plan_spatial_detection_adaptive_workbook_and_clean_delivery(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    import ezdxf
+
+    from openqto.cli import main as cli_main
+
+    # Build a synthetic multi-plan combined CAD sheet inside ONE shared title block border (like real MENA CAD sheets)
+    dxf_path = tmp_path / "Combined_Building.dxf"
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6  # Meters
+    msp = doc.modelspace()
+
+    # Shared outer sheet frame spanning the whole canvas
+    msp.add_lwpolyline([(0, 0), (100, 0), (100, 60), (0, 60)], close=True, dxfattribs={"layer": "Banda"})
+
+    # Plan 1 (Bottom-Left): Foundations (Columns + grid axes + double-line Tie Beams)
+    for ix in range(4):
+        gx = 8.25 + ix * 5.0
+        msp.add_line((gx, 9.0), (gx, 19.5), dxfattribs={"layer": "Axis"})
+    for iy in range(3):
+        gy = 10.25 + iy * 4.0
+        msp.add_line((7.0, gy), (24.5, gy), dxfattribs={"layer": "Axis"})
+    for ix in range(4):
+        for iy in range(3):
+            cx, cy = 8.0 + ix * 5.0, 10.0 + iy * 4.0
+            msp.add_lwpolyline(
+                [(cx, cy), (cx + 0.5, cy), (cx + 0.5, cy + 0.5), (cx, cy + 0.5)],
+                close=True,
+                dxfattribs={"layer": "Column"},
+            )
+    # Paired double-line tie beam (length 15m, thickness 0.25m)
+    msp.add_line((8.0, 10.125), (23.0, 10.125), dxfattribs={"layer": "Smells"})
+    msp.add_line((8.0, 10.375), (23.0, 10.375), dxfattribs={"layer": "Smells"})
+    msp.add_text("الاساسات", dxfattribs={"layer": "Text", "height": 0.6}).set_placement((14.0, 7.5))
+
+    # Plan 2 (Top-Left): Ground Floor Architectural Plan (Columns + grid axes + double-line Walls)
+    for ix in range(4):
+        gx = 8.2 + ix * 5.0
+        msp.add_line((gx, 35.0), (gx, 45.5), dxfattribs={"layer": "Axis"})
+    for iy in range(3):
+        gy = 36.2 + iy * 4.0
+        msp.add_line((7.0, gy), (24.5, gy), dxfattribs={"layer": "Axis"})
+    for ix in range(4):
+        for iy in range(3):
+            cx, cy = 8.0 + ix * 5.0, 36.0 + iy * 4.0
+            msp.add_lwpolyline(
+                [(cx, cy), (cx + 0.4, cy), (cx + 0.4, cy + 0.4), (cx, cy + 0.4)],
+                close=True,
+                dxfattribs={"layer": "Colom"},
+            )
+    msp.add_line((8.0, 36.0), (23.0, 36.0), dxfattribs={"layer": "Wall"})
+    msp.add_line((8.0, 36.2), (23.0, 36.2), dxfattribs={"layer": "Wall"})
+    msp.add_text("المسقط الافقي للدور الارضي", dxfattribs={"layer": "Text", "height": 0.6}).set_placement((12.0, 33.5))
+
+    # Plan 3 (Top-Right): Typical Floor Architectural Plan (Columns + grid axes + double-line Walls)
+    for ix in range(4):
+        gx = 55.2 + ix * 5.0
+        msp.add_line((gx, 35.0), (gx, 45.5), dxfattribs={"layer": "Axis"})
+    for iy in range(3):
+        gy = 36.2 + iy * 4.0
+        msp.add_line((54.0, gy), (71.5, gy), dxfattribs={"layer": "Axis"})
+    for ix in range(4):
+        for iy in range(3):
+            cx, cy = 55.0 + ix * 5.0, 36.0 + iy * 4.0
+            msp.add_lwpolyline(
+                [(cx, cy), (cx + 0.4, cy), (cx + 0.4, cy + 0.4), (cx, cy + 0.4)],
+                close=True,
+                dxfattribs={"layer": "Colom"},
+            )
+    msp.add_line((55.0, 36.0), (70.0, 36.0), dxfattribs={"layer": "Wall"})
+    msp.add_line((55.0, 36.2), (70.0, 36.2), dxfattribs={"layer": "Wall"})
+    msp.add_text("المسقط الافقي للدور المتكرر", dxfattribs={"layer": "Text", "height": 0.6}).set_placement((58.0, 33.5))
+
+    # Section (Bottom-Right): Typical Footing Section (must NOT misclassify Plans 1-3 as SECTION!)
+    for k in range(25):
+        msp.add_line((55.0 + k * 0.5, 10.0), (55.0 + k * 0.5, 18.0), dxfattribs={"layer": "Text"})
+    msp.add_text("قطاع نمطي في القواعد", dxfattribs={"layer": "Text", "height": 0.6}).set_placement((58.0, 7.5))
+
+    doc.saveas(str(dxf_path))
+
+    out_dir = tmp_path / "QTO_Combined_Building"
+    work_dir = out_dir / ".openqto_work"
+    work_dir.mkdir(parents=True)
+    insp_path = work_dir / "inspection.json"
+
+    assert cli_main(["inspect", str(dxf_path), "-o", str(insp_path)]) == 0
+    _ = capsys.readouterr()
+    insp = json.loads(insp_path.read_text(encoding="utf-8"))
+
+    # Spatial clustering must discover all 4 distinct regions and classify plans as PLAN, section as SECTION
+    views_by_title = {v["title"]: v for v in insp["views"]}
+    assert len(insp["views"]) == 4
+    assert views_by_title["الاساسات"]["view_type"] == "PLAN"
+    assert views_by_title["المسقط الافقي للدور الارضي"]["view_type"] == "PLAN"
+    assert views_by_title["المسقط الافقي للدور المتكرر"]["view_type"] == "PLAN"
+    assert views_by_title["قطاع نمطي في القواعد"]["view_type"] == "SECTION"
+
+    # Build ONE unified multi-plan mapping.json (bottom-up order + Typical Floor Multiplier = 3)
+    mapping = {
+        "inspection_id": insp["inspection_id"],
+        "source_sha256": insp["source_sha256"],
+        "unit_scale_to_m": 1.0,
+        "mom_standard": "POMI",
+        "coding_system": "CSI_MASTERFORMAT",
+        "approval": {
+            "status": "APPROVED",
+            "mode": "DELEGATED_BEST_PRACTICES",
+            "authorized_by": "Lead QS",
+            "confirmation_statement": "APPROVED",
+        },
+        "dispositions": {
+            "Axis": {"status": "EXCLUDED"},
+            "Banda": {"status": "EXCLUDED"},
+            "Text": {"status": "EXCLUDED"},
+            "Column": {"status": "EXCLUDED"},
+            "Colom": {"status": "EXCLUDED"},
+            "Smells": {"status": "EXCLUDED"},
+            "Wall": {"status": "EXCLUDED"},
+        },
+        "plans": [
+            {
+                "plan_id": "01_Foundations",
+                "title": "الأساسات",
+                "tab_name": "01_الأساسات",
+                "view_id": views_by_title["الاساسات"]["view_id"],
+                "floor_multiplier": 1,
+                "dispositions": {
+                    "Column": {"status": "MAPPED", "code": "03 30 01", "title": "رقاب الأعمدة", "discipline": "إنشائي", "measurement_mode": "closed_polygon_area"},
+                    "Smells": {"status": "MAPPED", "code": "03 30 02", "title": "السملات", "discipline": "إنشائي", "measurement_mode": "paired_centerline_length", "double_line_wall": True},
+                },
+            },
+            {
+                "plan_id": "02_Ground_Floor",
+                "title": "الدور الأرضي",
+                "tab_name": "02_الدور_الأرضي",
+                "view_id": views_by_title["المسقط الافقي للدور الارضي"]["view_id"],
+                "floor_multiplier": 1,
+                "dispositions": {
+                    "Wall": {"status": "MAPPED", "code": "04 22 01", "title": "حوائط الدور الأرضي", "discipline": "معماري", "measurement_mode": "paired_centerline_length", "double_line_wall": True},
+                    "Colom": {"status": "MAPPED", "code": "03 30 11", "title": "أعمدة الدور الأرضي", "discipline": "إنشائي", "measurement_mode": "closed_polygon_area"},
+                },
+            },
+            {
+                "plan_id": "03_Typical_Floor",
+                "title": "الدور المتكرر",
+                "tab_name": "03_الدور_المتكرر",
+                "view_id": views_by_title["المسقط الافقي للدور المتكرر"]["view_id"],
+                "floor_multiplier": 3,
+                "dispositions": {
+                    "Wall": {"status": "MAPPED", "code": "04 22 02", "title": "حوائط الدور المتكرر", "discipline": "معماري", "measurement_mode": "paired_centerline_length", "double_line_wall": True},
+                    "Colom": {"status": "MAPPED", "code": "03 30 12", "title": "أعمدة الدور المتكرر", "discipline": "إنشائي", "measurement_mode": "closed_polygon_area"},
+                },
+            },
+        ],
+        "sheet_spec": {
+            "rtl": True,
+            "columns": [
+                {"field": "code", "label": "كود البند"},
+                {"field": "discipline", "label": "التخصص"},
+                {"field": "group_title", "label": "بيان العنصر"},
+                {"field": "count", "label": "العدد"},
+                {"field": "length_m", "label": "الطول (م)"},
+                {"field": "net_qty", "label": "الكمية الصافية"},
+                {"field": "unit", "label": "الوحدة"},
+                {"field": "proof_link", "label": "إثبات بصري"},
+            ],
+        },
+    }
+    map_path = work_dir / "mapping.json"
+    map_path.write_text(json.dumps(mapping, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    assert cli_main(["validate", "--inspection", str(insp_path), "--mapping", str(map_path), "--files", str(dxf_path)]) == 0
+    val_out = json.loads(capsys.readouterr().out)
+    assert val_out["status"] == "VALID"
+    assert val_out["plans_count"] == 3
+
+    assert cli_main(["calculate", str(dxf_path), "--inspection", str(insp_path), "--mapping", str(map_path), "--out-dir", str(out_dir)]) == 0
+    calc_out = json.loads(capsys.readouterr().out)
+    assert calc_out["status"] == "OK"
+    assert calc_out["plans_count"] == 3
+    assert calc_out["excel"]["workbook_mode"] == "multi_tab_summary"
+    assert calc_out["excel"]["sheets"] == ["ملخص_الحصر", "01_الأساسات", "02_الدور_الأرضي", "03_الدور_المتكرر"]
+    assert calc_out["excel"]["formula_fallbacks"] == 0
+
+    # Clean delivery folder check: root contains ONLY QTO_Takeoff.xlsx, QTO_Package.zip, proofs/, and hidden .openqto_work/
+    visible_entries = sorted(p.name for p in out_dir.iterdir() if not p.name.startswith("."))
+    assert visible_entries == ["QTO_Package.zip", "QTO_Takeoff.xlsx", "proofs"]
+    assert (out_dir / ".openqto_work" / "qto_result.json").exists()
+
+    # Ordered per-plan proofs subfolders must exist and match bottom-up tab order
+    proof_subdirs = sorted(p.name for p in (out_dir / "proofs").iterdir() if p.is_dir())
+    assert proof_subdirs == ["01_Foundations", "02_Ground_Floor", "03_Typical_Floor"]
+
+    # Inspect generated multi-tab Excel workbook: live cross-sheet links, Floor Multiplier, =SUMIFS, Discipline order, Basic Monochrome
+    wb = openpyxl.load_workbook(str(out_dir / "QTO_Takeoff.xlsx"), data_only=False)
+    visible_tabs = [ws_i.title for ws_i in wb.worksheets if ws_i.sheet_state == "visible"]
+    assert visible_tabs == ["ملخص_الحصر", "01_الأساسات", "02_الدور_الأرضي", "03_الدور_المتكرر"]
+    assert wb["_OpenQTO_Audit"].sheet_state == "veryHidden"
+
+    ws_sum = wb["ملخص_الحصر"]
+    assert ws_sum.sheet_view.rightToLeft is True
+    assert ws_sum.views.sheetView[0].showGridLines is False
+    # Row 1: clean title ONLY, Row 2: blank spacer, Row 3: header, Rows 4..9: data
+    assert ws_sum.cell(2, 1).value is None
+    sum_formulas = [ws_sum.cell(r, 6).value for r in range(4, 10)]
+    assert all(isinstance(f, str) and f.startswith("='") and "!" in f for f in sum_formulas)
+    mult_vals = [ws_sum.cell(r, 7).value for r in range(4, 10)]
+    assert mult_vals == [1, 1, 1, 1, 3, 3]
+    # Floor multipliers must use clean integer format (#,##0, never #,##0.##) and blue input font (#1D4ED8)
+    for r in range(4, 10):
+        m_cell = ws_sum.cell(r, 7)
+        assert m_cell.number_format == "#,##0"
+        assert m_cell.font.color.rgb.endswith("1D4ED8")
+    assert any(
+        isinstance(ws_sum.cell(r, 8).value, str) and "SUMIFS(" in ws_sum.cell(r, 8).value
+        for r in range(10, ws_sum.max_row + 1)
+    )
+
+    # Inside Ground Floor tab, Structural (إنشائي) must precede Architectural (معماري) even though Wall was listed first in mapping
+    ws_gf = wb["02_الدور_الأرضي"]
+    assert ws_gf.cell(4, 2).value == "إنشائي"
+
+    # Every visible tab must obey Tufte/Few Minimal Horizontal design: soft fills, no vertical/double borders, zero em-dashes or pipes
+    allowed_fonts = ("111827", "6B7280", "1D4ED8")
+    for sname in visible_tabs:
+        ws = wb[sname]
+        assert ws.views.sheetView[0].showGridLines is False
+        for r_idx in range(1, ws.max_row + 1):
+            for c_idx in range(1, ws.max_column + 1):
+                cell = ws.cell(row=r_idx, column=c_idx)
+                if cell.fill.fill_type is not None:
+                    assert cell.fill.fill_type == "solid"
+                    assert cell.fill.start_color.rgb.endswith("F3F4F6")
+                if cell.value is not None and cell.font and cell.font.color and cell.font.color.rgb:
+                    assert any(cell.font.color.rgb.endswith(hx) for hx in allowed_fonts)
+                if cell.border:
+                    assert getattr(cell.border.left, "style", None) is None
+                    assert getattr(cell.border.right, "style", None) is None
+                    assert getattr(cell.border.top, "style", None) != "double"
+                    assert getattr(cell.border.bottom, "style", None) != "double"
+                if isinstance(cell.value, str):
+                    assert "\u2014" not in cell.value
+                    assert "|" not in cell.value
+
+    # Verify QTO_Package.zip bundles QTO_Takeoff.xlsx + ordered proofs subfolders + provenance archive comment cleanly
+    with zipfile.ZipFile(str(out_dir / "QTO_Package.zip"), "r") as zf:
+        znames = set(zf.namelist())
+        assert "QTO_Takeoff.xlsx" in znames
+        assert any(n.startswith("proofs/01_Foundations/") and n.endswith(".png") for n in znames)
+        assert any(n.startswith("proofs/02_Ground_Floor/") and n.endswith(".png") for n in znames)
+        assert any(n.startswith("proofs/03_Typical_Floor/") and n.endswith(".png") for n in znames)
+        assert "OpenQTO" in zf.comment.decode("utf-8")
+
 
 

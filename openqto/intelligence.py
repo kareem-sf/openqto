@@ -167,35 +167,65 @@ def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]
     joined = "\n".join(texts)
     evidence: list[str] = []
 
-    elev_re = re.compile(r"\b(elevation|facade|front\s+view|rear\s+view|واجهة|واجهه)\b", re.IGNORECASE)
-    sec_re = re.compile(r"\b(section\s+[a-z0-9\-]+|cross[\s\-]?section|longitudinal\s+section|قطاع)\b", re.IGNORECASE)
-    plan_re = re.compile(r"\b(floor\s+plan|ground\s+floor|first\s+floor|typical\s+floor|foundation\s+plan|framing\s+plan|layout\s+plan|distribution\s+plan|working\s+drawing|مسقط\s+أفقي|مسقط\s+افقي|بلان)\b", re.IGNORECASE)
-    sched_re = re.compile(r"\b(schedule\s+of|door\s+schedule|window\s+schedule|finish\s+schedule|جدول\s+الأبواب|جدول\s+التشطيبات)\b", re.IGNORECASE)
-    det_re = re.compile(r"\b(detail\s+[0-9a-z]+|typical\s+detail|تفصيلة|تفصيله)\b", re.IGNORECASE)
+    elev_re = re.compile(r"(?:\b(elevation|facade|front\s+view|rear\s+view)\b|(?:ال)?واجه[ةه])", re.IGNORECASE)
+    sec_re = re.compile(r"(?:\b(section[ \t]+[a-z0-9\-]+|cross[ \t\-]?section|longitudinal[ \t]+section)\b|قطاع[ \t]+(?:نمطي|رأسي|راسي|عرضي|طولي|في|أ|ب|[A-Za-z0-9]))", re.IGNORECASE)
+    plan_re = re.compile(
+        r"(?:\b(floor\s+plan|ground\s+floor|first\s+floor|typical\s+floor|foundation\s+plan|framing\s+plan|layout\s+plan|distribution\s+plan|working\s+drawing)\b"
+        r"|(?:ال)?مسقط\s+(?:ال)?[أا]فقي|بلان|لوح[ةه]\s+(?:ال)?[أا]ساسات|^(?:ال)?[أا]ساسات$|تسليح\s+(?:ال)?دور)",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    sched_re = re.compile(
+        r"(?:\b(schedule\s+of|door\s+schedule|window\s+schedule|finish\s+schedule)\b"
+        r"|(?:ج?دول)\s*(?:نماذج|القواعد|الاعمد[ةه]|الأعمد[ةه]|السملات|الكمرات|ال:مرات|الأبواب|الابواب|الشبابيك|التشطيبات))",
+        re.IGNORECASE,
+    )
+    det_re = re.compile(r"(?:\b(detail\s+[0-9a-z]+|typical\s+detail)\b|تفصيل[ةه]|تفاصيل)", re.IGNORECASE)
+
+    plan_ev: list[str] = []
+    sec_ev: list[str] = []
+    elev_ev: list[str] = []
+    det_ev: list[str] = []
+    sched_ev: list[str] = []
 
     for line in texts:
         s = line.strip()
-        if len(s) > 120:
+        if not s or len(s) > 120:
             continue
-        if elev_re.search(s) or sec_re.search(s) or plan_re.search(s) or sched_re.search(s) or det_re.search(s):
+        matched = False
+        if plan_re.search(s):
+            plan_ev.append(s)
+            matched = True
+        if elev_re.search(s):
+            elev_ev.append(s)
+            matched = True
+        if sec_re.search(s):
+            sec_ev.append(s)
+            matched = True
+        if det_re.search(s):
+            det_ev.append(s)
+            matched = True
+        if sched_re.search(s):
+            sched_ev.append(s)
+            matched = True
+        if matched:
             evidence.append(s)
 
-    has_plan = bool(plan_re.search(joined))
-    has_elev = bool(elev_re.search(joined))
-    has_sec = bool(sec_re.search(joined))
-    has_sched = bool(sched_re.search(joined))
-    has_det = bool(det_re.search(joined))
+    has_plan = bool(plan_ev or plan_re.search(joined))
+    has_elev = bool(elev_ev or elev_re.search(joined))
+    has_sec = bool(sec_ev or sec_re.search(joined))
+    has_sched = bool(sched_ev or sched_re.search(joined))
+    has_det = bool(det_ev or det_re.search(joined))
 
     if has_elev and not has_plan:
-        return "ELEVATION", evidence[:5]
+        return "ELEVATION", (elev_ev + evidence)[:5]
     if has_sec and not has_plan:
-        return "SECTION", evidence[:5]
+        return "SECTION", (sec_ev + evidence)[:5]
     if has_plan:
-        return "PLAN", evidence[:5]
+        return "PLAN", (plan_ev + evidence)[:5]
     if has_sched and not (has_plan or has_elev or has_sec):
-        return "SCHEDULE", evidence[:5]
+        return "SCHEDULE", (sched_ev + evidence)[:5]
     if has_det:
-        return "DETAIL", evidence[:5]
+        return "DETAIL", (det_ev + evidence)[:5]
     return "PLAN" if texts else "UNKNOWN", evidence[:5]
 
 
@@ -307,6 +337,105 @@ def detect_views_and_clusters(
                 )
             )
         return out_clusters
+
+    # 3. Spatial density clustering inside a single shared title-block sheet (e.g. combined Arch + Struct CAD sheets)
+    gitems = [it for it in items if it.geom is not None and not it.geom.is_empty]
+    if len(gitems) >= 80:
+        xs = sorted((it.geom.bounds[0] + it.geom.bounds[2]) * 0.5 for it in gitems)
+        ys = sorted((it.geom.bounds[1] + it.geom.bounds[3]) * 0.5 for it in gitems)
+        n_g = len(xs)
+        cx0, cx1 = xs[int(n_g * 0.02)], xs[int(n_g * 0.98)]
+        cy0, cy1 = ys[int(n_g * 0.02)], ys[int(n_g * 0.98)]
+        core_w = max(1e-3, cx1 - cx0)
+        core_h = max(1e-3, cy1 - cy0)
+        core_box = box(cx0 - 0.1 * core_w, cy0 - 0.1 * core_h, cx1 + 0.1 * core_w, cy1 + 0.1 * core_h)
+
+        local_items: list[ExtractedGeomItem] = []
+        local_bounds: list[tuple[float, float, float, float]] = []
+        for it in gitems:
+            b = it.geom.bounds
+            if (b[2] - b[0]) > 0.40 * core_w or (b[3] - b[1]) > 0.40 * core_h:
+                continue
+            if not core_box.intersects(it.geom):
+                continue
+            local_items.append(it)
+            local_bounds.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
+
+        if len(local_bounds) >= 60:
+            gap = max(1e-3, min(core_w, core_h) * 0.015)
+            m = len(local_bounds)
+            parent = list(range(m))
+
+            def _find(i: int) -> int:
+                while parent[i] != i:
+                    parent[i] = parent[parent[i]]
+                    i = parent[i]
+                return i
+
+            def _union(i: int, j: int) -> None:
+                ri, rj = _find(i), _find(j)
+                if ri != rj:
+                    parent[ri] = rj
+
+            # Pure-Python sweep-line Union-Find on dilated AABBs (zero external deps, O(n log n))
+            order = sorted(range(m), key=lambda idx: local_bounds[idx][0])
+            for pos_a in range(m):
+                ia = order[pos_a]
+                _ax0, ay0, ax1, ay1 = local_bounds[ia]
+                lim_x = ax1 + 2.0 * gap
+                ay0_g, ay1_g = ay0 - gap, ay1 + gap
+                for pos_b in range(pos_a + 1, m):
+                    ib = order[pos_b]
+                    bx0, by0, _bx1, by1 = local_bounds[ib]
+                    if bx0 > lim_x:
+                        break
+                    if by1 + gap >= ay0_g and by0 - gap <= ay1_g:
+                        _union(ia, ib)
+
+            comp_boxes: dict[int, list[float]] = {}
+            comp_counts: dict[int, int] = {}
+            for idx, (x0, y0, x1, y1) in enumerate(local_bounds):
+                root = _find(idx)
+                if root not in comp_boxes:
+                    comp_boxes[root] = [x0, y0, x1, y1]
+                    comp_counts[root] = 1
+                else:
+                    cb = comp_boxes[root]
+                    cb[0] = min(cb[0], x0)
+                    cb[1] = min(cb[1], y0)
+                    cb[2] = max(cb[2], x1)
+                    cb[3] = max(cb[3], y1)
+                    comp_counts[root] += 1
+
+            min_ent = max(20, int(m * 0.02))
+            kept_comps = [
+                (comp_counts[r], [round(v, 3) for v in cb])
+                for r, cb in comp_boxes.items()
+                if comp_counts[r] >= min_ent and cb[2] > cb[0] and cb[3] > cb[1]
+            ]
+            kept_comps.sort(key=lambda pair: (round(pair[1][1], 1), round(pair[1][0], 1)))
+
+            spatial_clusters: list[ViewCluster] = []
+            for ecount, sb in kept_comps:
+                # Include title labels placed just below or above the plan boundary
+                tbox = box(sb[0] - gap, sb[1] - gap * 5.0, sb[2] + gap, sb[3] + gap * 2.0)
+                vtexts = [t.text for t in texts if tbox.contains(Point(t.x, t.y))]
+                vtype, ev = classify_view_type_from_texts(vtexts)
+                spatial_clusters.append(
+                    ViewCluster(
+                        view_id=f"VIEW_{len(spatial_clusters) + 1}",
+                        view_type=vtype,
+                        title=ev[0] if ev else f"Drawing Region {len(spatial_clusters) + 1}",
+                        bbox=sb,
+                        entity_count=ecount,
+                        detected_from="spatial_cluster",
+                        evidence_texts=ev,
+                    )
+                )
+
+            non_schedule_views = [vc for vc in spatial_clusters if vc.view_type != "SCHEDULE"]
+            if len(non_schedule_views) >= 2:
+                return spatial_clusters
 
     all_t = [t.text for t in texts]
     vt, ev = classify_view_type_from_texts(all_t)

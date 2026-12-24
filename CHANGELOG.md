@@ -2,6 +2,29 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.4] - 2026-12-24
+
+### Added
+- **Native Multi-Plan Spatial Detection & Adaptive Multi-Tab Excel Workbooks**:
+  - Added zero-dependency pure-Python sweep-line Union-Find spatial clustering in `openqto/intelligence.py` to detect separate plans/floors inside single-sheet Model Space drawings automatically (alongside fixed Arabic plan/section title classification).
+  - Added native `plans: [...]` multi-plan takeoff support in `openqto/calculator.py` and `openqto/models.py` (`QTOPlanSection`) for both CAD and multi-storey IFC models, ordering tabs bottom-up (Foundations -> Ground -> Typical -> Roof/Services) and disciplines Structural -> Architectural -> MEP inside each plan, with ordered `proofs/<NN>_<slug>/` subfolders.
+  - Added Tab 1 `Summary` / `ملخص_الحصر` in `openqto/excel_renderer.py` with live cross-sheet links, editable institutional-blue Floor Multiplier cells (`#,##0`), and `=SUMIFS` discipline/unit rollups.
+- **Layered IP Protection, Forensic Provenance & `openqto license inspect`**:
+  - Replaced the visible bottom Excel cell footer with a multi-layer provenance architecture in `openqto/excel_renderer.py`, `openqto/visualizer.py`, and `openqto/licensing.py`:
+    - Free Edition adds a subtle diagonal background watermark (8-9% contrast) compatible with Microsoft Excel Protected View (strict ECMA-376 `<picture>` screen background + `<legacyDrawingHF>` `&C&G` VML print header with full `<v:formulas>` and canonical `o:idmap`/`o:spid`), plus a sleek bottom-right corner badge on `proofs/*.png`. Both disappear completely with an active Commercial License.
+    - Every `.xlsx` embeds `docProps/core.xml`, `docProps/app.xml`, `docProps/custom.xml` (with a SHA-256 `OpenQTO_Provenance_Digest`), a `veryHidden` `_OpenQTO_Audit` provenance worksheet, and localized Print/PDF footers (`oddFooter`).
+    - Every proof `.png` embeds PNG `tEXt` provenance metadata and every `QTO_Package.zip` embeds a UTF-8 archive provenance comment.
+  - Added `openqto license inspect <file>` to audit `.xlsx`, `.png`, and `.zip` deliverables offline and detect stripped or tampered metadata layers.
+  - Synced `COMMERCIAL.md` and `COMMERCIAL.ar.md` with the new layered provenance model.
+
+### Changed
+- **Tufte/Few Minimal Horizontal Excel Design**:
+  - Redesigned `openqto/excel_renderer.py` with hidden gridlines, soft `#111827` charcoal ink, `#F3F4F6` header fill only, whisper-light horizontal-only hairlines (zero vertical boxes, zero double borders), airy `21.5pt` row heights, 1-line clean headers without subtitle clutter, consolidated overlap deduplication notes, and proper RTL `readingOrder=2` Arabic note formatting.
+  - Fixed trailing decimal dots on whole numbers (e.g., `1.` -> `1`) by applying `#,##0` integer formatting to counts and floor multipliers.
+  - Defaulted `openqto calculate` delivery root to `QTO_<DrawingName>/` and tucked internal scratch/cache artifacts into hidden `.openqto_work/` so the delivery folder contains strictly `QTO_Takeoff.xlsx`, `QTO_Package.zip`, and `proofs/`.
+- **Senior Technical Office Persona & Typography Polish**:
+  - Upgraded `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, and `skills/openqto/SKILL.md` with natural engineer-to-engineer Technical Office voice, first-launch welcome greeting, structured Check-In and Delivery memos, and a strict zero em-dash / zero pipe-separator policy across prose, Excel outputs, and proof labels.
+
 ## [0.0.3] - 2026-12-23
 
 ### Added

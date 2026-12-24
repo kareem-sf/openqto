@@ -270,12 +270,12 @@ def build_entity_loss_message(
         lost_total = sum(dropped_msp.values())
         parts.append(
             f"DWG conversion ({clean_conv}) dropped {lost_total} of {pre_total} Model Space entities "
-            f"({post_total} kept) — Dropped: {format_dropped_entities_summary(dropped_msp)}."
+            f"({post_total} kept), dropped: {format_dropped_entities_summary(dropped_msp)}."
         )
     if dropped_blk:
         blk_lost = sum(dropped_blk.values())
         prefix = "Also dropped" if parts else f"DWG conversion ({clean_conv}) dropped"
-        parts.append(f"{prefix} {blk_lost} block definition entities — Dropped: {format_dropped_entities_summary(dropped_blk)}.")
+        parts.append(f"{prefix} {blk_lost} block definition entities, dropped: {format_dropped_entities_summary(dropped_blk)}.")
     parts.append("Save as .dxf from AutoCAD if any dropped items carry takeoff quantities.")
     return " ".join(parts)
 

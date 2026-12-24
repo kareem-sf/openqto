@@ -1,8 +1,8 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/logo_horizontal_color_dark.svg"><img alt="OpenQTO" src="assets/brand/svg/logo_horizontal_color.svg" width="420"></picture></p>
 
-# OpenQTO (`v0.0.3`)
+# OpenQTO (`v0.0.4`)
 
-**English** | **[العربية](README.ar.md)**
+**English** - **[العربية](README.ar.md)**
 
 **OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate, 100% deterministic **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)** and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, Cursor, Antigravity, Claude Code, or Codex** using plain engineering prompts.
 
@@ -38,7 +38,7 @@ Consumer chat apps run Python inside an offline sandbox (they cannot install pac
 These AI assistants have built-in local tool execution, so no manual downloads are needed. Paste this single prompt once:
 
 ```text
-Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md instructions so it is ready for my drawings, then confirm in one short sentence when done.
+Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md instructions so it is ready for my drawings.
 ```
 
 From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask for your take-off in plain words.
@@ -79,10 +79,11 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 
 - **Exact Engineering Calculations (Zero AI Guessing):** Every length, area, volume, opening deduction, and count is measured geometrically from the actual CAD/BIM elements, never estimated by the AI.
 - **Visual Highlights for Mystery Layers:** If your drawing has unclear layers like `Layer1` or `0`, the AI renders a high-contrast picture highlighting those elements in red and asks what they represent.
-- **Clean Black & White Single-Sheet Excel + Portable Proof Package (`QTO_Package.zip`):**
-  - Classic Technical Office style: plain white cells, pure black text, light-grey header row, collapsible `[+/-]` item groups, **live Excel formulas** (`=ROUND` and `=SUBTOTAL`), and tight dynamic row heights with zero cut-off text.
+- **Clean Adaptive Excel Workbook + Portable Proof Package (`QTO_Package.zip`):**
+  - Calm Tufte/Few Minimal Horizontal design: clean 1-line title, hidden default gridlines, soft charcoal ink, `#F3F4F6` header fill only, thin horizontal-only hairlines (zero vertical boxes or double lines), airy `21pt` rows, clean integer counts, collapsible `[+/-]` item groups, **live Excel formulas** (`=ROUND`, `=SUBTOTAL`, and `=SUMIFS`), and organized bottom notes.
+  - Adapts automatically: single sheet for single-plan drawings, or unified multi-tab workbook with Tab 1 `Summary` (editable blue Floor Multiplier column + live cross-sheet links) and bottom-up per-floor tabs (ordered Structural -> Architectural -> MEP).
   - Pure physical QTO (`m`, `m²`, `m³`, `No.`), free of commercial BOQ pricing clutter or unrequested waste percentages.
-  - Delivered as a portable `QTO_Package.zip` (`QTO_Takeoff.xlsx` + `proofs/` with working relative hyperlinks) plus key visual proof images shown directly in chat.
+  - Delivered cleanly inside `QTO_<DrawingName>/` as `QTO_Takeoff.xlsx`, `QTO_Package.zip`, and `proofs/` (flat or ordered per-plan subfolders with working relative hyperlinks), while internal scratch/cache files stay tucked inside `.openqto_work/`.
 - **Built-In Drafting & Conversion Safeguards:** Automatically handles double-line walls without counting twice, full-perimeter wall & healed-polygon visual proofs, curved arches, dynamic blocks, 3D BIM door/window void deductions, scale (`DIMLFAC`) traps, duplicate overlapping lines, corrupted Arabic AutoCAD text, and pre/post `.dwg` conversion entity-loss auditing (`DWG_CONVERSION_ENTITY_LOSS` - reporting any unsupported DWG objects such as `3DSOLID`, `REGION`, `ACAD_TABLE`, `MULTILEADER`, `MLINE`, or `WIPEOUT` in one plain line so nothing is ever dropped silently).
 
 <details>
@@ -94,7 +95,7 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
   - Full (CAD + 3D BIM): `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
   - Core (CAD + lightweight IFC): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
 - **Check or install updates directly from GitHub:** `openqto update` (`openqto update --check` to inspect release status only; `OPENQTO_NO_UPDATE_CHECK=1` disables passive weekly checks)
-- **Activate or check an offline Commercial License:** `openqto license activate openqto-license.json` / `openqto license status`
+- **Activate, check, or inspect an offline Commercial License:** `openqto license activate openqto-license.json`, `openqto license status`, and `openqto license inspect <file>`
 - **Build offline skill archive locally:** `python scripts/build_skill_zip.py` (pass `--license path/to/openqto-license.json` to build a pre-activated commercial archive)
 
 </details>
@@ -104,7 +105,7 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 OpenQTO (`v0.0.2+`) is **Source-Available** and dual-licensed:
 
 - **Free (Personal, Student & Independent Solo Freelancer Use):** Licensed under the [**PolyForm Noncommercial License 1.0.0**](LICENSE), plus an explicit Additional Permission in [**COMMERCIAL.md**](COMMERCIAL.md) making unmodified OpenQTO free for **independent one-person solo freelancers** and granting offices a **14-day free commercial evaluation**.
-- **Commercial License Required for Offices & Companies (2+ People):** Any engineering office, consultancy, contracting company, or organization with **2 or more people** (including an employee using OpenQTO for company work after the 14-day evaluation) requires an annual **Commercial License** (with **Perpetual Fallback**, offline Ed25519 license key removing the Free-Edition Excel footer, official certificate/invoice, and priority support).
+- **Commercial License Required for Offices & Companies (2+ People):** Any engineering office, consultancy, contracting company, or organization with **2 or more people** (including an employee using OpenQTO for company work after the 14-day evaluation) requires an annual **Commercial License** (with **Perpetual Fallback**, offline Ed25519 license key removing the Free-Edition Excel watermark and proof corner stamp cleanly and embedding your company attribution in print footers and file provenance, official certificate/invoice, and priority support).
 - **Tiers & Quote Requests:** See [**COMMERCIAL.md**](COMMERCIAL.md) ([العربية](COMMERCIAL.ar.md)) for **Small Office (≤5)**, **Company (≤20)**, and **Enterprise (20+)** tiers (localized regional pricing available for Egypt), or contact [**kareem@kareemsafwat.com**](mailto:kareem@kareemsafwat.com) / LinkedIn ([kareemsafwat.com](https://kareemsafwat.com)).
 
 See [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md) for third-party attributions and trademark details.

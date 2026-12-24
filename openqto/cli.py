@@ -12,7 +12,13 @@ from . import __version__
 from .adapters import create_adapter
 from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
 from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
-from .licensing import activate_license, decode_license_input, resolve_active_license, verify_license_document
+from .licensing import (
+    activate_license,
+    decode_license_input,
+    inspect_deliverable_provenance,
+    resolve_active_license,
+    verify_license_document,
+)
 from .models import EITLGateError
 from .updater import maybe_get_update_notice, run_self_update
 from .visualizer import render_layer_disambiguation
@@ -85,9 +91,20 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 def _cmd_calculate(args: argparse.Namespace) -> int:
     insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
-    out_dir = Path(args.out_dir).resolve()
+    if args.out_dir:
+        out_dir = Path(args.out_dir).resolve()
+    else:
+        stem = Path(args.files[0]).stem or "Drawing"
+        out_dir = Path(f"QTO_{stem}").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir = out_dir / ".openqto_work"
+    work_dir.mkdir(parents=True, exist_ok=True)
     proofs_dir = out_dir / "proofs"
+
+    active_license = resolve_active_license(
+        explicit_path=Path(args.license).expanduser() if args.license else None,
+        explicit_key=args.license_key,
+    )
 
     try:
         qto_res = run_calculation(
@@ -95,13 +112,14 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
             inspection_dict=insp,
             mapping=mapping,
             proofs_dir=proofs_dir,
-            cache_dir=Path(args.cache_dir) if args.cache_dir else None,
+            cache_dir=Path(args.cache_dir) if args.cache_dir else (work_dir / "cache"),
+            license_info=active_license,
         )
     except EITLGateError as gate_err:
         print(json.dumps(gate_err.to_dict(), ensure_ascii=False, indent=2))
         return 2
 
-    qto_json_path = out_dir / "qto_result.json"
+    qto_json_path = work_dir / "qto_result.json"
     qto_json_path.write_text(json.dumps(qto_res.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     sheet_spec = None
@@ -109,11 +127,6 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         sheet_spec = json.loads(Path(args.sheet_spec).read_text(encoding="utf-8"))
     elif isinstance(mapping.get("sheet_spec"), dict):
         sheet_spec = mapping["sheet_spec"]
-
-    active_license = resolve_active_license(
-        explicit_path=Path(args.license).expanduser() if args.license else None,
-        explicit_key=args.license_key,
-    )
 
     excel_out = Path(args.excel_out).resolve() if args.excel_out else (out_dir / "QTO_Takeoff.xlsx")
     excel_info = render_single_sheet_qto_excel(
@@ -127,6 +140,9 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         xlsx_path=excel_out,
         proofs_dir=proofs_dir,
         zip_out_path=out_dir / "QTO_Package.zip",
+        license_info=active_license,
+        calculation_id=qto_res.calculation_id,
+        source_files=qto_res.source_files,
     )
 
     print(json.dumps({
@@ -134,6 +150,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         "calculation_id": qto_res.calculation_id,
         "mom_standard": qto_res.mom_standard,
         "approval_mode": qto_res.approval_mode,
+        "plans_count": len(qto_res.plan_sections) or 1,
         "groups_count": len(qto_res.groups),
         "ledger_rows_count": len(qto_res.ledger_rows),
         "quarantined_defects_count": len(qto_res.quarantined_defects),
@@ -182,6 +199,11 @@ def _cmd_license(args: argparse.Namespace) -> int:
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if dest is not None else 1
 
+    if action == "inspect":
+        report = inspect_deliverable_provenance(Path(args.file))
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("openqto_detected") else 1
+
     return 1
 
 
@@ -209,13 +231,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--files", nargs="*", help="Optional live source file(s) to verify SHA-256")
     p_val.set_defaults(func=_cmd_validate)
 
-    p_calc = sub.add_parser("calculate", help="Run locked deterministic QTO calculation and generate Single-Sheet Excel")
+    p_calc = sub.add_parser("calculate", help="Run locked deterministic QTO calculation and generate adaptive Excel workbook + QTO_Package.zip")
     p_calc.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, or .ifc file(s)")
     p_calc.add_argument("--inspection", required=True, help="Path to inspection.json")
     p_calc.add_argument("--mapping", required=True, help="Path to approved mapping.json")
-    p_calc.add_argument("--out-dir", required=True, help="Output directory for QTO JSON, visual proofs, and Excel")
+    p_calc.add_argument("--out-dir", help="Output delivery folder (default: QTO_<DrawingName>/)")
     p_calc.add_argument("--sheet-spec", help="Optional AI-authored DynamicSheetSpec JSON for custom Excel columns/header")
-    p_calc.add_argument("--excel-out", help="Optional custom output path for the single-sheet .xlsx file")
+    p_calc.add_argument("--excel-out", help="Optional custom output path for the .xlsx workbook")
     p_calc.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
     p_calc.add_argument("--license", help="Optional path to an offline openqto-license.json file")
     p_calc.add_argument("--license-key", help="Optional offline OPENQTO-LIC-... commercial license token")
@@ -235,6 +257,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_lic_ver.add_argument("source", help="Path to openqto-license.json or an OPENQTO-LIC-... token")
     p_lic_act = lic_sub.add_parser("activate", help="Verify and install a commercial license into ~/.openqto/license.json")
     p_lic_act.add_argument("source", help="Path to openqto-license.json or an OPENQTO-LIC-... token")
+    p_lic_ins = lic_sub.add_parser("inspect", help="Inspect embedded licensing provenance in an OpenQTO .xlsx, .png, or .zip deliverable")
+    p_lic_ins.add_argument("file", help="Path to QTO_Takeoff.xlsx, a proof .png, or QTO_Package.zip")
     p_lic.set_defaults(func=_cmd_license)
 
     return p

@@ -1,23 +1,28 @@
-"""Dynamic AI-Authored Single-Sheet QTO Excel Renderer: Pure Basic Black & White Style & True Dynamic Row Heights."""
+"""Dynamic AI-Authored Adaptive QTO Excel Renderer: Clean Tufte/Few Horizontal Design, Live Multi-Tab Summary & Breathing Room."""
 
 from __future__ import annotations
 
+import io
 import math
 import os
 import re
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
+from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import range_boundaries
 
-from .licensing import LicenseInfo, resolve_active_license
-from .models import QTOEntityRow, QTOResult
+from .licensing import AUDIT_SHEET_NAME, LicenseInfo, resolve_active_license
+from .models import DefectItem, QTOEntityRow, QTOGroupSummary, QTOPlanSection, QTOResult
 
 
 def _portable_proof_href(target_path: Path, xlsx_path: Path) -> str:
@@ -33,14 +38,23 @@ def package_qto_deliverable_zip(
     xlsx_path: Path,
     proofs_dir: Path | None,
     zip_out_path: Path,
+    *,
+    license_info: LicenseInfo | None = None,
+    calculation_id: str = "",
+    source_files: Sequence[str] = (),
 ) -> Path:
-    """Bundles the QTO workbook and its visual proofs folder into a portable ZIP preserving relative hyperlinks."""
+    """Bundles the QTO workbook and its visual proofs folder into a portable ZIP with provenance comment."""
+    active_license = license_info if license_info is not None else resolve_active_license()
     xlsx_abs = xlsx_path.resolve()
     base_dir = xlsx_abs.parent
     zip_abs = zip_out_path.resolve()
     zip_abs.parent.mkdir(parents=True, exist_ok=True)
 
     with zipfile.ZipFile(str(zip_abs), "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.comment = active_license.zip_comment_bytes(
+            calculation_id=calculation_id,
+            source_files=source_files,
+        )
         zf.write(str(xlsx_abs), arcname=xlsx_abs.name)
         if proofs_dir is not None and proofs_dir.exists():
             proofs_abs = proofs_dir.resolve()
@@ -56,62 +70,497 @@ def package_qto_deliverable_zip(
 
 
 AVAILABLE_FIELD_META: dict[str, dict[str, Any]] = {
-    "row_id": {"default_label": "ID", "kind": "text", "min_w": 8, "max_w": 14},
-    "code": {"default_label": "Code", "kind": "text", "min_w": 12, "max_w": 30},
-    "discipline": {"default_label": "Discipline", "kind": "text", "min_w": 12, "max_w": 22},
-    "location_storey": {"default_label": "Storey / Location", "kind": "text", "min_w": 14, "max_w": 28},
-    "grid_ref": {"default_label": "Grid", "kind": "text", "min_w": 10, "max_w": 18},
-    "room_ref": {"default_label": "Room / Zone", "kind": "text", "min_w": 14, "max_w": 26},
-    "group_title": {"default_label": "Description", "kind": "text", "min_w": 22, "max_w": 42},
-    "layer_or_class": {"default_label": "Layer / IFC Class", "kind": "text", "min_w": 16, "max_w": 34},
-    "entity_handle_or_id": {"default_label": "Handle / GlobalId", "kind": "text", "min_w": 14, "max_w": 30},
-    "entity_type": {"default_label": "Entity Type", "kind": "text", "min_w": 13, "max_w": 26},
-    "count": {"default_label": "Count", "kind": "numeric", "fmt": "#,##0.00", "min_w": 9, "max_w": 14},
-    "length_m": {"default_label": "Length (m)", "kind": "numeric", "fmt": "#,##0.000", "min_w": 11, "max_w": 16},
-    "width_or_thk_m": {"default_label": "Width/Thk (m)", "kind": "numeric", "fmt": "#,##0.000", "min_w": 12, "max_w": 16},
-    "height_m": {"default_label": "Height (m)", "kind": "numeric", "fmt": "#,##0.000", "min_w": 11, "max_w": 16},
-    "gross_qty": {"default_label": "Gross Qty", "kind": "numeric", "fmt": "#,##0.000", "min_w": 12, "max_w": 16},
-    "deduction_qty": {"default_label": "Deductions", "kind": "numeric", "fmt": "#,##0.000", "min_w": 12, "max_w": 16},
-    "net_qty": {"default_label": "Net Qty", "kind": "numeric", "fmt": "#,##0.000", "min_w": 12, "max_w": 16},
-    "unit": {"default_label": "Unit", "kind": "text", "min_w": 8, "max_w": 12},
-    "dimension_source": {"default_label": "Measurement Basis", "kind": "text", "min_w": 18, "max_w": 38},
-    "decision_source": {"default_label": "Source", "kind": "text", "min_w": 16, "max_w": 30},
-    "notes": {"default_label": "Notes", "kind": "text", "min_w": 16, "max_w": 38},
-    "proof_link": {"default_label": "Visual Proof", "kind": "text", "min_w": 14, "max_w": 22},
+    "row_id": {"default_label": "ID", "kind": "text", "align": "center", "min_w": 8, "max_w": 14},
+    "code": {"default_label": "Code", "kind": "text", "align": "center", "min_w": 12, "max_w": 22},
+    "discipline": {"default_label": "Discipline", "kind": "text", "align": "reading", "min_w": 14, "max_w": 24},
+    "location_storey": {"default_label": "Storey / Location", "kind": "text", "align": "reading", "min_w": 15, "max_w": 28},
+    "grid_ref": {"default_label": "Grid", "kind": "text", "align": "center", "min_w": 10, "max_w": 18},
+    "room_ref": {"default_label": "Room / Zone", "kind": "text", "align": "reading", "min_w": 14, "max_w": 26},
+    "group_title": {"default_label": "Description", "kind": "text", "align": "reading", "min_w": 24, "max_w": 44},
+    "layer_or_class": {"default_label": "Layer / IFC Class", "kind": "text", "align": "reading", "min_w": 16, "max_w": 32},
+    "entity_handle_or_id": {"default_label": "Handle / GlobalId", "kind": "text", "align": "center", "min_w": 14, "max_w": 28},
+    "entity_type": {"default_label": "Entity Type", "kind": "text", "align": "reading", "min_w": 13, "max_w": 24},
+    "count": {"default_label": "Count", "kind": "numeric", "align": "center", "integer_preferred": True, "fmt": "#,##0", "min_w": 9, "max_w": 14},
+    "length_m": {"default_label": "Length (m)", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 12, "max_w": 16},
+    "width_or_thk_m": {"default_label": "Width/Thk (m)", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 13, "max_w": 16},
+    "height_m": {"default_label": "Height (m)", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 12, "max_w": 16},
+    "gross_qty": {"default_label": "Gross Qty", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 13, "max_w": 16},
+    "deduction_qty": {"default_label": "Deductions", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 13, "max_w": 16},
+    "net_qty": {"default_label": "Net Qty", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 13, "max_w": 16},
+    "unit": {"default_label": "Unit", "kind": "text", "align": "center", "min_w": 9, "max_w": 12},
+    "dimension_source": {"default_label": "Measurement Basis", "kind": "text", "align": "reading", "min_w": 18, "max_w": 38},
+    "decision_source": {"default_label": "Source", "kind": "text", "align": "reading", "min_w": 16, "max_w": 28},
+    "notes": {"default_label": "Notes", "kind": "text", "align": "reading", "min_w": 16, "max_w": 38},
+    "proof_link": {"default_label": "Visual Proof", "kind": "text", "align": "center", "min_w": 14, "max_w": 20},
 }
 
 MAX_DETAIL_ROWS_PER_GROUP = 120
 
 
-def _enforce_monochrome_theme_xml(xlsx_path: Path) -> None:
-    """Patches OOXML theme1.xml so hyperlink (hlink) and followed-hyperlink (folHlink) render strictly in #000000 black across Excel & LibreOffice."""
+def _clean_display_text(text: str, *, is_rtl: bool = False) -> str:
+    """Strips em-dashes, pipe separators, and robotic AI-fluff qualifiers from any user-facing cell text."""
+    s = str(text or "")
+    s = s.replace("\u2014", " - ")
+    sep = "، " if is_rtl else ", "
+    s = re.sub(r"\s*\|\s*", sep, s)
+    s = re.sub(r"\s*\((?:معادلات حية|Live Formulas)\)\s*", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r" {2,}", " ", s)
+    return s.strip()
+
+
+def _num_format_for_value(val: float, default_fmt: str, *, integer_preferred: bool = False) -> str:
+    """Formats whole counts/multipliers cleanly without trailing decimals (1, 3, 17 instead of 1. or 1.00)."""
+    if integer_preferred:
+        return "#,##0" if abs(val - round(val)) < 1e-6 else "#,##0.00"
+    return default_fmt
+
+
+def _format_audit_note_clean(qd: DefectItem, *, is_rtl: bool) -> str:
+    """Translates raw engine defect notes into calm, concise Technical Office language without bracketed codes."""
+    msg = _clean_display_text(qd.message, is_rtl=is_rtl)
+    code = (qd.code or "").upper()
+    if is_rtl:
+        m_ov = re.search(r"Removed\s+([0-9.]+)\s*m\s+of\s+duplicate\s+collinear\s+overlap\s+on\s+'([^']+)'", msg)
+        if code == "DEDUPLICATED_OVERLAPPING_SEGMENTS" and m_ov:
+            return f"تم حذف {float(m_ov.group(1)):.2f} م خطوط متراكبة مكررة في طبقة {m_ov.group(2)}."
+        if code == "DWG_CONVERSION_ENTITY_LOSS":
+            m_drop = re.search(r"dropped:\s*([^.]+)", msg, flags=re.IGNORECASE)
+            dropped_txt = m_drop.group(1).strip() if m_drop else "عنصر واحد"
+            return f"ملاحظة فتح اللوحة: تم تجاهل عناصر غير قياسية أثناء القراءة ({dropped_txt})."
+        m_open = re.search(r"Open polyline\s+(#\S+)\s+on\s+'([^']+)'", msg)
+        if code == "QUARANTINED_OPEN_POLYLINE" and m_open:
+            return f"تم استبعاد مضلع مفتوح ({m_open.group(1)}) في طبقة {m_open.group(2)} لعدم إغلاق حدوده."
+    return msg
+
+
+def _unit_label_from_scale(scale: float, *, is_rtl: bool) -> str:
+    if abs(scale - 1.0) < 1e-6:
+        return "المتر" if is_rtl else "Meters"
+    if abs(scale - 0.001) < 1e-6:
+        return "الملليمتر (محوّل إلى متر)" if is_rtl else "Millimeters (converted to m)"
+    if abs(scale - 0.01) < 1e-6:
+        return "السنتيمتر (محوّل إلى متر)" if is_rtl else "Centimeters (converted to m)"
+    return f"معامل التحويل إلى متر: {scale:g}" if is_rtl else f"Scale to m: {scale:g}"
+
+
+def _find_clean_watermark_fonts() -> tuple[str | None, str | None]:
+    """Locates crisp bundled DejaVuSans fonts (via matplotlib) for cross-platform offline watermark rendering."""
+    try:
+        import matplotlib
+
+        ttf_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+        bold_p = ttf_dir / "DejaVuSans-Bold.ttf"
+        reg_p = ttf_dir / "DejaVuSans.ttf"
+        if bold_p.is_file() and reg_p.is_file():
+            return str(bold_p), str(reg_p)
+    except Exception:
+        pass
+    return None, None
+
+
+def _generate_watermark_pngs(
+    lines: tuple[str, str],
+    png_meta: dict[str, str],
+) -> tuple[bytes, bytes] | None:
+    """Generates subtle diagonal Free-Edition watermark PNGs for Excel screen (<picture>) and print (&G header)."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
+    except Exception:
+        return None
+
+    bold_path, reg_path = _find_clean_watermark_fonts()
+
+    def _load_font(path: str | None, size: int) -> Any:
+        if path:
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                pass
+        return ImageFont.load_default()
+
+    png_info = PngImagePlugin.PngInfo()
+    for k, v in png_meta.items():
+        if k and v:
+            png_info.add_text(str(k), str(v))
+
+    title_txt, sub_txt = lines
+
+    def _render_canvas(
+        width: int,
+        height: int,
+        title_size: int,
+        sub_size: int,
+        alpha_title: int,
+        alpha_sub: int,
+        *,
+        transparent_bg: bool,
+        dpi: tuple[int, int],
+    ) -> bytes:
+        font_t = _load_font(bold_path, title_size)
+        font_s = _load_font(reg_path, sub_size)
+        layer = Image.new("RGBA", (width, height), (255, 255, 255, 0))
+        draw = ImageDraw.Draw(layer)
+
+        tb = draw.textbbox((0, 0), title_txt, font=font_t)
+        sb = draw.textbbox((0, 0), sub_txt, font=font_s)
+        tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        sw, sh = sb[2] - sb[0], sb[3] - sb[1]
+        gap = max(10, int(title_size * 0.32))
+        total_h = th + gap + sh
+        y0 = (height - total_h) // 2
+
+        draw.text(((width - tw) // 2, y0), title_txt, fill=(17, 24, 39, alpha_title), font=font_t)
+        draw.text(((width - sw) // 2, y0 + th + gap), sub_txt, fill=(17, 24, 39, alpha_sub), font=font_s)
+
+        rotated = layer.rotate(22, resample=Image.BICUBIC, expand=False)
+        if transparent_bg:
+            final_img = rotated
+        else:
+            canvas = Image.new("RGBA", (width, height), (255, 255, 255, 255))
+            final_img = Image.alpha_composite(canvas, rotated).convert("RGB")
+
+        buf = io.BytesIO()
+        final_img.save(buf, format="PNG", dpi=dpi, pnginfo=png_info, optimize=True)
+        return buf.getvalue()
+
+    # Screen background tile: airy 1120x700 tile at ~8.5% charcoal contrast (clean behind numbers on screen & LibreOffice PDF)
+    bg_bytes = _render_canvas(
+        1120,
+        700,
+        title_size=46,
+        sub_size=21,
+        alpha_title=22,
+        alpha_sub=19,
+        transparent_bg=False,
+        dpi=(96, 96),
+    )
+    # Print/PDF header watermark: centered transparent RGBA graphic for MS Excel &G print header (~9% contrast)
+    hf_bytes = _render_canvas(
+        1200,
+        760,
+        title_size=62,
+        sub_size=27,
+        alpha_title=24,
+        alpha_sub=21,
+        transparent_bg=True,
+        dpi=(150, 150),
+    )
+    return bg_bytes, hf_bytes
+
+
+def _build_custom_properties_xml(props: dict[str, str]) -> bytes:
+    """Builds ECMA-376 docProps/custom.xml with pid starting at 2."""
+    fmtid = "{D5CDD505-2E9C-101B-9397-08002B2CF9AE}"
+    parts = [
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
+        '<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/custom-properties" '
+        'xmlns:vt="http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes">',
+    ]
+    for pid, (k, v) in enumerate(props.items(), start=2):
+        parts.append(
+            f'<property fmtid="{fmtid}" pid="{pid}" name={xml_quoteattr(str(k))}>'
+            f"<vt:lpwstr>{xml_escape(str(v))}</vt:lpwstr></property>"
+        )
+    parts.append("</Properties>")
+    return "".join(parts).encode("utf-8")
+
+
+def _next_rid_num(rels_xml: str) -> int:
+    """Finds the next unused sequential numeric relationship ID (rIdN) inside an OPC .rels XML document."""
+    nums = [int(m) for m in re.findall(r'Id="rId(\d+)"', rels_xml)]
+    return (max(nums) + 1) if nums else 1
+
+
+def _build_header_vml_xml(sheet_idx: int) -> bytes:
+    """Builds exact ECMA-376 / Excel-compatible legacy VML drawing anchoring the centered header watermark (&C&G)."""
+    # Excel VML requires <v:formulas> matching path="m@4@5l@4@11@9@11@9@5xe" and idmap data=N matching spid=1024*N+1
+    spid_num = 1024 * sheet_idx + 1
+    return (
+        '<xml xmlns:v="urn:schemas-microsoft-com:vml" '
+        'xmlns:o="urn:schemas-microsoft-com:office:office" '
+        'xmlns:x="urn:schemas-microsoft-com:office:excel">'
+        f'<o:shapelayout v:ext="edit"><o:idmap v:ext="edit" data="{sheet_idx}"/></o:shapelayout>'
+        '<v:shapetype id="_x0000_t75" coordsize="21600,21600" o:spt="75" '
+        'o:preferrelative="t" path="m@4@5l@4@11@9@11@9@5xe" filled="f" stroked="f">'
+        '<v:stroke joinstyle="miter"/>'
+        '<v:formulas>'
+        '<v:f eqn="if lineDrawn pixelLineWidth 0"/>'
+        '<v:f eqn="sum @0 1 0"/>'
+        '<v:f eqn="sum 0 0 @1"/>'
+        '<v:f eqn="prod @2 1 2"/>'
+        '<v:f eqn="prod @3 21600 pixelWidth"/>'
+        '<v:f eqn="prod @3 21600 pixelHeight"/>'
+        '<v:f eqn="sum @0 0 1"/>'
+        '<v:f eqn="prod @6 1 2"/>'
+        '<v:f eqn="prod @7 21600 pixelWidth"/>'
+        '<v:f eqn="sum @8 21600 0"/>'
+        '<v:f eqn="prod @7 21600 pixelHeight"/>'
+        '<v:f eqn="sum @10 21600 0"/>'
+        "</v:formulas>"
+        '<v:path o:extrusionok="f" gradientshapeok="t" o:connecttype="rect"/>'
+        '<o:lock v:ext="edit" aspectratio="t"/>'
+        "</v:shapetype>"
+        f'<v:shape id="CH" o:spid="_x0000_s{spid_num}" type="#_x0000_t75" '
+        'style="position:absolute;margin-left:0;margin-top:0;width:540pt;height:342pt;z-index:1">'
+        '<v:imagedata o:relid="rId1" o:title="image2"/>'
+        '<o:lock v:ext="edit" rotation="t"/>'
+        "</v:shape>"
+        "</xml>"
+    ).encode()
+
+
+def _build_vml_rels_xml() -> bytes:
+    return (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+        b'Target="../media/image2.png"/>'
+        b"</Relationships>"
+    )
+
+
+def _visible_worksheet_targets(zin: zipfile.ZipFile) -> list[str]:
+    """Resolves internal archive paths (e.g. xl/worksheets/sheet1.xml) for all visible sheets, skipping veryHidden tabs."""
+    names = set(zin.namelist())
+    if "xl/workbook.xml" not in names or "xl/_rels/workbook.xml.rels" not in names:
+        return []
+    wb_rels: dict[str, str] = {}
+    r_root = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+    for rel in r_root:
+        rid = rel.attrib.get("Id", "")
+        tgt = rel.attrib.get("Target", "").lstrip("/")
+        if rid and tgt:
+            wb_rels[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+
+    out: list[str] = []
+    wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+    for sh in wb_root.iter():
+        tag = sh.tag.rsplit("}", 1)[-1] if "}" in sh.tag else sh.tag
+        if tag != "sheet":
+            continue
+        sname = sh.attrib.get("name", "")
+        sstate = sh.attrib.get("state", "visible")
+        if sname == AUDIT_SHEET_NAME or sstate != "visible":
+            continue
+        rid = next((v for k, v in sh.attrib.items() if k.endswith("}id") or k == "id"), "")
+        spath = wb_rels.get(rid, "")
+        if spath and spath in names:
+            out.append(spath)
+    return out
+
+
+def _finalize_ooxml_package(
+    xlsx_path: Path,
+    *,
+    active_license: LicenseInfo,
+    provenance_props: dict[str, str],
+) -> bool:
+    """Post-processes the saved .xlsx package: clean charcoal hyperlink theme, docProps/app.xml + custom.xml provenance, and Free-Edition screen+print watermarks."""
+    wm_lines = active_license.watermark_lines()
+    wm_pngs = (
+        _generate_watermark_pngs(wm_lines, active_license.png_metadata(group_key="workbook_watermark"))
+        if wm_lines
+        else None
+    )
+    apply_wm = wm_pngs is not None
+    company_str = (
+        active_license.licensee
+        if active_license.licensee
+        else "OpenQTO (Free Personal & Solo Edition)"
+    )
+
     tmp_fd, tmp_name = tempfile.mkstemp(suffix=".xlsx", dir=str(xlsx_path.parent))
     tmp_p = Path(tmp_name)
     try:
-        import os
-
         os.close(tmp_fd)
         with zipfile.ZipFile(str(xlsx_path), "r") as zin, zipfile.ZipFile(str(tmp_p), "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            existing = set(zin.namelist())
+            visible_sheets = _visible_worksheet_targets(zin) if apply_wm else []
+            vml_by_sheet = {
+                spath: (idx, f"vmlDrawing{idx}.vml")
+                for idx, spath in enumerate(visible_sheets, start=1)
+            }
+            rels_to_sheet = {
+                f"xl/worksheets/_rels/{Path(spath).name}.rels": spath
+                for spath in visible_sheets
+            }
+            # Precompute sequential numeric rIds for every visible sheet so sheet XML & .rels stay 100% Excel-canonical
+            sheet_wm_rids: dict[str, tuple[str, str]] = {}
+            for spath in visible_sheets:
+                rpath = f"xl/worksheets/_rels/{Path(spath).name}.rels"
+                base_n = _next_rid_num(zin.read(rpath).decode("utf-8")) if rpath in existing else 1
+                sheet_wm_rids[spath] = (f"rId{base_n}", f"rId{base_n + 1}")
+            written_sheet_rels: set[str] = set()
+
+            def _write_clean_zip_entry(arcname: str, payload: bytes, *, date_time: tuple[int, ...] | None = None) -> None:
+                zi = zipfile.ZipInfo(arcname, date_time=date_time or (2026, 1, 1, 0, 0, 0))
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.external_attr = 0o100644 << 16
+                zout.writestr(zi, payload)
+
             for item in zin.infolist():
                 raw = zin.read(item.filename)
+
                 if item.filename == "xl/theme/theme1.xml":
                     xml_txt = raw.decode("utf-8")
                     xml_txt = re.sub(
                         r"(<a:hlink>)\s*<a:[^/]+/>\s*(</a:hlink>)",
-                        r'\1<a:srgbClr val="000000"/>\2',
+                        r'\1<a:srgbClr val="111827"/>\2',
                         xml_txt,
                     )
                     xml_txt = re.sub(
                         r"(<a:folHlink>)\s*<a:[^/]+/>\s*(</a:folHlink>)",
-                        r'\1<a:srgbClr val="000000"/>\2',
+                        r'\1<a:srgbClr val="111827"/>\2',
                         xml_txt,
                     )
                     raw = xml_txt.encode("utf-8")
-                zout.writestr(item, raw)
+
+                elif item.filename == "docProps/app.xml":
+                    xml_txt = raw.decode("utf-8")
+                    app_block = f"<Company>{xml_escape(company_str)}</Company><Application>OpenQTO</Application>"
+                    if "<Application>" in xml_txt:
+                        xml_txt = re.sub(r"<Application>.*?</Application>", app_block, xml_txt, count=1, flags=re.DOTALL)
+                    else:
+                        xml_txt = xml_txt.replace("</Properties>", f"{app_block}</Properties>", 1)
+                    xml_txt = re.sub(r"<AppVersion>.*?</AppVersion>", "<AppVersion>16.0300</AppVersion>", xml_txt, count=1)
+                    raw = xml_txt.encode("utf-8")
+
+                elif item.filename == "_rels/.rels":
+                    xml_txt = raw.decode("utf-8")
+                    if "docProps/custom.xml" not in xml_txt:
+                        next_id = _next_rid_num(xml_txt)
+                        rel_tag = (
+                            f'<Relationship Id="rId{next_id}" '
+                            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties" '
+                            'Target="docProps/custom.xml"/>'
+                        )
+                        xml_txt = xml_txt.replace("</Relationships>", rel_tag + "</Relationships>", 1)
+                    raw = xml_txt.encode("utf-8")
+
+                elif item.filename == "[Content_Types].xml":
+                    xml_txt = raw.decode("utf-8")
+                    # Strict OPC ordering: place all <Default> entries BEFORE <Override> entries
+                    if apply_wm:
+                        defaults_to_add = ""
+                        if 'Extension="png"' not in xml_txt:
+                            defaults_to_add += '<Default Extension="png" ContentType="image/png"/>'
+                        if 'Extension="vml"' not in xml_txt:
+                            defaults_to_add += '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>'
+                        if defaults_to_add:
+                            if "<Override " in xml_txt:
+                                xml_txt = xml_txt.replace("<Override ", defaults_to_add + "<Override ", 1)
+                            else:
+                                xml_txt = xml_txt.replace("</Types>", defaults_to_add + "</Types>", 1)
+                    if 'PartName="/docProps/custom.xml"' not in xml_txt:
+                        xml_txt = xml_txt.replace(
+                            "</Types>",
+                            '<Override PartName="/docProps/custom.xml" '
+                            'ContentType="application/vnd.openxmlformats-officedocument.custom-properties+xml"/></Types>',
+                            1,
+                        )
+                    raw = xml_txt.encode("utf-8")
+
+                elif apply_wm and item.filename in vml_by_sheet:
+                    rid_hf, rid_bg = sheet_wm_rids[item.filename]
+                    xml_txt = raw.decode("utf-8")
+                    if "xmlns:r=" not in xml_txt:
+                        xml_txt = xml_txt.replace(
+                            "<worksheet ",
+                            '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
+                            1,
+                        )
+                    if "<oddHeader />" in xml_txt:
+                        xml_txt = xml_txt.replace("<oddHeader />", "<oddHeader>&amp;C&amp;G</oddHeader>", 1)
+                    elif "<oddHeader/>" in xml_txt:
+                        xml_txt = xml_txt.replace("<oddHeader/>", "<oddHeader>&amp;C&amp;G</oddHeader>", 1)
+                    elif "<oddHeader>" in xml_txt:
+                        xml_txt = re.sub(r"<oddHeader>.*?</oddHeader>", "<oddHeader>&amp;C&amp;G</oddHeader>", xml_txt, count=1)
+                    elif "<headerFooter>" in xml_txt:
+                        xml_txt = xml_txt.replace("<headerFooter>", "<headerFooter><oddHeader>&amp;C&amp;G</oddHeader>", 1)
+                    else:
+                        xml_txt = xml_txt.replace(
+                            "</worksheet>",
+                            "<headerFooter><oddHeader>&amp;C&amp;G</oddHeader></headerFooter></worksheet>",
+                            1,
+                        )
+                    # Strict ECMA-376 CT_Worksheet order: headerFooter ... legacyDrawingHF -> picture
+                    wm_tail = f'<legacyDrawingHF r:id="{rid_hf}"/><picture r:id="{rid_bg}"/>'
+                    if "<extLst" in xml_txt:
+                        xml_txt = xml_txt.replace("<extLst", wm_tail + "<extLst", 1)
+                    else:
+                        xml_txt = xml_txt.replace("</worksheet>", wm_tail + "</worksheet>", 1)
+                    raw = xml_txt.encode("utf-8")
+
+                elif apply_wm and item.filename in rels_to_sheet:
+                    spath = rels_to_sheet[item.filename]
+                    _, vml_name = vml_by_sheet[spath]
+                    rid_hf, rid_bg = sheet_wm_rids[spath]
+                    xml_txt = raw.decode("utf-8")
+                    adds = (
+                        f'<Relationship Id="{rid_hf}" '
+                        f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" '
+                        f'Target="../drawings/{vml_name}"/>'
+                        f'<Relationship Id="{rid_bg}" '
+                        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                        'Target="../media/image1.png"/>'
+                    )
+                    xml_txt = xml_txt.replace("</Relationships>", adds + "</Relationships>", 1)
+                    written_sheet_rels.add(item.filename)
+                    raw = xml_txt.encode("utf-8")
+
+                _write_clean_zip_entry(item.filename, raw, date_time=item.date_time)
+
+            # Write docProps/custom.xml provenance part
+            if "docProps/custom.xml" not in existing:
+                _write_clean_zip_entry("docProps/custom.xml", _build_custom_properties_xml(provenance_props))
+
+            # Write shared watermark PNGs + per-visible-sheet VML drawings and missing sheet rels
+            if apply_wm and wm_pngs is not None:
+                bg_bytes, hf_bytes = wm_pngs
+                _write_clean_zip_entry("xl/media/image1.png", bg_bytes)
+                _write_clean_zip_entry("xl/media/image2.png", hf_bytes)
+                vml_rels_bytes = _build_vml_rels_xml()
+
+                for spath, (idx, vml_name) in vml_by_sheet.items():
+                    rid_hf, rid_bg = sheet_wm_rids[spath]
+                    _write_clean_zip_entry(f"xl/drawings/{vml_name}", _build_header_vml_xml(idx))
+                    _write_clean_zip_entry(f"xl/drawings/_rels/{vml_name}.rels", vml_rels_bytes)
+                    rels_path = f"xl/worksheets/_rels/{Path(spath).name}.rels"
+                    if rels_path not in written_sheet_rels:
+                        rels_xml = (
+                            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                            f'<Relationship Id="{rid_hf}" '
+                            f'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/vmlDrawing" '
+                            f'Target="../drawings/{vml_name}"/>'
+                            f'<Relationship Id="{rid_bg}" '
+                            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" '
+                            'Target="../media/image1.png"/>'
+                            "</Relationships>"
+                        )
+                        _write_clean_zip_entry(rels_path, rels_xml.encode("utf-8"))
+
         tmp_p.replace(xlsx_path)
+        return apply_wm
     finally:
         if tmp_p.exists():
             tmp_p.unlink(missing_ok=True)
+
+
+def _populate_audit_provenance_worksheet(
+    wb: openpyxl.Workbook,
+    provenance_props: dict[str, str],
+) -> None:
+    """Adds a veryHidden forensic provenance worksheet (_OpenQTO_Audit) not unhidable from Excel's regular UI."""
+    ws_audit = wb.create_sheet(title=AUDIT_SHEET_NAME)
+    ws_audit.sheet_state = "veryHidden"
+    ws_audit["A1"] = "Property"
+    ws_audit["B1"] = "Value"
+    for idx, (k, v) in enumerate(provenance_props.items(), start=2):
+        ws_audit.cell(row=idx, column=1, value=str(k))
+        ws_audit.cell(row=idx, column=2, value=str(v))
+    ws_audit.column_dimensions["A"].width = 28
+    ws_audit.column_dimensions["B"].width = 72
 
 
 def _format_handle_ref(raw_id: str) -> str:
@@ -206,15 +655,11 @@ def build_adaptive_default_sheet_spec(result: QTOResult) -> dict[str, Any]:
     if has_proofs:
         cols.append({"field": "proof_link", "label": "Visual Proof"})
 
-    src_names = ", ".join(Path(p).name for p in result.source_files)
+    src_stems = ", ".join(Path(p).stem for p in result.source_files)
     return {
         "sheet_title": "QTO_Sheet",
         "rtl": False,
-        "banner_title": f"Quantity Take-Off (QTO) - {src_names}",
-        "banner_subtitle": (
-            f"MOM: {result.mom_standard} | Scale to m: {result.unit_scale_to_m} | "
-            f"Coding: {result.coding_system} | Mode: {result.approval_mode} | SHA-256: {result.source_sha256[:12]}"
-        ),
+        "banner_title": f"Quantity Take-Off - {src_stems}" if src_stems else "Quantity Take-Off",
         "collapse_detail_rows": False,
         "columns": cols,
     }
@@ -256,130 +701,146 @@ def _estimate_wrapped_lines(text: str, col_width: float) -> int:
     return max(1, total_lines)
 
 
-def render_single_sheet_qto_excel(
-    result: QTOResult,
+def _sanitize_sheet_title(raw_title: str, used_titles: set[str]) -> str:
+    """Produces a valid, unique Excel worksheet name (<=31 chars, no illegal Excel characters)."""
+    cleaned = re.sub(r"[\\/*?:\[\]|\u2014]+", "_", (raw_title or "").strip()).strip("' ")
+    if not cleaned:
+        cleaned = "QTO_Sheet"
+    base = cleaned[:31]
+    candidate = base
+    suffix = 2
+    while candidate.lower() in used_titles:
+        tag = f"_{suffix}"
+        candidate = f"{base[: 31 - len(tag)]}{tag}"
+        suffix += 1
+    used_titles.add(candidate.lower())
+    return candidate
+
+
+def _quote_sheet_ref(sheet_title: str) -> str:
+    """Quotes an Excel worksheet title safely for cross-sheet formulas and internal hyperlinks."""
+    escaped = sheet_title.replace("'", "''")
+    return f"'{escaped}'"
+
+
+def _tufte_palette() -> dict[str, Any]:
+    """Tufte/Few minimal horizontal palette: soft charcoal ink, whisper-light horizontal rules, zero vertical cages, zero double lines."""
+    header_fill_hex = "F3F4F6"
+    ink_charcoal = "111827"
+    muted_slate = "6B7280"
+    input_blue = "1D4ED8"
+    hairline_soft = "E5E7EB"
+    hairline_mid = "D1D5DB"
+    hairline_hdr = "9CA3AF"
+    font_family = "Calibri"
+
+    side_soft = Side(style="thin", color=hairline_soft)
+    side_mid = Side(style="thin", color=hairline_mid)
+    side_hdr = Side(style="thin", color=hairline_hdr)
+
+    return {
+        "ink": ink_charcoal,
+        "muted": muted_slate,
+        "input_blue": input_blue,
+        "font_family": font_family,
+        "no_fill": PatternFill(fill_type=None),
+        "header_fill": PatternFill(fill_type="solid", start_color=header_fill_hex, end_color=header_fill_hex),
+        # Strictly horizontal-only hairlines (no vertical grid boxes, no double lines)
+        "header_border": Border(bottom=side_hdr),
+        "data_border": Border(bottom=side_soft),
+        "subtotal_border": Border(top=side_mid, bottom=side_hdr),
+        "rollup_last_border": Border(bottom=side_hdr),
+        "notes_header_border": Border(bottom=side_mid),
+        # Clean typography hierarchy
+        "title_font": Font(name=font_family, size=13, bold=True, color=ink_charcoal),
+        "section_font": Font(name=font_family, size=10.5, bold=True, color=ink_charcoal),
+        "hdr_font": Font(name=font_family, size=10, bold=True, color=ink_charcoal),
+        "group_font": Font(name=font_family, size=10, bold=True, color=ink_charcoal),
+        "data_font": Font(name=font_family, size=10, bold=False, color=ink_charcoal),
+        "input_font": Font(name=font_family, size=10, bold=True, color=input_blue),
+        "note_font": Font(name=font_family, size=9.5, bold=False, color=muted_slate),
+        "link_group_font": Font(name=font_family, size=9.5, bold=True, underline="single", color=ink_charcoal),
+        "link_data_font": Font(name=font_family, size=9.5, bold=False, underline="single", color=ink_charcoal),
+        # Matching alignments (explicit readingOrder=2 on RTL cells prevents mixed Arabic/English punctuation jumping)
+        "align_left": Alignment(horizontal="left", vertical="center", wrap_text=True),
+        "align_right": Alignment(horizontal="right", vertical="center", wrap_text=True, readingOrder=2),
+        "align_center": Alignment(horizontal="center", vertical="center", wrap_text=True),
+        "align_num": Alignment(horizontal="right", vertical="center"),
+    }
+
+
+def _col_alignment(align_kind: str, *, is_rtl: bool, pal: dict[str, Any]) -> Alignment:
+    if align_kind == "center":
+        return pal["align_center"]
+    if align_kind == "right":
+        return pal["align_num"]
+    return pal["align_right"] if is_rtl else pal["align_left"]
+
+
+def _populate_qto_detail_worksheet(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    *,
+    groups: list[QTOGroupSummary],
+    ledger_rows: list[QTOEntityRow],
+    quarantined_defects: list[DefectItem],
+    deferred_layers: list[str],
+    excluded_layers: list[str],
+    active_cols: list[dict[str, Any]],
+    sheet_heading: str,
+    mom_standard: str,
+    unit_scale_to_m: float,
+    is_rtl: bool,
+    collapse_details: bool,
+    include_project_meta_notes: bool,
     out_xlsx_path: Path,
-    sheet_spec: dict[str, Any] | None = None,
-    proofs_dir: Path | None = None,
-    license_info: LicenseInfo | None = None,
+    active_license: LicenseInfo,
+    pal: dict[str, Any],
 ) -> dict[str, Any]:
-    """Renders a pure Black & White Basic-Style single-sheet QTO workbook (no color fills except Light Grey header, dynamic tight row heights)."""
-    _ = proofs_dir
-    active_license = license_info if license_info is not None else resolve_active_license()
-    spec = sheet_spec or build_adaptive_default_sheet_spec(result)
-    cols_cfg = list(spec.get("columns") or build_adaptive_default_sheet_spec(result)["columns"])
-    if not any(c.get("field") == "net_qty" for c in cols_cfg):
-        cols_cfg.append({"field": "net_qty", "label": "Net Qty"})
-
-    # Drop any legacy proof_preview thumbnail column so rows stay 100% tight & dynamic
-    active_cols: list[dict[str, Any]] = []
-    for c in cols_cfg:
-        fld = str(c.get("field", "")).strip()
-        if fld == "proof_preview" or fld not in AVAILABLE_FIELD_META:
-            continue
-        meta = dict(AVAILABLE_FIELD_META[fld])
-        meta["field"] = fld
-        meta["label"] = str(c.get("label") or meta["default_label"]).strip()
-        active_cols.append(meta)
-
-    if any(bool(g.proof_images) for g in result.groups) and not any(c["field"] == "proof_link" for c in active_cols):
-        m_link = dict(AVAILABLE_FIELD_META["proof_link"])
-        m_link["field"] = "proof_link"
-        m_link["label"] = "صورة الإثبات" if spec.get("rtl") else "Visual Proof"
-        active_cols.append(m_link)
-
-    last_col_letter = get_column_letter(len(active_cols))
-
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = str(spec.get("sheet_title") or "QTO_Sheet").strip()[:31]
-    ws.views.sheetView[0].showGridLines = True
-    ws.sheet_view.rightToLeft = bool(spec.get("rtl", False))
+    """Populates a calm, uncluttered detail QTO worksheet and returns group subtotal cell references for summary linking."""
+    ws.views.sheetView[0].showGridLines = False
+    ws.sheet_view.rightToLeft = is_rtl
     ws.sheet_properties.outlinePr.summaryBelow = False
 
-    # STRICT BASIC MONOCHROME PALETTE:
-    # - All cells (including hyperlinks): NO FILL, pure BLACK text (#000000)
-    # - ONLY Table Header Row: Light Grey fill (#E5E5E5), Bold BLACK text (#000000)
-    HEADER_GREY = "E5E5E5"
-    BLACK = "000000"
-    GRID_GREY = "BFBFBF"
-    DARK_BORDER = "404040"
+    last_col_letter = get_column_letter(len(active_cols))
+    reading_align = pal["align_right"] if is_rtl else pal["align_left"]
 
-    font_family = "Calibri"
-    no_fill = PatternFill(fill_type=None)
-    header_fill = PatternFill(fill_type="solid", start_color=HEADER_GREY, end_color=HEADER_GREY)
-
-    thin_grid = Side(style="thin", color=GRID_GREY)
-    thin_dark = Side(style="thin", color=DARK_BORDER)
-    double_dark = Side(style="double", color=BLACK)
-
-    data_border = Border(left=thin_grid, right=thin_grid, top=thin_grid, bottom=thin_grid)
-    header_border = Border(left=thin_dark, right=thin_dark, top=thin_dark, bottom=thin_dark)
-    subtotal_border = Border(left=thin_grid, right=thin_grid, top=thin_dark, bottom=double_dark)
-    meta_bottom_border = Border(bottom=thin_dark)
-
-    title_font = Font(name=font_family, size=12, bold=True, color=BLACK)
-    meta_font = Font(name=font_family, size=9.5, bold=False, color=BLACK)
-    hdr_font = Font(name=font_family, size=10, bold=True, color=BLACK)
-    group_font = Font(name=font_family, size=10, bold=True, color=BLACK)
-    data_font = Font(name=font_family, size=10, bold=False, color=BLACK)
-    link_group_font = Font(name=font_family, size=9.5, bold=True, underline="single", color=BLACK)
-    link_data_font = Font(name=font_family, size=9.5, bold=False, underline="single", color=BLACK)
-
-    text_align_wrap = Alignment(horizontal="left", vertical="center", wrap_text=True)
-    num_align = Alignment(horizontal="right", vertical="center")
-
-    # Row 1: Simple Uncolored Title Line (Black Bold Text, No Fill)
+    # Row 1: Single clean Title ONLY (no bloated metadata subtitle at the top)
     ws.merge_cells(f"A1:{last_col_letter}1")
-    ws["A1"].value = str(spec.get("banner_title") or "Engineering Quantity Take-Off (QTO)").strip()
+    ws["A1"].value = _clean_display_text(sheet_heading, is_rtl=is_rtl)
     _style_merged_range(
         ws,
         f"A1:{last_col_letter}1",
-        font=title_font,
-        fill=no_fill,
-        alignment=Alignment(horizontal="left", vertical="center"),
+        font=pal["title_font"],
+        fill=pal["no_fill"],
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
     )
 
-    # Row 2: Simple Uncolored Project Metadata Line (Black Text, No Fill, Thin Bottom Rule)
-    ws.merge_cells(f"A2:{last_col_letter}2")
-    ws["A2"].value = str(
-        spec.get("banner_subtitle")
-        or f"MOM: {result.mom_standard} | Scale: {result.unit_scale_to_m} | SHA-256: {result.source_sha256[:16]}"
-    ).strip()
-    _style_merged_range(
-        ws,
-        f"A2:{last_col_letter}2",
-        font=meta_font,
-        fill=no_fill,
-        alignment=Alignment(horizontal="left", vertical="center"),
-        border=meta_bottom_border,
-    )
-
-    # Row 3: Clean 1-Row Blank Spacer (No KPI Cards, No Banners)
-    table_header_row = 4
+    # Row 2: Clean breathing spacer
+    table_header_row = 3
     field_to_col: dict[str, int] = {c["field"]: idx for idx, c in enumerate(active_cols, start=1)}
 
-    # Row 4: Main QTO Table Header Row (Light Grey Fill #E5E5E5 + Bold Black Text #000000)
+    # Row 3: Soft Light-Grey Header Row with Thin Bottom Hairline Only & Matching Column Alignments
     for c_idx, c_meta in enumerate(active_cols, start=1):
-        cell = ws.cell(row=table_header_row, column=c_idx, value=c_meta["label"])
-        cell.fill = header_fill
-        cell.font = hdr_font
-        cell.border = header_border
-        cell.alignment = text_align_wrap
+        cell = ws.cell(row=table_header_row, column=c_idx, value=_clean_display_text(c_meta["label"], is_rtl=is_rtl))
+        cell.fill = pal["header_fill"]
+        cell.font = pal["hdr_font"]
+        cell.border = pal["header_border"]
+        cell.alignment = _col_alignment(c_meta.get("align", "reading"), is_rtl=is_rtl, pal=pal)
     ws.freeze_panes = f"A{table_header_row + 1}"
     ws.print_title_rows = f"{table_header_row}:{table_header_row}"
 
     rows_by_group: dict[str, list[QTOEntityRow]] = {}
-    for r in result.ledger_rows:
+    for r in ledger_rows:
         rows_by_group.setdefault(r.group_key, []).append(r)
 
     cur_row = table_header_row + 1
     formula_parity_checks = 0
     formula_mismatches = 0
     rendered_detail_rows = 0
-    collapse_details = bool(spec.get("collapse_detail_rows", False))
+    group_links: list[dict[str, Any]] = []
+    net_col_letter = get_column_letter(field_to_col["net_qty"])
 
-    for grp in result.groups:
+    for grp in groups:
         raw_g_rows = rows_by_group.get(grp.group_key, [])
         if not raw_g_rows:
             continue
@@ -390,61 +851,62 @@ def render_single_sheet_qto_excel(
         first_child_row = grp_row_idx + 1
         last_child_row = grp_row_idx + len(g_rows)
 
-        # Group Subtotal Row: NO FILL, Bold Black Text, Classic Top Thin + Bottom Double Border
+        group_links.append({
+            "group": grp,
+            "sheet_title": ws.title,
+            "subtotal_row": grp_row_idx,
+            "net_col_letter": net_col_letter,
+        })
+
+        # Group Subtotal Row: Calm Bold Text, Subtle Single Top & Bottom Hairline (Zero Double Lines)
         for c_idx, c_meta in enumerate(active_cols, start=1):
             fld = c_meta["field"]
             cell = ws.cell(row=grp_row_idx, column=c_idx)
-            cell.font = group_font
-            cell.fill = no_fill
-            cell.border = subtotal_border
+            cell.font = pal["group_font"]
+            cell.fill = pal["no_fill"]
+            cell.border = pal["subtotal_border"]
+            cell.alignment = _col_alignment(c_meta.get("align", "reading"), is_rtl=is_rtl, pal=pal)
 
             if fld in ("count", "gross_qty", "deduction_qty", "net_qty"):
                 col_let = get_column_letter(c_idx)
                 cell.value = f"=SUBTOTAL(9,{col_let}{first_child_row}:{col_let}{last_child_row})"
-                cell.number_format = c_meta["fmt"]
-                cell.alignment = num_align
+                if fld == "count":
+                    total_cnt = sum(x.count for x in g_rows)
+                    cell.number_format = _num_format_for_value(total_cnt, c_meta["fmt"], integer_preferred=True)
+                else:
+                    cell.number_format = c_meta["fmt"]
             elif fld in ("length_m", "width_or_thk_m", "height_m"):
                 cell.value = None
-                cell.alignment = num_align
             elif fld == "group_title":
-                cell.value = f"{grp.title} [{grp.item_count}]"
-                cell.alignment = text_align_wrap
+                clean_t = _clean_display_text(grp.title, is_rtl=is_rtl)
+                cell.value = f"{clean_t} ({grp.item_count})" if grp.item_count > 1 else clean_t
             elif fld == "code":
-                cell.value = grp.code or None
-                cell.alignment = text_align_wrap
+                cell.value = _clean_display_text(grp.code, is_rtl=is_rtl) or None
             elif fld == "discipline":
-                cell.value = grp.discipline
-                cell.alignment = text_align_wrap
+                cell.value = _clean_display_text(grp.discipline, is_rtl=is_rtl)
             elif fld == "location_storey":
-                cell.value = grp.location_storey
-                cell.alignment = text_align_wrap
+                cell.value = _clean_display_text(grp.location_storey, is_rtl=is_rtl)
             elif fld == "layer_or_class":
                 cell.value = grp.layer_or_class
-                cell.alignment = text_align_wrap
             elif fld == "unit":
                 cell.value = grp.unit
-                cell.alignment = text_align_wrap
             elif fld == "dimension_source":
-                cell.value = grp.dimension_source
-                cell.alignment = text_align_wrap
+                cell.value = _clean_display_text(grp.dimension_source, is_rtl=is_rtl)
             elif fld == "decision_source":
-                cell.value = grp.decision_source
-                cell.alignment = text_align_wrap
+                cell.value = _clean_display_text(grp.decision_source, is_rtl=is_rtl)
             elif fld == "proof_link":
                 if grp.proof_images:
                     p_path = Path(grp.proof_images[0])
-                    label_txt = "فتح الإثبات" if spec.get("rtl") else "Open Proof"
+                    label_txt = "فتح الإثبات" if is_rtl else "Open Proof"
                     target_ref = _portable_proof_href(p_path, out_xlsx_path).replace('"', '""')
                     cell.value = f'=HYPERLINK("{target_ref}","{label_txt}")'
-                    cell.font = link_group_font
-                cell.alignment = text_align_wrap
+                    cell.font = pal["link_group_font"]
             else:
                 cell.value = None
-                cell.alignment = text_align_wrap
 
         cur_row += 1
 
-        # Detail Rows: NO FILL, Regular Black Text, Thin Grey Grid
+        # Detail Rows: Whisper-Light Horizontal Hairline Only, Calm Charcoal Ink
         for row_obj in g_rows:
             r_idx = cur_row
 
@@ -496,39 +958,35 @@ def render_single_sheet_qto_excel(
             for c_idx, c_meta in enumerate(active_cols, start=1):
                 fld = c_meta["field"]
                 cell = ws.cell(row=r_idx, column=c_idx)
-                cell.font = data_font
-                cell.fill = no_fill
-                cell.border = data_border
+                cell.font = pal["data_font"]
+                cell.fill = pal["no_fill"]
+                cell.border = pal["data_border"]
+                cell.alignment = _col_alignment(c_meta.get("align", "reading"), is_rtl=is_rtl, pal=pal)
 
                 if fld == "gross_qty":
                     cell.value = gross_formula
                     cell.number_format = c_meta["fmt"]
-                    cell.alignment = num_align
                 elif fld == "net_qty":
                     cell.value = net_formula
                     cell.number_format = c_meta["fmt"]
-                    cell.alignment = num_align
                 elif fld == "proof_link":
                     if row_obj.proof_image_rel and grp.proof_images:
                         p_target = Path(grp.proof_images[0]).parent / row_obj.proof_image_rel
                         p_rel = _portable_proof_href(p_target, out_xlsx_path).replace('"', '""')
-                        label_txt = "عرض الإثبات" if spec.get("rtl") else "View Proof"
+                        label_txt = "عرض الإثبات" if is_rtl else "View Proof"
                         cell.value = f'=HYPERLINK("{p_rel}","{label_txt}")'
-                        cell.font = link_data_font
-                    cell.alignment = text_align_wrap
+                        cell.font = pal["link_data_font"]
                 elif c_meta["kind"] == "numeric":
                     raw_num = float(getattr(row_obj, fld, 0.0) or 0.0)
-                    cell.value = round(raw_num, 4)
-                    cell.number_format = c_meta["fmt"]
-                    cell.alignment = num_align
+                    int_pref = bool(c_meta.get("integer_preferred", False))
+                    cell.value = round(raw_num) if (int_pref and abs(raw_num - round(raw_num)) < 1e-6) else round(raw_num, 4)
+                    cell.number_format = _num_format_for_value(raw_num, c_meta["fmt"], integer_preferred=int_pref)
                 elif fld == "entity_handle_or_id":
                     h_txt = _format_handle_ref(row_obj.entity_handle_or_id)
                     cell.value = h_txt if h_txt else None
-                    cell.alignment = text_align_wrap
                 else:
-                    s_val = str(getattr(row_obj, fld, "") or "").strip()
+                    s_val = _clean_display_text(str(getattr(row_obj, fld, "") or ""), is_rtl=is_rtl)
                     cell.value = s_val if s_val else None
-                    cell.alignment = text_align_wrap
 
             ws.row_dimensions[r_idx].outlineLevel = 1
             if collapse_details:
@@ -537,63 +995,60 @@ def render_single_sheet_qto_excel(
 
     last_table_row = cur_row - 1
 
-    # Audit Notes Footer (2 Blank Rows below Table: Light Grey Header + Plain Black/White Rows)
+    # Calm Organized Bottom Notes Section (Zero Fluff, Zero Raw Bracketed Codes)
     footer_notes: list[str] = []
-    if result.quarantined_defects:
-        for qd in result.quarantined_defects[:12]:
-            footer_notes.append(f"[{qd.code}] {qd.message}")
-    if result.deferred_layers:
-        footer_notes.append(f"Deferred Layers/Classes ({len(result.deferred_layers)}): {', '.join(result.deferred_layers[:20])}")
-    if result.excluded_layers:
-        footer_notes.append(f"Excluded Annotation/Background ({len(result.excluded_layers)}): {', '.join(result.excluded_layers[:25])}")
+    if include_project_meta_notes:
+        unit_lbl = _unit_label_from_scale(unit_scale_to_m, is_rtl=is_rtl)
+        footer_notes.append(
+            f"معيار القياس: {mom_standard}، وحدة القياس: {unit_lbl}."
+            if is_rtl
+            else f"Method of Measurement: {mom_standard}, Drawing Unit: {unit_lbl}."
+        )
+    if quarantined_defects:
+        seen_msgs: set[str] = set()
+        for qd in quarantined_defects[:10]:
+            cleaned = _format_audit_note_clean(qd, is_rtl=is_rtl)
+            if cleaned and cleaned not in seen_msgs:
+                seen_msgs.add(cleaned)
+                footer_notes.append(cleaned)
+    if deferred_layers:
+        lbl_def = "بنود مؤجلة" if is_rtl else "Deferred items"
+        footer_notes.append(f"{lbl_def}: {', '.join(deferred_layers[:20])}.")
+    if include_project_meta_notes and excluded_layers:
+        lbl_exc = "طبقات رموز وملاحظات مستبعدة" if is_rtl else "Excluded annotation layers"
+        footer_notes.append(f"{lbl_exc} ({len(excluded_layers)}): {', '.join(excluded_layers[:20])}.")
 
     footer_start_row = cur_row + 2
     footer_end_row = cur_row
     if footer_notes:
         hdr_rng = f"A{footer_start_row}:{last_col_letter}{footer_start_row}"
         ws.merge_cells(hdr_rng)
-        ws[f"A{footer_start_row}"].value = "Audit Notes, Quarantined Geometry & Unmeasured Dispositions"
+        ws[f"A{footer_start_row}"].value = "ملاحظات" if is_rtl else "Notes"
         _style_merged_range(
             ws,
             hdr_rng,
-            font=hdr_font,
-            fill=header_fill,
-            alignment=Alignment(horizontal="left", vertical="center"),
-            border=header_border,
+            font=pal["section_font"],
+            fill=pal["no_fill"],
+            alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+            border=pal["notes_header_border"],
         )
 
         for offset, note_txt in enumerate(footer_notes, start=1):
             nr = footer_start_row + offset
             nr_rng = f"A{nr}:{last_col_letter}{nr}"
             ws.merge_cells(nr_rng)
-            ws[f"A{nr}"].value = note_txt
+            ws[f"A{nr}"].value = f"\u200f• {note_txt}" if is_rtl else f"- {note_txt}"
             _style_merged_range(
                 ws,
                 nr_rng,
-                font=meta_font,
-                fill=no_fill,
-                alignment=text_align_wrap,
-                border=data_border,
+                font=pal["note_font"],
+                fill=pal["no_fill"],
+                alignment=reading_align,
+                border=Border(),
             )
             footer_end_row = nr
 
-    # Edition / Commercial License Attribution Row (Pure Monochrome: No Fill, #000000 Black Italic Text, Thin Top Rule)
-    is_rtl = bool(spec.get("rtl", False))
-    license_row = (footer_end_row + 2) if footer_notes else (cur_row + 2)
-    license_rng = f"A{license_row}:{last_col_letter}{license_row}"
-    license_text = active_license.excel_footer_text(rtl=is_rtl)
-    ws.merge_cells(license_rng)
-    ws[f"A{license_row}"].value = license_text
-    _style_merged_range(
-        ws,
-        license_rng,
-        font=Font(name=font_family, size=8.5, italic=True, color=BLACK),
-        fill=no_fill,
-        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center", wrap_text=True),
-        border=Border(top=thin_grid),
-    )
-
-    # PASS 1: Auto-Fit Column Widths (Ignoring multi-column merged title/footer rows)
+    # PASS 1: Generous Auto-Fit Column Widths
     multi_col_merged = {
         cell.coordinate
         for rng in ws.merged_cells.ranges
@@ -612,28 +1067,27 @@ def render_single_sheet_qto_excel(
                 continue
             s = str(cell.value)
             if s.startswith("=HYPERLINK("):
-                max_chars = max(max_chars, 12)
+                max_chars = max(max_chars, 13)
             elif s.startswith("="):
-                max_chars = max(max_chars, 11)
+                max_chars = max(max_chars, 12)
             else:
                 max_chars = max(max_chars, len(s))
 
-        target_w = min(max(math.ceil(max_chars * 1.15) + 4, c_meta["min_w"]), min(c_meta["max_w"], 42))
+        target_w = min(max(math.ceil(max_chars * 1.18) + 5, c_meta["min_w"]), min(c_meta["max_w"], 44))
         ws.column_dimensions[col_let].width = target_w
         assigned_widths[c_idx] = float(target_w)
 
     total_sheet_width = sum(assigned_widths.values())
 
-    # PASS 2: True Dynamic Tight Row Heights (Native Auto-Height for 1-line rows, exact tight multi-line expansion ONLY when wrapped!)
-    ws.row_dimensions[1].height = 20
-    ws.row_dimensions[2].height = 16
-    ws.row_dimensions[3].height = 10
+    # PASS 2: Airy, Comfortable Row Heights (Tufte/Few ~2x Font Size Breathing Room)
+    ws.row_dimensions[1].height = 28
+    ws.row_dimensions[2].height = 10
 
     hdr_lines = max(
         _estimate_wrapped_lines(str(ws.cell(row=table_header_row, column=c_idx).value or ""), assigned_widths[c_idx])
         for c_idx in range(1, len(active_cols) + 1)
     )
-    ws.row_dimensions[table_header_row].height = 19 if hdr_lines == 1 else (hdr_lines * 14 + 5)
+    ws.row_dimensions[table_header_row].height = max(26.0, hdr_lines * 15.0 + 10.0)
 
     for r_idx in range(table_header_row + 1, last_table_row + 1):
         if ws.row_dimensions[r_idx].hidden:
@@ -647,42 +1101,499 @@ def render_single_sheet_qto_excel(
                 s_val = str(val)
                 if not s_val.startswith("="):
                     max_lines = max(max_lines, _estimate_wrapped_lines(s_val, assigned_widths[c_idx]))
-        if max_lines <= 1:
-            ws.row_dimensions[r_idx].height = None
-        else:
-            ws.row_dimensions[r_idx].height = round(max_lines * 14.0 + 3.5, 1)
+        ws.row_dimensions[r_idx].height = 21.5 if max_lines <= 1 else round(max_lines * 15.0 + 7.0, 1)
 
     if footer_notes:
-        ws.row_dimensions[footer_start_row].height = 18
+        ws.row_dimensions[footer_start_row].height = 22
         for nr in range(footer_start_row + 1, footer_end_row + 1):
             txt = str(ws.cell(row=nr, column=1).value or "")
             flines = _estimate_wrapped_lines(txt, total_sheet_width)
-            ws.row_dimensions[nr].height = None if flines <= 1 else round(flines * 13.5 + 3.0, 1)
-
-    lic_lines = _estimate_wrapped_lines(license_text, total_sheet_width)
-    ws.row_dimensions[license_row].height = 16 if lic_lines <= 1 else round(lic_lines * 13.0 + 4.0, 1)
+            ws.row_dimensions[nr].height = 19.0 if flines <= 1 else round(flines * 14.5 + 5.0, 1)
 
     ws.page_setup.orientation = "landscape"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 0
-    ws.oddFooter.center.text = active_license.print_footer_text(rtl=is_rtl).replace("&", "&&")
+    ws.oddFooter.center.text = _clean_display_text(active_license.print_footer_text(rtl=is_rtl), is_rtl=is_rtl).replace("&", "&&")
     ws.oddFooter.center.size = 8
+
+    return {
+        "group_links": group_links,
+        "detail_rows_rendered": rendered_detail_rows,
+        "formula_parity_checks": formula_parity_checks,
+        "formula_fallbacks": formula_mismatches,
+    }
+
+
+def _populate_summary_worksheet(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    *,
+    result: QTOResult,
+    plan_group_links: list[tuple[QTOPlanSection, list[dict[str, Any]]]],
+    sheet_heading: str,
+    is_rtl: bool,
+    active_license: LicenseInfo,
+    pal: dict[str, Any],
+) -> None:
+    """Renders Tab 1 Master Summary in Tufte/Few Minimal Horizontal style: clean title, live cross-sheet links, blue editable Floors, and =SUMIFS rollup."""
+    ws.views.sheetView[0].showGridLines = False
+    ws.sheet_view.rightToLeft = is_rtl
+
+    reading_align = pal["align_right"] if is_rtl else pal["align_left"]
+
+    cols = [
+        {"key": "code", "label": "الكود" if is_rtl else "Code", "kind": "text", "align": "center", "min_w": 11, "max_w": 18},
+        {"key": "floor", "label": "الدور" if is_rtl else "Floor / Plan", "kind": "text", "align": "reading", "min_w": 18, "max_w": 28},
+        {"key": "discipline", "label": "التخصص" if is_rtl else "Discipline", "kind": "text", "align": "reading", "min_w": 14, "max_w": 22},
+        {"key": "title", "label": "بيان البند" if is_rtl else "Item Description", "kind": "text", "align": "reading", "min_w": 28, "max_w": 44},
+        {"key": "unit", "label": "الوحدة" if is_rtl else "Unit", "kind": "text", "align": "center", "min_w": 9, "max_w": 12},
+        {"key": "per_floor", "label": "كمية الدور" if is_rtl else "Per-Floor Qty", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 14, "max_w": 18},
+        {"key": "mult", "label": "عدد الأدوار" if is_rtl else "Floors", "kind": "numeric", "align": "center", "integer_preferred": True, "fmt": "#,##0", "min_w": 12, "max_w": 15},
+        {"key": "total", "label": "الإجمالي" if is_rtl else "Total", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 14, "max_w": 18},
+        {"key": "tab", "label": "التفصيل" if is_rtl else "Detail Sheet", "kind": "text", "align": "center", "min_w": 16, "max_w": 24},
+    ]
+    last_col_letter = get_column_letter(len(cols))
+
+    # Row 1: Single Clean Title ONLY
+    ws.merge_cells(f"A1:{last_col_letter}1")
+    ws["A1"].value = _clean_display_text(sheet_heading, is_rtl=is_rtl)
+    _style_merged_range(
+        ws,
+        f"A1:{last_col_letter}1",
+        font=pal["title_font"],
+        fill=pal["no_fill"],
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+    )
+
+    # Row 2: Clean Blank Spacer
+    # Row 3: Main Summary Table Header
+    header_row = 3
+    for c_idx, cm in enumerate(cols, start=1):
+        cell = ws.cell(row=header_row, column=c_idx, value=cm["label"])
+        cell.fill = pal["header_fill"]
+        cell.font = pal["hdr_font"]
+        cell.border = pal["header_border"]
+        cell.alignment = _col_alignment(cm["align"], is_rtl=is_rtl, pal=pal)
+    ws.freeze_panes = f"A{header_row + 1}"
+    ws.print_title_rows = f"{header_row}:{header_row}"
+
+    cur_row = header_row + 1
+    first_data_row = cur_row
+    rollup_keys: list[tuple[str, str]] = []
+    seen_rollup: set[tuple[str, str]] = set()
+
+    for p_sec, g_links in plan_group_links:
+        for gl in g_links:
+            grp: QTOGroupSummary = gl["group"]
+            stitle: str = gl["sheet_title"]
+            srow: int = gl["subtotal_row"]
+            scol: str = gl["net_col_letter"]
+            q_sheet = _quote_sheet_ref(stitle)
+
+            clean_disc = _clean_display_text(grp.discipline, is_rtl=is_rtl)
+            rk = (clean_disc, grp.unit)
+            if rk not in seen_rollup:
+                seen_rollup.add(rk)
+                rollup_keys.append(rk)
+
+            raw_mult = float(p_sec.floor_multiplier)
+            mult_val: int | float = round(raw_mult) if abs(raw_mult - round(raw_mult)) < 1e-6 else round(raw_mult, 4)
+
+            row_vals: list[Any] = [
+                _clean_display_text(grp.code, is_rtl=is_rtl) or None,
+                _clean_display_text(p_sec.title, is_rtl=is_rtl),
+                clean_disc,
+                _clean_display_text(grp.title, is_rtl=is_rtl),
+                grp.unit,
+                f"={q_sheet}!{scol}{srow}",
+                mult_val,
+                f"=ROUND(F{cur_row}*G{cur_row},3)",
+                f'=HYPERLINK("#{q_sheet}!A{srow}","{stitle.replace(chr(34), chr(34) * 2)}")',
+            ]
+            for c_idx, (cm, val) in enumerate(zip(cols, row_vals, strict=True), start=1):
+                cell = ws.cell(row=cur_row, column=c_idx, value=val)
+                cell.fill = pal["no_fill"]
+                cell.border = pal["data_border"]
+                cell.alignment = _col_alignment(cm["align"], is_rtl=is_rtl, pal=pal)
+                if cm["key"] == "tab":
+                    cell.font = pal["link_data_font"]
+                elif cm["key"] == "mult":
+                    cell.font = pal["input_font"]
+                    cell.number_format = _num_format_for_value(raw_mult, cm["fmt"], integer_preferred=True)
+                elif cm["key"] == "total":
+                    cell.font = pal["group_font"]
+                    cell.number_format = cm["fmt"]
+                elif cm["kind"] == "numeric":
+                    cell.font = pal["data_font"]
+                    cell.number_format = cm["fmt"]
+                else:
+                    cell.font = pal["data_font"]
+            cur_row += 1
+
+    last_data_row = max(first_data_row, cur_row - 1)
+
+    # Table 2: Clean Consolidated Rollup by Discipline & Unit (No Double Lines, No AI Fluff)
+    rollup_title_row = cur_row + 2
+    rollup_end_row = last_data_row
+    if rollup_keys and cur_row > first_data_row:
+        r_title_rng = f"A{rollup_title_row}:{last_col_letter}{rollup_title_row}"
+        ws.merge_cells(r_title_rng)
+        ws[f"A{rollup_title_row}"].value = "ملخص الإجماليات حسب التخصص" if is_rtl else "Totals by Discipline"
+        _style_merged_range(
+            ws,
+            r_title_rng,
+            font=pal["section_font"],
+            fill=pal["no_fill"],
+            alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+            border=Border(),
+        )
+
+        sub_hdr_row = rollup_title_row + 1
+        sub_cols_spec = [
+            (1, 3, "التخصص" if is_rtl else "Discipline", "reading"),
+            (4, 5, "الوحدة" if is_rtl else "Unit", "center"),
+            (6, 7, "عدد البنود" if is_rtl else "Items", "center"),
+            (8, 9, "الإجمالي الكلي" if is_rtl else "Total Quantity", "right"),
+        ]
+        for c1, c2, lbl, al_kind in sub_cols_spec:
+            rng = f"{get_column_letter(c1)}{sub_hdr_row}:{get_column_letter(c2)}{sub_hdr_row}"
+            ws.merge_cells(rng)
+            ws.cell(row=sub_hdr_row, column=c1, value=lbl)
+            _style_merged_range(
+                ws,
+                rng,
+                font=pal["hdr_font"],
+                fill=pal["header_fill"],
+                alignment=_col_alignment(al_kind, is_rtl=is_rtl, pal=pal),
+                border=pal["header_border"],
+            )
+
+        r_cur = sub_hdr_row + 1
+        for rk_idx, (disc, unit) in enumerate(rollup_keys):
+            row_border = pal["rollup_last_border"] if rk_idx == len(rollup_keys) - 1 else pal["data_border"]
+
+            ws.merge_cells(f"A{r_cur}:C{r_cur}")
+            ws.cell(row=r_cur, column=1, value=disc)
+            _style_merged_range(ws, f"A{r_cur}:C{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=reading_align, border=row_border)
+
+            ws.merge_cells(f"D{r_cur}:E{r_cur}")
+            ws.cell(row=r_cur, column=4, value=unit)
+            _style_merged_range(ws, f"D{r_cur}:E{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=pal["align_center"], border=row_border)
+
+            ws.merge_cells(f"F{r_cur}:G{r_cur}")
+            cnt_cell = ws.cell(
+                row=r_cur,
+                column=6,
+                value=f"=COUNTIFS($C${first_data_row}:$C${last_data_row},A{r_cur},$E${first_data_row}:$E${last_data_row},D{r_cur})",
+            )
+            cnt_cell.number_format = "#,##0"
+            _style_merged_range(ws, f"F{r_cur}:G{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=pal["align_center"], border=row_border)
+
+            ws.merge_cells(f"H{r_cur}:I{r_cur}")
+            tot_cell = ws.cell(
+                row=r_cur,
+                column=8,
+                value=f"=ROUND(SUMIFS($H${first_data_row}:$H${last_data_row},$C${first_data_row}:$C${last_data_row},A{r_cur},$E${first_data_row}:$E${last_data_row},D{r_cur}),3)",
+            )
+            tot_cell.number_format = "#,##0.00"
+            _style_merged_range(ws, f"H{r_cur}:I{r_cur}", font=pal["group_font"], fill=pal["no_fill"], alignment=pal["align_num"], border=row_border)
+
+            rollup_end_row = r_cur
+            r_cur += 1
+
+    # Calm Organized Bottom Notes Section
+    unit_lbl = _unit_label_from_scale(result.unit_scale_to_m, is_rtl=is_rtl)
+    summary_notes: list[str] = [
+        (
+            f"معيار القياس: {result.mom_standard}، وحدة القياس: {unit_lbl}."
+            if is_rtl
+            else f"Method of Measurement: {result.mom_standard}, Drawing Unit: {unit_lbl}."
+        ),
+        (
+            "القيم الزرقاء في عمود «عدد الأدوار» قابلة للتعديل المباشر وتتحدث معها الإجماليات تلقائياً."
+            if is_rtl
+            else "Blue values in the Floors column are editable and recalculate all building totals automatically."
+        ),
+    ]
+    seen_notes: set[str] = set()
+    total_dedup_m = 0.0
+    dedup_layers: list[str] = []
+    other_defects: list[DefectItem] = []
+    for qd in result.quarantined_defects:
+        if (qd.code or "").upper() == "DEDUPLICATED_OVERLAPPING_SEGMENTS":
+            m_ov = re.search(r"Removed\s+([0-9.]+)\s*m\s+of\s+duplicate\s+collinear\s+overlap\s+on\s+'([^']+)'", qd.message)
+            if m_ov:
+                total_dedup_m += float(m_ov.group(1))
+                lyr = m_ov.group(2)
+                if lyr not in dedup_layers:
+                    dedup_layers.append(lyr)
+                continue
+        other_defects.append(qd)
+
+    if total_dedup_m > 0.0:
+        lyrs_txt = "، ".join(dedup_layers) if is_rtl else ", ".join(dedup_layers)
+        summary_notes.append(
+            f"تم حذف {total_dedup_m:.2f} م خطوط متراكبة مكررة تلقائياً لمنع تضاعف الكميات ({lyrs_txt})."
+            if is_rtl
+            else f"Removed {total_dedup_m:.2f} m of duplicate overlapping line segments automatically ({lyrs_txt})."
+        )
+    for qd in other_defects[:6]:
+        cleaned = _format_audit_note_clean(qd, is_rtl=is_rtl)
+        if cleaned and cleaned not in seen_notes:
+            seen_notes.add(cleaned)
+            summary_notes.append(cleaned)
+    if result.deferred_layers:
+        lbl_def = "بنود مؤجلة" if is_rtl else "Deferred items"
+        summary_notes.append(f"{lbl_def}: {', '.join(result.deferred_layers[:20])}.")
+    if result.excluded_layers:
+        lbl_exc = "طبقات رموز وملاحظات مستبعدة" if is_rtl else "Excluded annotation layers"
+        summary_notes.append(f"{lbl_exc} ({len(result.excluded_layers)}): {', '.join(result.excluded_layers[:20])}.")
+
+    notes_start_row = rollup_end_row + 2
+    notes_end_row = notes_start_row
+    n_hdr_rng = f"A{notes_start_row}:{last_col_letter}{notes_start_row}"
+    ws.merge_cells(n_hdr_rng)
+    ws[f"A{notes_start_row}"].value = "ملاحظات" if is_rtl else "Notes"
+    _style_merged_range(
+        ws,
+        n_hdr_rng,
+        font=pal["section_font"],
+        fill=pal["no_fill"],
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center", readingOrder=2 if is_rtl else 0),
+        border=pal["notes_header_border"],
+    )
+    for offset, note_txt in enumerate(summary_notes, start=1):
+        nr = notes_start_row + offset
+        nr_rng = f"A{nr}:{last_col_letter}{nr}"
+        ws.merge_cells(nr_rng)
+        ws[f"A{nr}"].value = f"\u200f• {note_txt}" if is_rtl else f"- {note_txt}"
+        _style_merged_range(ws, nr_rng, font=pal["note_font"], fill=pal["no_fill"], alignment=reading_align, border=Border())
+        notes_end_row = nr
+
+    # Generous Auto-Fit Column Widths & Comfortable Row Heights
+    assigned_widths: dict[int, float] = {}
+    for c_idx, cm in enumerate(cols, start=1):
+        col_let = get_column_letter(c_idx)
+        max_chars = len(cm["label"])
+        for r_idx in range(first_data_row, last_data_row + 1):
+            val = ws.cell(row=r_idx, column=c_idx).value
+            if val is None:
+                continue
+            s = str(val)
+            if s.startswith("=HYPERLINK("):
+                max_chars = max(max_chars, 16)
+            elif s.startswith("="):
+                max_chars = max(max_chars, 13)
+            else:
+                max_chars = max(max_chars, len(s))
+        target_w = min(max(math.ceil(max_chars * 1.18) + 5, cm["min_w"]), cm["max_w"])
+        ws.column_dimensions[col_let].width = target_w
+        assigned_widths[c_idx] = float(target_w)
+
+    total_w = sum(assigned_widths.values())
+    ws.row_dimensions[1].height = 28
+    ws.row_dimensions[2].height = 10
+    ws.row_dimensions[header_row].height = 26
+
+    for r_idx in range(first_data_row, last_data_row + 1):
+        max_lines = 1
+        for c_idx, cm in enumerate(cols, start=1):
+            if cm["kind"] == "numeric":
+                continue
+            val = ws.cell(row=r_idx, column=c_idx).value
+            if val is not None and not str(val).startswith("="):
+                max_lines = max(max_lines, _estimate_wrapped_lines(str(val), assigned_widths[c_idx]))
+        ws.row_dimensions[r_idx].height = 21.5 if max_lines <= 1 else round(max_lines * 15.0 + 7.0, 1)
+
+    if rollup_keys and cur_row > first_data_row:
+        ws.row_dimensions[rollup_title_row].height = 24
+        ws.row_dimensions[rollup_title_row + 1].height = 25
+        for rr in range(rollup_title_row + 2, rollup_end_row + 1):
+            ws.row_dimensions[rr].height = 21.5
+
+    ws.row_dimensions[notes_start_row].height = 22
+    for nr in range(notes_start_row + 1, notes_end_row + 1):
+        txt = str(ws.cell(row=nr, column=1).value or "")
+        flines = _estimate_wrapped_lines(txt, total_w)
+        ws.row_dimensions[nr].height = 19.0 if flines <= 1 else round(flines * 14.5 + 5.0, 1)
+
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.oddFooter.center.text = _clean_display_text(active_license.print_footer_text(rtl=is_rtl), is_rtl=is_rtl).replace("&", "&&")
+    ws.oddFooter.center.size = 8
+
+
+def render_single_sheet_qto_excel(
+    result: QTOResult,
+    out_xlsx_path: Path,
+    sheet_spec: dict[str, Any] | None = None,
+    proofs_dir: Path | None = None,
+    license_info: LicenseInfo | None = None,
+) -> dict[str, Any]:
+    """Renders OpenQTO's clean Tufte/Few adaptive workbook: 1 sheet for single-plan, or Summary + bottom-up per-floor tabs for multi-plan."""
+    _ = proofs_dir
+    active_license = license_info if license_info is not None else resolve_active_license()
+    spec = sheet_spec or build_adaptive_default_sheet_spec(result)
+    is_rtl = bool(spec.get("rtl", False))
+    collapse_details = bool(spec.get("collapse_detail_rows", False))
+
+    cols_cfg = list(spec.get("columns") or build_adaptive_default_sheet_spec(result)["columns"])
+    if not any(c.get("field") == "net_qty" for c in cols_cfg):
+        cols_cfg.append({"field": "net_qty", "label": "الكمية الصافية" if is_rtl else "Net Qty"})
+
+    active_cols: list[dict[str, Any]] = []
+    for c in cols_cfg:
+        fld = str(c.get("field", "")).strip()
+        if fld == "proof_preview" or fld not in AVAILABLE_FIELD_META:
+            continue
+        meta = dict(AVAILABLE_FIELD_META[fld])
+        meta["field"] = fld
+        meta["label"] = _clean_display_text(str(c.get("label") or meta["default_label"]), is_rtl=is_rtl)
+        active_cols.append(meta)
+
+    if any(bool(g.proof_images) for g in result.groups) and not any(c["field"] == "proof_link" for c in active_cols):
+        m_link = dict(AVAILABLE_FIELD_META["proof_link"])
+        m_link["field"] = "proof_link"
+        m_link["label"] = "صورة الإثبات" if is_rtl else "Visual Proof"
+        active_cols.append(m_link)
+
+    pal = _tufte_palette()
+    wb = openpyxl.Workbook()
+    used_titles: set[str] = set()
+    active_plans = [p for p in (result.plan_sections or []) if p.groups]
+    is_multi = len(active_plans) >= 2 and not bool(spec.get("force_single_sheet", False))
+    src_stems = ", ".join(Path(p).stem for p in result.source_files)
+
+    if not is_multi:
+        ws = wb.active
+        ws.title = _sanitize_sheet_title(str(spec.get("sheet_title") or "QTO_Sheet"), used_titles)
+        heading = str(
+            spec.get("banner_title")
+            or (f"حصر الكميات - {src_stems}" if is_rtl else f"Quantity Take-Off - {src_stems}")
+        ).strip()
+        stats = _populate_qto_detail_worksheet(
+            ws,
+            groups=result.groups,
+            ledger_rows=result.ledger_rows,
+            quarantined_defects=result.quarantined_defects,
+            deferred_layers=result.deferred_layers,
+            excluded_layers=result.excluded_layers,
+            active_cols=active_cols,
+            sheet_heading=heading,
+            mom_standard=result.mom_standard,
+            unit_scale_to_m=result.unit_scale_to_m,
+            is_rtl=is_rtl,
+            collapse_details=collapse_details,
+            include_project_meta_notes=True,
+            out_xlsx_path=out_xlsx_path,
+            active_license=active_license,
+            pal=pal,
+        )
+        total_detail_rows = stats["detail_rows_rendered"]
+        total_parity_checks = stats["formula_parity_checks"]
+        total_fallbacks = stats["formula_fallbacks"]
+        primary_title = ws.title
+    else:
+        ws_summary = wb.active
+        summary_tab_name = str(spec.get("summary_sheet_title") or ("ملخص_الحصر" if is_rtl else "Summary"))
+        ws_summary.title = _sanitize_sheet_title(summary_tab_name, used_titles)
+        primary_title = ws_summary.title
+
+        total_detail_rows = 0
+        total_parity_checks = 0
+        total_fallbacks = 0
+        plan_group_links: list[tuple[QTOPlanSection, list[dict[str, Any]]]] = []
+
+        for idx, p_sec in enumerate(active_plans, start=1):
+            raw_tab = p_sec.tab_name or f"{idx:02d}_{p_sec.title}"
+            ws_plan = wb.create_sheet(title=_sanitize_sheet_title(raw_tab, used_titles))
+            p_heading = _clean_display_text(p_sec.title, is_rtl=is_rtl)
+            stats = _populate_qto_detail_worksheet(
+                ws_plan,
+                groups=p_sec.groups,
+                ledger_rows=p_sec.ledger_rows,
+                quarantined_defects=p_sec.quarantined_defects,
+                deferred_layers=p_sec.deferred_layers,
+                excluded_layers=[],
+                active_cols=active_cols,
+                sheet_heading=p_heading,
+                mom_standard=result.mom_standard,
+                unit_scale_to_m=result.unit_scale_to_m,
+                is_rtl=is_rtl,
+                collapse_details=collapse_details,
+                include_project_meta_notes=False,
+                out_xlsx_path=out_xlsx_path,
+                active_license=active_license,
+                pal=pal,
+            )
+            total_detail_rows += stats["detail_rows_rendered"]
+            total_parity_checks += stats["formula_parity_checks"]
+            total_fallbacks += stats["formula_fallbacks"]
+            plan_group_links.append((p_sec, stats["group_links"]))
+
+        sum_heading = str(
+            spec.get("banner_title")
+            or (f"ملخص حصر الكميات - {src_stems}" if is_rtl else f"Quantity Take-Off Summary - {src_stems}")
+        ).strip()
+        _populate_summary_worksheet(
+            ws_summary,
+            result=result,
+            plan_group_links=plan_group_links,
+            sheet_heading=sum_heading,
+            is_rtl=is_rtl,
+            active_license=active_license,
+            pal=pal,
+        )
+
+    # Embed OOXML core properties + veryHidden forensic provenance worksheet
+    provenance_props = active_license.provenance_properties(
+        calculation_id=result.calculation_id,
+        source_files=result.source_files,
+        source_sha256=result.source_sha256,
+        mom_standard=result.mom_standard,
+        unit_scale_to_m=result.unit_scale_to_m,
+    )
+    wb.properties.creator = "OpenQTO"
+    wb.properties.lastModifiedBy = active_license.licensee or "OpenQTO"
+    wb.properties.title = _clean_display_text(
+        str(spec.get("banner_title") or (f"حصر الكميات - {src_stems}" if is_rtl else f"Quantity Take-Off - {src_stems}")),
+        is_rtl=is_rtl,
+    )
+    wb.properties.subject = f"OpenQTO {active_license.status}"
+    wb.properties.description = active_license.excel_footer_text(rtl=is_rtl)
+    wb.properties.keywords = f"OpenQTO,{active_license.status},{active_license.license_id or 'FREE'}"
+    _populate_audit_provenance_worksheet(wb, provenance_props)
+    wb.active = 0
 
     out_xlsx_path.parent.mkdir(parents=True, exist_ok=True)
     wb.save(str(out_xlsx_path))
-    _enforce_monochrome_theme_xml(out_xlsx_path)
+    watermark_applied = _finalize_ooxml_package(
+        out_xlsx_path,
+        active_license=active_license,
+        provenance_props=provenance_props,
+    )
 
+    visible_sheets = [ws_item.title for ws_item in wb.worksheets if ws_item.sheet_state == "visible"]
     return {
         "excel_path": str(out_xlsx_path.resolve()),
-        "sheet_title": ws.title,
+        "sheet_title": primary_title,
+        "sheets": visible_sheets,
+        "audit_sheet": AUDIT_SHEET_NAME,
+        "watermark_applied": watermark_applied,
+        "workbook_mode": "multi_tab_summary" if is_multi else "single_sheet",
         "columns_rendered": [c["field"] for c in active_cols],
         "groups_rendered": len(result.groups),
-        "detail_rows_rendered": rendered_detail_rows,
+        "detail_rows_rendered": total_detail_rows,
         "total_audited_entities": len(result.ledger_rows),
         "embedded_thumbnails": 0,
-        "formula_parity_checks": formula_parity_checks,
-        "formula_fallbacks": formula_mismatches,
+        "formula_parity_checks": total_parity_checks,
+        "formula_fallbacks": total_fallbacks,
         "license": active_license.to_public_dict(),
     }
+
+
+render_qto_excel = render_single_sheet_qto_excel

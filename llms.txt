@@ -1,4 +1,4 @@
-# OpenQTO (v0.0.3)
+# OpenQTO (v0.0.4)
 > Prompt-first deterministic 2D AutoCAD (DWG/DXF) and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine and Universal Agent Skill for non-technical Quantity Surveyors and Engineers.
 
 ## Installation & Distribution
@@ -11,7 +11,7 @@
 - [Mapping & Dynamic Excel Schema Reference](https://raw.githubusercontent.com/kareem-sf/openqto/main/skills/openqto/references/mapping_and_sheetspec.md)
 - [Deterministic QTO Calculator & Lock Gate](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/calculator.py)
 - [DWG/DXF Converter Chain & Pre/Post Entity-Loss Audit (ODA / pycadkit / cadkit-wasm / LibreDWG)](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/converter.py)
-- [Basic Black & White Dynamic Excel Renderer](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/excel_renderer.py)
-- [Offline Ed25519 Commercial Licensing](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/licensing.py)
+- [Adaptive Tufte/Few Minimal Horizontal Excel Renderer & Multi-Tab Summary](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/excel_renderer.py)
+- [Offline Ed25519 Commercial Licensing & Layered Forensic Provenance](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/licensing.py)
 - [Commercial Licensing & Additional Permissions (Solo Freelancers Free, 14-Day Office Eval)](https://raw.githubusercontent.com/kareem-sf/openqto/main/COMMERCIAL.md)
 - [Privacy-First Release Checker & GitHub Updater](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/updater.py)

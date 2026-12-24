@@ -244,6 +244,25 @@ class QTOGroupSummary:
 
 
 @dataclass
+class QTOPlanSection:
+    plan_id: str
+    title: str
+    tab_name: str
+    proof_subdir: str = ""
+    floor_multiplier: float = 1.0
+    view_id: str = ""
+    region_bbox: list[float] = field(default_factory=list)
+    groups: list[QTOGroupSummary] = field(default_factory=list)
+    ledger_rows: list[QTOEntityRow] = field(default_factory=list)
+    quarantined_defects: list[DefectItem] = field(default_factory=list)
+    excluded_layers: list[str] = field(default_factory=list)
+    deferred_layers: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class QTOResult:
     calculation_id: str
     source_files: list[str]
@@ -260,6 +279,7 @@ class QTOResult:
     excluded_layers: list[str]
     deferred_layers: list[str]
     audit_metadata: dict[str, Any] = field(default_factory=dict)
+    plan_sections: list[QTOPlanSection] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

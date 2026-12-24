@@ -11,6 +11,7 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+uv.lock
 
 # Downloaded external binary CAD/BIM stress corpus (fetch via benchmarks/fetch_real_world_corpus.py)
 benchmarks/corpus/real_world/

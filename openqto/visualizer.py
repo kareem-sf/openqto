@@ -21,7 +21,34 @@ if TYPE_CHECKING:
     from .adapters.ifc_adapter import ExtractedIFCElement
 from .geometry_ops import ExtractedGeomItem
 from .intelligence import DecodedTextEntity
+from .licensing import LicenseInfo, resolve_active_license
 from .models import QTOEntityRow, QTOGroupSummary, VisualProofMode
+
+
+def _apply_proof_attribution(
+    fig: Any,
+    active_license: LicenseInfo,
+    *,
+    group_key: str = "",
+) -> dict[str, str]:
+    """Applies subtle bottom-right corner attribution in Free Edition and returns embedded PNG metadata."""
+    stamp = active_license.proof_stamp_text()
+    if stamp:
+        fig.tight_layout(rect=(0.0, 0.036, 1.0, 1.0))
+        fig.text(
+            0.988,
+            0.011,
+            stamp,
+            ha="right",
+            va="bottom",
+            fontsize=7.0,
+            color="#64748B",
+            alpha=0.82,
+            bbox={"boxstyle": "round,pad=0.22", "fc": "#F8FAFC", "ec": "#CBD5E1", "lw": 0.6, "alpha": 0.88},
+        )
+    else:
+        fig.tight_layout()
+    return active_license.png_metadata(group_key=group_key)
 
 
 def _safe_filename(name: str) -> str:
@@ -348,8 +375,10 @@ def render_dxf_quantity_proofs(
     proof_mode: VisualProofMode = "embedded_summary",
     deducted_geoms_by_group: dict[str, list[Any]] | None = None,
     measured_geoms_by_group: dict[str, list[Any]] | None = None,
+    license_info: LicenseInfo | None = None,
 ) -> None:
     """Generates annotated visual proof PNGs per QTO group showing exact measured CAD entities & handles."""
+    active_license = license_info if license_info is not None else resolve_active_license()
     out_dir.mkdir(parents=True, exist_ok=True)
     bg_lines_m: list[list[tuple[float, float]]] = []
     all_bounds_m: list[tuple[float, float, float, float]] = []
@@ -419,7 +448,7 @@ def render_dxf_quantity_proofs(
                 cy = (r.bbox_m[1] + r.bbox_m[3]) * 0.5
                 if r.measurement_mode in ("paired_centerline_length", "vertical_wall_area") or "," in r.entity_handle_or_id:
                     lbl_txt = (
-                        f"{r.layer_or_class}: L={r.length_m:.2f} m | Net={r.net_qty:.2f} {r.unit}"
+                        f"{r.layer_or_class}: L={r.length_m:.2f} m, Net={r.net_qty:.2f} {r.unit}"
                         if r.length_m > 0
                         else f"{r.layer_or_class} ({r.net_qty:.2f} {r.unit})"
                     )
@@ -516,14 +545,15 @@ def render_dxf_quantity_proofs(
         ax.set_aspect("equal", adjustable="datalim")
         ax.set_xlabel("X (m)", fontsize=8)
         ax.set_ylabel("Y (m)", fontsize=8)
+        clean_title = grp.title.replace("\u2014", "-").replace("|", "-")
         ax.set_title(
-            f"QTO Visual Proof: {grp.title} | Net = {grp.net_total:,.2f} {grp.unit} ({grp.item_count} items)",
+            f"{clean_title} - Net: {grp.net_total:,.2f} {grp.unit} ({grp.item_count} items)",
             fontsize=9.5,
             fontweight="bold",
         )
         ax.grid(True, linestyle=":", alpha=0.28)
-        fig.tight_layout()
-        fig.savefig(str(proof_file), dpi=180)
+        png_meta = _apply_proof_attribution(fig, active_license, group_key=grp.group_key)
+        fig.savefig(str(proof_file), dpi=180, metadata=png_meta)
         plt.close(fig)
 
         rel_p = proof_file.name
@@ -565,9 +595,9 @@ def render_dxf_quantity_proofs(
                     axz.set_xlim(zx0 - zw * 0.25, zx1 + zw * 0.25)
                     axz.set_ylim(zy0 - zh * 0.25, zy1 + zh * 0.25)
                     axz.set_aspect("equal", adjustable="datalim")
-                    axz.set_title(f"{grp.title} | Zone: {z_name}", fontsize=9, fontweight="bold")
-                    figz.tight_layout()
-                    figz.savefig(str(z_file), dpi=180)
+                    axz.set_title(f"{clean_title} - Zone: {z_name}", fontsize=9, fontweight="bold")
+                    z_meta = _apply_proof_attribution(figz, active_license, group_key=f"{grp.group_key}:{z_name}")
+                    figz.savefig(str(z_file), dpi=180, metadata=z_meta)
                     plt.close(figz)
                     grp.proof_images.append(str(z_file.resolve()))
                     for r in z_rows:
@@ -579,8 +609,10 @@ def render_ifc_quantity_proofs(
     groups: list[QTOGroupSummary],
     ledger_rows: list[QTOEntityRow],
     out_dir: Path,
+    license_info: LicenseInfo | None = None,
 ) -> None:
     """Generates dual 2D Plan Footprint + 3D Isometric Wireframe visual proof PNGs for IFC BIM QTO groups."""
+    active_license = license_info if license_info is not None else resolve_active_license()
     out_dir.mkdir(parents=True, exist_ok=True)
     el_by_gid = {el.global_id: el for el in all_elements if el.has_geometry}
     if not el_by_gid:
@@ -664,13 +696,14 @@ def render_ifc_quantity_proofs(
         ax2.set_title("3D Spatial BIM Locator", fontsize=9, fontweight="bold")
         ax2.tick_params(labelsize=6.5)
 
+        clean_title = grp.title.replace("\u2014", "-").replace("|", "-")
         fig.suptitle(
-            f"IFC Visual Proof: {grp.title} | Net = {grp.net_total:,.2f} {grp.unit} ({grp.item_count} elements)",
+            f"{clean_title} - Net: {grp.net_total:,.2f} {grp.unit} ({grp.item_count} elements)",
             fontsize=10,
             fontweight="bold",
         )
-        fig.tight_layout()
-        fig.savefig(str(proof_file), dpi=170)
+        png_meta = _apply_proof_attribution(fig, active_license, group_key=grp.group_key)
+        fig.savefig(str(proof_file), dpi=170, metadata=png_meta)
         plt.close(fig)
 
         grp.proof_images = [str(proof_file.resolve())]

@@ -14,11 +14,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import secrets
+import struct
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -347,48 +353,164 @@ class LicenseInfo:
         return out
 
     def excel_footer_text(self, *, rtl: bool = False) -> str:
-        """Returns the single-line Excel sheet footer text matching this license state."""
+        """Returns single-line attribution text matching this license state (kept for compatibility & metadata)."""
         if self.status == "COMMERCIAL_ACTIVE":
             if rtl:
                 tier_lbl = TIER_LABELS_AR.get(self.tier, "تجارية")
-                return f"مرخّص لـ: {self.licensee} (رخصة {tier_lbl} — رقم: {self.license_id}) | OpenQTO"
+                return f"مرخّص لـ: {self.licensee} (رخصة {tier_lbl}، رقم: {self.license_id}) - OpenQTO"
             tier_lbl = TIER_LABELS_EN.get(self.tier, "Commercial")
-            return f"Licensed to: {self.licensee} ({tier_lbl} License — ID: {self.license_id}) | Generated with OpenQTO"
+            return f"Licensed to: {self.licensee} ({tier_lbl} License, ID: {self.license_id}) - OpenQTO"
 
         if self.status == "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED":
             if rtl:
                 return (
-                    f"مرخّص لـ: {self.licensee} (رقم: {self.license_id}) — انتهت فترة التحديثات في {self.updates_until}؛ "
+                    f"مرخّص لـ: {self.licensee} (رقم: {self.license_id})، انتهت فترة التحديثات في {self.updates_until}؛ "
                     "جدّد للإصدارات الأحدث أو استمر على النسخ المشمولة في سنتك"
                 )
             return (
-                f"Licensed to: {self.licensee} (ID: {self.license_id}) — Update term ended {self.updates_until}; "
+                f"Licensed to: {self.licensee} (ID: {self.license_id}), update term ended {self.updates_until}; "
                 "renew for newer releases or continue using eligible earlier versions"
             )
 
         if rtl:
             return (
-                "تم الإنشاء بواسطة OpenQTO (النسخة المجانية للاستخدام الشخصي والمستقل فقط) — "
-                "استخدام المكاتب والشركات يتطلب رخصة تجارية: kareemsafwat.com"
+                "تم الإنشاء بواسطة OpenQTO - النسخة المجانية للاستخدام الشخصي والمستقل فقط "
+                "(استخدام المكاتب والشركات يتطلب رخصة تجارية)"
             )
         return (
-            "Generated with OpenQTO (Free Personal & Solo Freelancer Edition) — "
-            "Commercial office/company use requires a license: github.com/kareem-sf/openqto/blob/main/COMMERCIAL.md"
+            "Generated with OpenQTO - Free Personal & Solo Edition "
+            "(Commercial office or company use requires a license)"
         )
 
     def print_footer_text(self, *, rtl: bool = False) -> str:
         """Returns compact page footer text for Excel print / PDF export."""
         if self.status == "COMMERCIAL_ACTIVE":
             if rtl:
-                return f"مرخّص لـ: {self.licensee} ({self.license_id}) — OpenQTO"
-            return f"Licensed to: {self.licensee} ({self.license_id}) — OpenQTO Commercial"
+                return f"مرخّص لـ: {self.licensee} ({self.license_id}) - OpenQTO"
+            return f"Licensed to: {self.licensee} ({self.license_id}) - OpenQTO"
         if self.status == "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED":
             if rtl:
-                return f"مرخّص لـ: {self.licensee} ({self.license_id}) — التحديثات منتهية في {self.updates_until}"
-            return f"Licensed to: {self.licensee} ({self.license_id}) — Updates expired {self.updates_until}"
+                return f"مرخّص لـ: {self.licensee} ({self.license_id})، انتهت التحديثات في {self.updates_until}"
+            return f"Licensed to: {self.licensee} ({self.license_id}), updates ended {self.updates_until}"
         if rtl:
-            return "OpenQTO — النسخة المجانية للاستخدام الشخصي والمستقل فقط (استخدام الشركات يتطلب رخصة تجارية)"
-        return "OpenQTO — Free Personal & Solo Edition (Commercial office use requires a license)"
+            return "OpenQTO - النسخة المجانية للاستخدام الشخصي والمستقل فقط (استخدام المكاتب والشركات يتطلب رخصة تجارية)"
+        return "OpenQTO - Free Personal & Solo Edition (Commercial office use requires a license)"
+
+    def watermark_lines(self) -> tuple[str, str] | None:
+        """Returns subtle background watermark lines for Free Edition, or None for an active Commercial License."""
+        if self.is_commercial:
+            return None
+        return ("OpenQTO", "Free Personal & Solo Edition")
+
+    def proof_stamp_text(self) -> str | None:
+        """Returns compact corner attribution text for visual proof PNGs in Free Edition, or None for Commercial."""
+        if self.is_commercial:
+            return None
+        return "OpenQTO - Free Personal & Solo Edition"
+
+    def png_metadata(self, *, group_key: str = "") -> dict[str, str]:
+        """Builds embedded PNG tEXt provenance metadata attached to every visual proof image."""
+        licensee_lbl = self.licensee or "Personal / Solo Freelancer"
+        lic_id_lbl = self.license_id or "NONE"
+        if self.is_commercial:
+            notice = f"Licensed to {self.licensee} ({self.license_id}) - OpenQTO Commercial License"
+        elif self.status == "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED":
+            notice = (
+                f"Licensed to {self.licensee} ({self.license_id}) - "
+                f"Perpetual fallback eligible through {self.updates_until}"
+            )
+        else:
+            notice = "OpenQTO Free Personal & Solo Edition - Commercial office use requires a license"
+
+        meta: dict[str, str] = {
+            "Software": f"OpenQTO {__version__}",
+            "OpenQTO_Version": __version__,
+            "OpenQTO_Release_Date": __release_date__,
+            "OpenQTO_Edition": self.status,
+            "OpenQTO_Licensee": licensee_lbl,
+            "OpenQTO_License_ID": lic_id_lbl,
+            "Copyright": notice,
+            "Comment": f"{notice} (Group: {group_key})" if group_key else notice,
+        }
+        return meta
+
+    def provenance_properties(
+        self,
+        *,
+        calculation_id: str = "",
+        source_files: Sequence[str] = (),
+        source_sha256: str = "",
+        mom_standard: str = "",
+        unit_scale_to_m: float | None = None,
+        generated_utc: str | None = None,
+    ) -> dict[str, str]:
+        """Builds structured forensic provenance properties embedded into Excel custom.xml and the veryHidden audit tab."""
+        gen_ts = generated_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        src_list = ", ".join(Path(p).name for p in source_files if str(p).strip())
+        licensee_lbl = self.licensee or "Personal / Solo Freelancer"
+        lic_id_lbl = self.license_id or "NONE"
+        tier_lbl = self.tier or ("free_personal_solo" if not self.is_commercial else "commercial")
+        notice = self.excel_footer_text(rtl=False)
+
+        props: dict[str, str] = {
+            "OpenQTO_Version": __version__,
+            "OpenQTO_Release_Date": __release_date__,
+            "OpenQTO_Edition": self.status,
+            "OpenQTO_Is_Commercial": "true" if self.is_commercial else "false",
+            "OpenQTO_Licensee": licensee_lbl,
+            "OpenQTO_License_ID": lic_id_lbl,
+            "OpenQTO_License_Tier": tier_lbl,
+            "OpenQTO_Updates_Until": self.updates_until or "NONE",
+            "OpenQTO_Calculation_ID": calculation_id or "NONE",
+            "OpenQTO_Source_Files": src_list or "NONE",
+            "OpenQTO_Source_SHA256": source_sha256 or "NONE",
+            "OpenQTO_MoM_Standard": mom_standard or "NONE",
+            "OpenQTO_Unit_Scale_To_M": f"{unit_scale_to_m:g}" if unit_scale_to_m is not None else "NONE",
+            "OpenQTO_Generated_UTC": gen_ts,
+            "OpenQTO_License_Notice": notice,
+        }
+        props["OpenQTO_Provenance_Digest"] = compute_provenance_digest(props)
+        return props
+
+    def zip_comment_bytes(
+        self,
+        *,
+        calculation_id: str = "",
+        source_files: Sequence[str] = (),
+    ) -> bytes:
+        """Builds UTF-8 ZIP archive comment recording OpenQTO edition and license provenance."""
+        src_list = ", ".join(Path(p).name for p in source_files if str(p).strip()) or "N/A"
+        lines = [
+            f"OpenQTO {__version__} ({__release_date__})",
+            f"Edition: {self.status}",
+            f"Licensee: {self.licensee or 'Personal / Solo Freelancer'}",
+            f"License ID: {self.license_id or 'NONE'}",
+            f"Calculation ID: {calculation_id or 'NONE'}",
+            f"Source: {src_list}",
+            f"Notice: {self.excel_footer_text(rtl=False)}",
+        ]
+        return ("\n".join(lines)).encode("utf-8")
+
+
+_DIGEST_FIELDS: tuple[str, ...] = (
+    "OpenQTO_Version",
+    "OpenQTO_Release_Date",
+    "OpenQTO_Edition",
+    "OpenQTO_Is_Commercial",
+    "OpenQTO_Licensee",
+    "OpenQTO_License_ID",
+    "OpenQTO_License_Tier",
+    "OpenQTO_Calculation_ID",
+    "OpenQTO_Source_SHA256",
+    "OpenQTO_Generated_UTC",
+)
+
+
+def compute_provenance_digest(props: dict[str, str]) -> str:
+    """Computes a deterministic SHA-256 provenance digest over core attribution properties."""
+    canonical = {k: str(props.get(k, "")) for k in _DIGEST_FIELDS}
+    raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _active_public_key_b64(public_key_b64: str | None = None) -> str:
@@ -633,3 +755,385 @@ def activate_license(
     dest.parent.mkdir(parents=True, exist_ok=True)
     dest.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return info, dest
+
+
+# ---------------------------------------------------------------------------
+# Forensic Deliverable Provenance Inspector (.xlsx, .png, .zip)
+# ---------------------------------------------------------------------------
+
+AUDIT_SHEET_NAME = "_OpenQTO_Audit"
+
+
+def _read_png_text_chunks(raw: bytes) -> dict[str, str]:
+    """Parses PNG tEXt, zTXt, and iTXt metadata chunks using Python stdlib only."""
+    if len(raw) < 8 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return {}
+    out: dict[str, str] = {}
+    pos = 8
+    n = len(raw)
+    while pos + 8 <= n:
+        length, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        pos += 8
+        if pos + length + 4 > n:
+            break
+        data = raw[pos : pos + length]
+        pos += length + 4  # skip CRC
+        if ctype == b"tEXt":
+            sep = data.find(b"\x00")
+            if sep > 0:
+                key = data[:sep].decode("latin-1", errors="replace")
+                val = data[sep + 1 :].decode("latin-1", errors="replace")
+                out[key] = val
+        elif ctype == b"zTXt":
+            sep = data.find(b"\x00")
+            if sep > 0 and sep + 2 <= len(data):
+                key = data[:sep].decode("latin-1", errors="replace")
+                comp_method = data[sep + 1]
+                if comp_method == 0:
+                    try:
+                        val = zlib.decompress(data[sep + 2 :]).decode("latin-1", errors="replace")
+                        out[key] = val
+                    except Exception:
+                        pass
+        elif ctype == b"iTXt":
+            sep = data.find(b"\x00")
+            if sep > 0 and sep + 3 <= len(data):
+                key = data[:sep].decode("latin-1", errors="replace")
+                comp_flag = data[sep + 1]
+                comp_method = data[sep + 2]
+                rest = data[sep + 3 :]
+                lang_sep = rest.find(b"\x00")
+                if lang_sep >= 0:
+                    rest2 = rest[lang_sep + 1 :]
+                    trans_sep = rest2.find(b"\x00")
+                    if trans_sep >= 0:
+                        txt_raw = rest2[trans_sep + 1 :]
+                        try:
+                            if comp_flag == 1 and comp_method == 0:
+                                txt_raw = zlib.decompress(txt_raw)
+                            out[key] = txt_raw.decode("utf-8", errors="replace")
+                        except Exception:
+                            pass
+        elif ctype == b"IEND":
+            break
+    return out
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _read_shared_strings(zf: zipfile.ZipFile) -> list[str]:
+    if "xl/sharedStrings.xml" not in zf.namelist():
+        return []
+    try:
+        root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+    except Exception:
+        return []
+    strings: list[str] = []
+    for si in root:
+        if _local_tag(si.tag) != "si":
+            continue
+        parts = [elem.text or "" for elem in si.iter() if _local_tag(elem.tag) == "t"]
+        strings.append("".join(parts))
+    return strings
+
+
+def _extract_cell_text(cell: ET.Element, shared_strings: list[str]) -> str:
+    ctype = cell.attrib.get("t", "")
+    if ctype == "inlineStr":
+        return "".join(e.text or "" for e in cell.iter() if _local_tag(e.tag) == "t")
+    val_el = next((c for c in cell if _local_tag(c.tag) == "v"), None)
+    if val_el is None or val_el.text is None:
+        return ""
+    if ctype == "s":
+        try:
+            idx = int(val_el.text)
+            if 0 <= idx < len(shared_strings):
+                return shared_strings[idx]
+        except ValueError:
+            return ""
+    return val_el.text
+
+
+def _inspect_xlsx_bytes(raw: bytes, *, source_name: str) -> dict[str, Any]:
+    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        names = set(zf.namelist())
+        core_props: dict[str, str] = {}
+        app_props: dict[str, str] = {}
+        custom_props: dict[str, str] = {}
+
+        if "docProps/core.xml" in names:
+            try:
+                root = ET.fromstring(zf.read("docProps/core.xml"))
+                for child in root:
+                    txt = (child.text or "").strip()
+                    if txt:
+                        core_props[_local_tag(child.tag)] = txt
+            except Exception:
+                pass
+
+        if "docProps/app.xml" in names:
+            try:
+                root = ET.fromstring(zf.read("docProps/app.xml"))
+                for child in root:
+                    txt = (child.text or "").strip()
+                    if txt:
+                        app_props[_local_tag(child.tag)] = txt
+            except Exception:
+                pass
+
+        if "docProps/custom.xml" in names:
+            try:
+                root = ET.fromstring(zf.read("docProps/custom.xml"))
+                for prop in root:
+                    if _local_tag(prop.tag) != "property":
+                        continue
+                    pname = prop.attrib.get("name", "").strip()
+                    if not pname:
+                        continue
+                    val_txt = ""
+                    for sub in prop:
+                        if sub.text is not None:
+                            val_txt = sub.text.strip()
+                            break
+                    custom_props[pname] = val_txt
+            except Exception:
+                pass
+
+        # Parse workbook.xml + rels to locate visible tabs vs veryHidden audit sheet
+        wb_rels: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            try:
+                r_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+                for rel in r_root:
+                    rid = rel.attrib.get("Id", "")
+                    tgt = rel.attrib.get("Target", "")
+                    if rid and tgt:
+                        norm_tgt = tgt.lstrip("/")
+                        if not norm_tgt.startswith("xl/"):
+                            norm_tgt = f"xl/{norm_tgt}"
+                        wb_rels[rid] = norm_tgt
+            except Exception:
+                pass
+
+        shared_strings = _read_shared_strings(zf)
+        visible_sheet_paths: list[tuple[str, str]] = []
+        audit_sheet_state = "missing"
+        audit_sheet_props: dict[str, str] = {}
+
+        if "xl/workbook.xml" in names:
+            try:
+                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                for sh in wb_root.iter():
+                    if _local_tag(sh.tag) != "sheet":
+                        continue
+                    sname = sh.attrib.get("name", "")
+                    sstate = sh.attrib.get("state", "visible")
+                    rid = next((v for k, v in sh.attrib.items() if k.endswith("}id") or k == "id"), "")
+                    spath = wb_rels.get(rid, "")
+                    if sname == AUDIT_SHEET_NAME:
+                        audit_sheet_state = sstate
+                        if spath and spath in names:
+                            try:
+                                a_root = ET.fromstring(zf.read(spath))
+                                for row_el in a_root.iter():
+                                    if _local_tag(row_el.tag) != "row":
+                                        continue
+                                    cells = [c for c in row_el if _local_tag(c.tag) == "c"]
+                                    if len(cells) >= 2:
+                                        k_txt = _extract_cell_text(cells[0], shared_strings).strip()
+                                        v_txt = _extract_cell_text(cells[1], shared_strings).strip()
+                                        if k_txt and k_txt != "Property":
+                                            audit_sheet_props[k_txt] = v_txt
+                            except Exception:
+                                pass
+                    elif sstate == "visible" and spath:
+                        visible_sheet_paths.append((sname, spath))
+            except Exception:
+                pass
+
+        # Inspect visible sheets for screen watermark (<picture>), print watermark (<legacyDrawingHF>), and print footers
+        sheets_with_bg_wm = 0
+        sheets_with_hf_wm = 0
+        print_footers: list[str] = []
+        for _, spath in visible_sheet_paths:
+            if spath not in names:
+                continue
+            try:
+                s_root = ET.fromstring(zf.read(spath))
+                has_pic = any(_local_tag(el.tag) == "picture" for el in s_root.iter())
+                has_hf = any(_local_tag(el.tag) == "legacyDrawingHF" for el in s_root.iter())
+                if has_pic:
+                    sheets_with_bg_wm += 1
+                if has_hf:
+                    sheets_with_hf_wm += 1
+                for el in s_root.iter():
+                    if _local_tag(el.tag) == "oddFooter" and el.text:
+                        ft = el.text.strip()
+                        if ft and ft not in print_footers:
+                            print_footers.append(ft)
+            except Exception:
+                pass
+
+        primary_props = custom_props if custom_props.get("OpenQTO_Edition") else audit_sheet_props
+        edition_status = primary_props.get("OpenQTO_Edition", "")
+        is_comm = edition_status == "COMMERCIAL_ACTIVE"
+        licensee = primary_props.get("OpenQTO_Licensee", "")
+        license_id = primary_props.get("OpenQTO_License_ID", "")
+
+        digest_valid: bool | None = None
+        if primary_props.get("OpenQTO_Provenance_Digest"):
+            expected = compute_provenance_digest(primary_props)
+            digest_valid = primary_props.get("OpenQTO_Provenance_Digest") == expected
+
+        tamper_indicators: list[str] = []
+        if custom_props and audit_sheet_props:
+            for key in ("OpenQTO_Edition", "OpenQTO_Licensee", "OpenQTO_License_ID", "OpenQTO_Provenance_Digest"):
+                if custom_props.get(key) != audit_sheet_props.get(key):
+                    tamper_indicators.append(f"Mismatch between custom.xml and {AUDIT_SHEET_NAME} on '{key}'.")
+        elif audit_sheet_props and not custom_props:
+            tamper_indicators.append("docProps/custom.xml provenance was stripped while veryHidden audit sheet remains.")
+        elif custom_props and not audit_sheet_props:
+            tamper_indicators.append(f"{AUDIT_SHEET_NAME} veryHidden sheet was removed while custom.xml remains.")
+
+        if digest_valid is False:
+            tamper_indicators.append("Provenance SHA-256 digest mismatch (metadata fields were modified after generation).")
+
+        if edition_status and not is_comm and visible_sheet_paths:
+            if sheets_with_bg_wm < len(visible_sheet_paths):
+                tamper_indicators.append(
+                    f"Free Edition screen watermark missing on {len(visible_sheet_paths) - sheets_with_bg_wm} visible sheet(s)."
+                )
+            if sheets_with_hf_wm < len(visible_sheet_paths):
+                tamper_indicators.append(
+                    f"Free Edition print watermark missing on {len(visible_sheet_paths) - sheets_with_hf_wm} visible sheet(s)."
+                )
+
+        openqto_detected = bool(
+            edition_status
+            or core_props.get("creator") == "OpenQTO"
+            or app_props.get("Application") == "OpenQTO"
+            or audit_sheet_state != "missing"
+        )
+
+        return {
+            "file": source_name,
+            "file_type": "xlsx",
+            "openqto_detected": openqto_detected,
+            "edition_status": edition_status or "UNKNOWN",
+            "is_commercial": is_comm,
+            "licensee": licensee,
+            "license_id": license_id,
+            "digest_valid": digest_valid,
+            "tamper_indicators": tamper_indicators,
+            "layers": {
+                "core_properties": core_props,
+                "app_properties": app_props,
+                "custom_properties": custom_props,
+                "audit_sheet_state": audit_sheet_state,
+                "audit_sheet_properties": audit_sheet_props,
+                "visible_sheets_count": len(visible_sheet_paths),
+                "sheets_with_background_watermark": sheets_with_bg_wm,
+                "sheets_with_print_watermark": sheets_with_hf_wm,
+                "print_footers": print_footers,
+            },
+        }
+
+
+def inspect_deliverable_provenance(path: Path) -> dict[str, Any]:
+    """Inspects embedded OpenQTO licensing and forensic provenance in any .xlsx, .png, or .zip deliverable."""
+    target = Path(path).expanduser().resolve()
+    if not target.is_file():
+        raise FileNotFoundError(f"Deliverable file not found: {target}")
+
+    suffix = target.suffix.lower()
+    raw = target.read_bytes()
+
+    if suffix == ".png":
+        meta = _read_png_text_chunks(raw)
+        edition = meta.get("OpenQTO_Edition", "")
+        openqto_detected = bool(edition or meta.get("Software", "").startswith("OpenQTO"))
+        return {
+            "file": str(target),
+            "file_type": "png",
+            "openqto_detected": openqto_detected,
+            "edition_status": edition or "UNKNOWN",
+            "is_commercial": edition == "COMMERCIAL_ACTIVE",
+            "licensee": meta.get("OpenQTO_Licensee", ""),
+            "license_id": meta.get("OpenQTO_License_ID", ""),
+            "digest_valid": None,
+            "tamper_indicators": [],
+            "layers": {
+                "png_metadata": meta,
+            },
+        }
+
+    if suffix == ".xlsx":
+        return _inspect_xlsx_bytes(raw, source_name=str(target))
+
+    if suffix == ".zip":
+        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+            zip_comment = zf.comment.decode("utf-8", errors="replace").strip() if zf.comment else ""
+            xlsx_entries = [n for n in zf.namelist() if n.lower().endswith(".xlsx")]
+            png_entries = [n for n in zf.namelist() if n.lower().endswith(".png")]
+
+            xlsx_report = (
+                _inspect_xlsx_bytes(zf.read(xlsx_entries[0]), source_name=xlsx_entries[0])
+                if xlsx_entries
+                else None
+            )
+            png_samples: list[dict[str, Any]] = []
+            png_editions: set[str] = set()
+            for pname in png_entries[:10]:
+                pmeta = _read_png_text_chunks(zf.read(pname))
+                ped = pmeta.get("OpenQTO_Edition", "")
+                if ped:
+                    png_editions.add(ped)
+                png_samples.append({
+                    "file": pname,
+                    "edition_status": ped or "UNKNOWN",
+                    "licensee": pmeta.get("OpenQTO_Licensee", ""),
+                    "license_id": pmeta.get("OpenQTO_License_ID", ""),
+                })
+
+            tamper_indicators: list[str] = []
+            if xlsx_report:
+                tamper_indicators.extend(xlsx_report.get("tamper_indicators", []))
+            if not zip_comment:
+                tamper_indicators.append("ZIP archive provenance comment is missing.")
+            if xlsx_report and png_editions and xlsx_report["edition_status"] not in png_editions:
+                tamper_indicators.append(
+                    f"Edition mismatch between workbook ({xlsx_report['edition_status']}) and proof PNGs ({sorted(png_editions)})."
+                )
+
+            edition_status = (
+                xlsx_report["edition_status"]
+                if xlsx_report
+                else (next(iter(png_editions), "UNKNOWN"))
+            )
+            is_comm = edition_status == "COMMERCIAL_ACTIVE"
+            openqto_detected = bool(
+                (xlsx_report and xlsx_report["openqto_detected"])
+                or "OpenQTO" in zip_comment
+                or bool(png_editions)
+            )
+            return {
+                "file": str(target),
+                "file_type": "zip",
+                "openqto_detected": openqto_detected,
+                "edition_status": edition_status,
+                "is_commercial": is_comm,
+                "licensee": xlsx_report["licensee"] if xlsx_report else (png_samples[0]["licensee"] if png_samples else ""),
+                "license_id": xlsx_report["license_id"] if xlsx_report else (png_samples[0]["license_id"] if png_samples else ""),
+                "digest_valid": xlsx_report["digest_valid"] if xlsx_report else None,
+                "tamper_indicators": tamper_indicators,
+                "layers": {
+                    "zip_comment": zip_comment,
+                    "workbook_report": xlsx_report,
+                    "proof_png_count": len(png_entries),
+                    "proof_png_samples": png_samples,
+                },
+            }
+
+    raise ValueError(f"Unsupported deliverable type '{suffix}'. Expected .xlsx, .png, or .zip.")
