@@ -580,6 +580,112 @@ class PairedWallResult:
     detected_thicknesses: list[float]
     pair_ratio: float
     paired_geoms: list[LineString] = field(default_factory=list)
+    bridged_dash_segments: int = 0
+    bridged_gap_length: float = 0.0
+
+
+def bridge_periodic_dashed_segments(
+    segments: list[LineString],
+    *,
+    max_gap_raw: float,
+    collinear_tol: float = 1e-3,
+) -> tuple[list[LineString], int, float]:
+    """Bridges periodic collinear dashed runs (e.g. overhead dashed double-line beams) into continuous segments.
+
+    Only bridges runs of >= 3 consecutive short dashes along the same collinear ray separated by uniform small gaps
+    (gap <= min(max_gap_raw, 1.6 * median_dash_len) and gap CV <= 0.42), preserving genuine structural openings/doorways.
+    """
+    if len(segments) < 3 or max_gap_raw <= 1e-6:
+        return segments, 0, 0.0
+
+    angle_tol = 2e-3
+    rho_tol = max(collinear_tol * 4.0, 1e-3)
+    buckets: dict[tuple[int, int], list[tuple[float, float, float, float, float, float, int]]] = defaultdict(list)
+    passthrough: list[LineString] = []
+
+    for idx, ls in enumerate(segments):
+        coords = list(ls.coords)
+        if len(coords) != 2:
+            passthrough.append(ls)
+            continue
+        p1, p2 = coords[0], coords[1]
+        dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+        slen = math.hypot(dx, dy)
+        if slen <= 1e-6:
+            continue
+        theta = math.atan2(dy, dx) % math.pi
+        if abs(theta - math.pi) < angle_tol:
+            theta = 0.0
+        ux, uy = math.cos(theta), math.sin(theta)
+        rho = -p1[0] * uy + p1[1] * ux
+        t1 = p1[0] * ux + p1[1] * uy
+        t2 = p2[0] * ux + p2[1] * uy
+        tmin, tmax = (t1, t2) if t1 <= t2 else (t2, t1)
+        buckets[(round(theta / angle_tol), round(rho / rho_tol))].append((tmin, tmax, rho, ux, uy, slen, idx))
+
+    out_segs: list[LineString] = list(passthrough)
+    bridged_count = 0
+    bridged_gap_acc = 0.0
+
+    for entries in buckets.values():
+        if len(entries) < 3:
+            for e in entries:
+                out_segs.append(segments[e[6]])
+            continue
+        entries.sort(key=lambda x: x[0])
+        # Partition into candidate dashed runs of consecutive short collinear segments separated by <= max_gap_raw
+        n_e = len(entries)
+        i = 0
+        while i < n_e:
+            run = [entries[i]]
+            j = i + 1
+            while j < n_e:
+                prev_e = run[-1]
+                cur_e = entries[j]
+                gap = cur_e[0] - prev_e[1]
+                cur_len = cur_e[5]
+                prev_len = prev_e[5]
+                # Require dash-like short segments and gap within both max_gap_raw and <= 1.65x adjacent dash lengths
+                if (
+                    0.0 <= gap <= max_gap_raw
+                    and gap <= 1.65 * max(prev_len, cur_len)
+                    and max(prev_len, cur_len) <= max_gap_raw * 4.5
+                ):
+                    run.append(cur_e)
+                    j += 1
+                else:
+                    break
+
+            did_bridge = False
+            if len(run) >= 4:
+                dlens = sorted(r[5] for r in run)
+                gaps = [max(0.0, run[k + 1][0] - run[k][1]) for k in range(len(run) - 1)]
+                pos_gaps = [g for g in gaps if g > 1e-6]
+                med_d = dlens[len(dlens) // 2]
+                if len(pos_gaps) >= 3 and med_d > 1e-6:
+                    mean_g = sum(pos_gaps) / len(pos_gaps)
+                    # Verify periodic dash-gap cadence (uniform gap spacing & uniform dash lengths, not random fragments!)
+                    var_g = sum((g - mean_g) ** 2 for g in pos_gaps) / len(pos_gaps)
+                    cv_g = math.sqrt(var_g) / max(mean_g, 1e-9)
+                    dash_ratio = dlens[-1] / max(dlens[0], 1e-9)
+                    if cv_g <= 0.42 and dash_ratio <= 3.0 and mean_g <= 1.5 * med_d:
+                        ux = run[0][3]
+                        uy = run[0][4]
+                        rho_m = sum(r[2] for r in run) / len(run)
+                        t_start = run[0][0]
+                        t_end = max(r[1] for r in run)
+                        sp = (t_start * ux - rho_m * uy, t_start * uy + rho_m * ux)
+                        ep = (t_end * ux - rho_m * uy, t_end * uy + rho_m * ux)
+                        out_segs.append(LineString([sp, ep]))
+                        bridged_count += len(run)
+                        bridged_gap_acc += sum(pos_gaps)
+                        did_bridge = True
+            if not did_bridge:
+                for r in run:
+                    out_segs.append(segments[r[6]])
+            i = j
+
+    return out_segs, bridged_count, bridged_gap_acc
 
 
 def compute_paired_wall_centerlines(
@@ -627,7 +733,7 @@ def compute_paired_wall_centerlines(
 
         # Stage A: Periodic Parallel Hatch / Decking / Stair-Tread Rejection (zero-hardcode!)
         # A periodic array of >= 5 equally-spaced parallel overlapping lines (CV < 0.25, spacing <= max_thickness)
-        # is decking planks, roof battens, linear hatching, or stair treads — NEVER double-line walls!
+        # is decking planks, roof battens, linear hatching, or stair treads - NEVER double-line walls!
         hatch_excluded: set[int] = set()
         if n >= 5:
             # Find chains along ascending rho that overlap longitudinally with their predecessor
@@ -1055,6 +1161,13 @@ def compute_paired_wall_centerlines_from_items(
     base_segs = ov.merged_segments if dedup_overlaps else [
         LineString(it.geom.coords) for it in straight_items if isinstance(it.geom, LineString)
     ]
+    # Bridge periodic collinear dashed double-line beams/walls (e.g. overhead roof beams drawn as dashed runs)
+    # without bridging genuine door/window openings (gap capped strictly to <= 0.65 * max_thickness_raw)
+    base_segs, bridged_dashes, bridged_gap_len = bridge_periodic_dashed_segments(
+        base_segs,
+        max_gap_raw=max_thickness_raw * 0.65,
+        collinear_tol=collinear_tol,
+    )
     pw_straight = compute_paired_wall_centerlines(
         base_segs,
         min_thickness_raw=min_thickness_raw,
@@ -1117,6 +1230,8 @@ def compute_paired_wall_centerlines_from_items(
         detected_thicknesses=combined_thks,
         pair_ratio=combined_ratio,
         paired_geoms=combined_paired_geoms,
+        bridged_dash_segments=bridged_dashes,
+        bridged_gap_length=bridged_gap_len,
     )
     return combined_pw, ov, base_segs + curved_chains
 

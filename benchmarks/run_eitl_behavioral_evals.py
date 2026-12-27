@@ -253,4 +253,6 @@ def run_behavioral_evals() -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    run_behavioral_evals()
+    rep = run_behavioral_evals()
+    if int(rep.get("failed", 0)) > 0:
+        raise SystemExit(1)

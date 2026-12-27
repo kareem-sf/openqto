@@ -619,7 +619,8 @@ def validate_mapping_contract(
             isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED"
             for v in top_dispositions.values()
         )
-        if has_any_mapped_top and is_cad and len(views) > 1 and not active_views and not (isinstance(region_bbox, list) and len(region_bbox) == 4):
+        audit_only_zero_mapped = bool(mapping.get("audit_only", False)) and not has_any_mapped_top
+        if not audit_only_zero_mapped and is_cad and len(views) > 1 and not active_views and not (isinstance(region_bbox, list) and len(region_bbox) == 4):
             violations.append(
                 f"Drawing contains {len(views)} views/frames in Model Space; specify active_view_ids, region_bbox, or multi-plan 'plans'."
             )
@@ -1287,18 +1288,77 @@ def _calculate_dxf(
                         thk_m = round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
 
                     measured_geoms_by_group[group_key].extend(wall_geoms)
+                    bridged_dashes_n = pw.bridged_dash_segments if use_pairing else 0
+                    bridged_gap_m = round(pw.bridged_gap_length * scope_unit_scale, 3) if use_pairing else 0.0
+
+                    # Geometric gapped-wall opening check (prevents double-deducting doors/windows on walls already
+                    # physically broken at jambs in CAD/PDF floor plans!). An opening is only deducted when continuous
+                    # measured wall geometry spans across BOTH sides of the opening tag, unless force_opening_deduction=True.
+                    force_op_ded = bool(cfg.get("force_opening_deduction", False))
+                    active_op_segs = [g for g in wall_geoms if isinstance(g, LineString) and not g.is_empty] or base_segs
+                    wall_band_raw = max((thk_m * 1.6) / scope_unit_scale, 0.38 / scope_unit_scale) if thk_m > 0 else (0.50 / scope_unit_scale)
+
+                    def _opening_bridged_by_wall(
+                        op_pt: Point,
+                        w_m: float,
+                        snap_r: float,
+                        *,
+                        _segs: list[LineString] = active_op_segs,
+                        _force: bool = force_op_ded,
+                        _band_raw: float = wall_band_raw,
+                        _unit_scale: float = scope_unit_scale,
+                    ) -> bool:
+                        if _force:
+                            return True
+                        w_raw = w_m / _unit_scale
+                        best_d = float("inf")
+                        cand_edges: list[tuple[float, float, float, float]] = []  # (dist, d_perp, t_proj, elen)
+                        for s in _segs:
+                            sd = s.distance(op_pt)
+                            if sd > snap_r:
+                                continue
+                            best_d = min(best_d, sd)
+                            coords = list(s.coords)
+                            for k in range(len(coords) - 1):
+                                a, b = coords[k], coords[k + 1]
+                                dx, dy = b[0] - a[0], b[1] - a[1]
+                                elen = math.hypot(dx, dy)
+                                if elen < 1e-6:
+                                    continue
+                                t_proj = ((op_pt.x - a[0]) * dx + (op_pt.y - a[1]) * dy) / elen
+                                d_perp = abs((op_pt.x - a[0]) * (-dy) + (op_pt.y - a[1]) * dx) / elen
+                                # Exact point-to-segment distance
+                                t_cl = max(0.0, min(elen, t_proj))
+                                ed = math.hypot(op_pt.x - (a[0] + (t_cl / elen) * dx), op_pt.y - (a[1] + (t_cl / elen) * dy))
+                                cand_edges.append((ed, d_perp, t_proj, elen))
+                        if not cand_edges or best_d > snap_r:
+                            return False
+                        # Check ONLY edges near the closest wall face (prevents a nearby perpendicular return wall
+                        # from falsely matching a tag sitting inside an open doorway gap!)
+                        near_tol = best_d * 1.30 + (0.08 / _unit_scale)
+                        for ed, d_perp, t_proj, elen in cand_edges:
+                            if ed > near_tol or d_perp > min(snap_r, _band_raw):
+                                continue
+                            margin = min(0.22 * w_raw, 0.25 * elen)
+                            if elen >= max(0.35 * w_raw, 1e-4) and margin <= t_proj <= (elen - margin):
+                                return True
+                        return False
 
                     if mode == "paired_centerline_length":
                         unit_str = "m"
                         ded_len_m = 0.0
+                        skipped_gapped_openings = 0
                         snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / scope_unit_scale
                         for op_pt, _, w_m, _, op_h in scheduled_openings:
                             if op_h in consumed_opening_handles:
                                 continue
-                            if any(s.distance(op_pt) <= snap_r_raw for s in base_segs):
+                            if any(s.distance(op_pt) <= snap_r_raw for s in active_op_segs):
                                 consumed_opening_handles.add(op_h)
-                                ded_len_m += w_m
-                                deducted_geoms_by_group[group_key].append(op_pt)
+                                if _opening_bridged_by_wall(op_pt, w_m, snap_r_raw):
+                                    ded_len_m += w_m
+                                    deducted_geoms_by_group[group_key].append(op_pt)
+                                else:
+                                    skipped_gapped_openings += 1
                         net_l = max(0.0, round(eff_len_m - ded_len_m, 4))
                         all_b = [it.geom.bounds for it in line_candidates if it.geom]
                         agg_raw_b = [
@@ -1338,10 +1398,13 @@ def _calculate_dxf(
                                         if paired_only and unpaired_cl_m > 0.01
                                         else (f", Unpaired={unpaired_cl_m:.2f} m" if unpaired_cl_m > 0.01 else "")
                                     )
+                                    + (f"; bridged {bridged_dashes_n} dashed segments (+{bridged_gap_m:.2f} m)" if bridged_dashes_n else "")
+                                    + (f"; {skipped_gapped_openings} openings skipped (wall already gapped)" if skipped_gapped_openings else "")
                                     + (f"; {border_skipped} sheet-border strokes filtered" if border_skipped else "")
                                     if use_pairing
                                     else (
                                         f"Single-line elements ({len(line_candidates)} segments)"
+                                        + (f"; {skipped_gapped_openings} openings skipped (wall already gapped)" if skipped_gapped_openings else "")
                                         + (f"; {border_skipped} sheet-border strokes filtered" if border_skipped else "")
                                     )
                                 ),
@@ -1356,12 +1419,16 @@ def _calculate_dxf(
                         snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / scope_unit_scale
                         ded_area = 0.0
                         skipped_small_openings = 0
+                        skipped_gapped_openings = 0
 
                         for op_pt, _, w_m, oh_m, op_h in scheduled_openings:
                             if op_h in consumed_opening_handles:
                                 continue
-                            if any(s.distance(op_pt) <= snap_r_raw for s in base_segs):
+                            if any(s.distance(op_pt) <= snap_r_raw for s in active_op_segs):
                                 consumed_opening_handles.add(op_h)
+                                if not _opening_bridged_by_wall(op_pt, w_m, snap_r_raw):
+                                    skipped_gapped_openings += 1
+                                    continue
                                 op_area = round(w_m * min(oh_m, h_m), 4)
                                 if op_area >= min_ded_area:
                                     ded_area += op_area
@@ -1379,6 +1446,10 @@ def _calculate_dxf(
                         note_parts = [f"MOM={mom_rules['code']} (min opening>={min_ded_area}m2)"]
                         if skipped_small_openings:
                             note_parts.append(f"{skipped_small_openings} openings < threshold not deducted")
+                        if skipped_gapped_openings:
+                            note_parts.append(f"{skipped_gapped_openings} openings skipped (wall already gapped)")
+                        if bridged_dashes_n:
+                            note_parts.append(f"bridged {bridged_dashes_n} dashed segments (+{bridged_gap_m:.2f} m)")
                         group_rows.append(
                             QTOEntityRow(
                                 row_id=f"R{row_seq:04d}",

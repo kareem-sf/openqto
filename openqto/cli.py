@@ -118,19 +118,26 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
                 ph = float(prec.get("paper_height_mm", 210.0))
                 preloaded_backdrops.append({"rgb": rgb, "extent": [x0, x0 + pw, 0.0, ph], "page_index": gpi})
     results = []
+    skipped = []
     for lyr in target_layers:
-        res = render_layer_disambiguation(
-            adapter,
-            target_layer=lyr,
-            out_dir=out_dir,
-            page_index=page_filter,
-            view_bbox=view_bbox,
-            preloaded_entities=preloaded_entities,
-            preloaded_backdrops=preloaded_backdrops,
-        )
-        results.append(res)
-    print(json.dumps({"status": "OK", "renders": results}, ensure_ascii=False, indent=2))
-    return 0
+        try:
+            res = render_layer_disambiguation(
+                adapter,
+                target_layer=lyr,
+                out_dir=out_dir,
+                page_index=page_filter,
+                view_bbox=view_bbox,
+                preloaded_entities=preloaded_entities,
+                preloaded_backdrops=preloaded_backdrops,
+            )
+            results.append(res)
+        except ValueError as exc:
+            skipped.append({"layer": lyr, "status": "SKIPPED_EMPTY", "message": str(exc)})
+    payload: dict[str, object] = {"status": "OK" if results else "ERROR", "renders": results}
+    if skipped:
+        payload["skipped"] = skipped
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if results else 1
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
