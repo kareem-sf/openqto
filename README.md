@@ -7,8 +7,8 @@
 
 <p align="center">
   <a href="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/kareem-sf/openqto?label=release&color=2563EB"></a>
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%20%2B%20Commercial-111418"></a>
+  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.5" src="assets/brand/svg/badge_release.svg"></a>
+  <a href="LICENSE"><img alt="License" src="assets/brand/svg/badge_license.svg"></a>
 </p>
 
 <p align="center">
