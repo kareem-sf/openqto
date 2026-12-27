@@ -316,7 +316,7 @@ def create_signed_license(
 class LicenseInfo:
     """Resolved runtime licensing state (offline, non-blocking)."""
 
-    status: str  # FREE_NONCOMMERCIAL_SOLO | COMMERCIAL_ACTIVE | COMMERCIAL_PERPETUAL_RENEWAL_NEEDED | INVALID
+    status: str  # FREE_NONCOMMERCIAL_SOLO, COMMERCIAL_ACTIVE, COMMERCIAL_PERPETUAL_RENEWAL_NEEDED, or INVALID
     is_commercial: bool
     licensee: str = ""
     tier: str = ""

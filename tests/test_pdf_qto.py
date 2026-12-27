@@ -1504,12 +1504,13 @@ def test_cycle3_pure_geom_compat_parity_and_zero_em_dash_hygiene() -> None:
     diff_hole = sq_a.difference(hole)
     assert abs(diff_hole.area - 12.0) < 1e-5
 
-    # 3. P0-3 Zero U+2014 em-dash hygiene across openqto/ source code & root/skill docs
+    # 3. P0-3 Zero U+2014 em-dash hygiene across openqto/, scripts/, skills/ & root docs + doc parity + SKILL.md <= 200 chars
     repo_root = Path(__file__).resolve().parents[1]
     scan_paths: list[Path] = []
     scan_paths.extend(sorted((repo_root / "openqto").rglob("*.py")))
+    scan_paths.extend(sorted((repo_root / "scripts").rglob("*.py")))
     scan_paths.extend(sorted((repo_root / "skills").rglob("*.md")))
-    for fname in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "README.md", "README.ar.md"):
+    for fname in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "README.md", "README.ar.md", "llms.txt"):
         fp = repo_root / fname
         if fp.exists():
             scan_paths.append(fp)
@@ -1519,6 +1520,14 @@ def test_cycle3_pure_geom_compat_parity_and_zero_em_dash_hygiene() -> None:
         if "\u2014" in txt:
             offenders.append(str(fp.relative_to(repo_root)))
     assert not offenders, f"Disallowed U+2014 em-dash found in: {offenders}"
+    assert (repo_root / "AGENTS.md").read_bytes() == (repo_root / "CLAUDE.md").read_bytes()
+    assert (repo_root / "AGENTS.md").read_bytes() == (repo_root / "GEMINI.md").read_bytes()
+    sk_desc = next(
+        ln.split(":", 1)[1].strip()
+        for ln in (repo_root / "skills/openqto/SKILL.md").read_text(encoding="utf-8").splitlines()
+        if ln.startswith("description:")
+    )
+    assert len(sk_desc) <= 200, f"SKILL.md description too long: {len(sk_desc)}"
 
 
 def test_cycle3_multiview_lock_vs_audit_only_and_gapped_wall_opening_guard(tmp_path: Path) -> None:
@@ -1903,6 +1912,142 @@ def test_anisotropic_drift_blocks_delegated_and_unconfirmed_eitl(tmp_path: Path)
     assert cal_ok["verified_scale_to_m"] is not None
     warn_defs = [d for d in insp_ok["defects"] if d["code"] == "PDF_ANISOTROPIC_SCALE_DRIFT"]
     assert len(warn_defs) == 1 and warn_defs[0]["metrics"]["blocked_auto_calibration"] is False
+
+
+def test_cycle4_anisotropic_multiview_isolation_calculate_clip_and_anchor_guards(tmp_path: Path) -> None:
+    """Cycle-4: multi-viewport anisotropic isolation, SCALE_BAR+drift block, region_bbox pure-Python clipping & malformed anchors."""
+    from openqto._geom_compat import Polygon, box
+    from openqto.pdf_scale import calibrate_pdf_page_scale, resolve_manual_calibration_anchors
+
+    # 1. Pure-Python _geom_compat Polygon.contains(Polygon) MUST reject partially straddling polygons for region_bbox clipping!
+    crop_b = box(0.0, 0.0, 10.0, 10.0)
+    inside_p = box(2.0, 2.0, 8.0, 8.0)
+    straddle_p = box(3.0, 3.0, 12.0, 8.0)  # centroid (7.5, 5.5) is inside crop_b, yet right edge escapes!
+    assert crop_b.contains(inside_p) is True
+    assert crop_b.contains(straddle_p) is False
+    assert abs(straddle_p.intersection(crop_b).area - 35.0) < 1e-5
+
+    # 2. Malformed calibration_anchors (None, NaN, bool, string) MUST produce clean errors without crashing
+    ms_bad, ancs_bad, errs_bad = resolve_manual_calibration_anchors(
+        [
+            {"p1_mm": [None, 10.0], "p2_mm": [50.0, 10.0], "real_length_m": 5.0},
+            {"p1_mm": [0.0, 0.0], "p2_mm": [float("nan"), 10.0], "real_length_m": 5.0},
+            {"p1_mm": [0.0, 0.0], "p2_mm": [50.0, 0.0], "real_length_m": float("inf")},
+        ]
+    )
+    assert ms_bad is None and not ancs_bad and len(errs_bad) == 3
+
+    # 3. Multi-viewport anisotropic sheet:
+    #    VP1 (left): clean 1:100 (0.100 m/mm, 4 anchors, 0% drift) + slab straddling a sub-crop box
+    #    VP2 (middle): warped +12% X-vs-Y drift (must emit viewport-scoped PDF_ANISOTROPIC_SCALE_DRIFT and stay UNVERIFIED!)
+    #    VP3 (right): 0 local anchors (unverified child on mixed-scale parent -> must NOT inherit parent scale!)
+    def _clip_vp(x0: float, y0: float, w: float, h: float, inner: str) -> str:
+        return f"q {x0 * MM_TO_PT:.2f} {y0 * MM_TO_PT:.2f} {w * MM_TO_PT:.2f} {h * MM_TO_PT:.2f} re W n\n{inner}Q\n"
+
+    vp1_in = (
+        _rect_cmd(25.0, 50.0, 80.0, 60.0, "S")
+        + _line_cmd(25.0, 118.0, 105.0, 118.0)
+        + _line_cmd(25.0, 124.0, 105.0, 124.0)
+        + _line_cmd(18.0, 50.0, 18.0, 110.0)
+        + _line_cmd(12.0, 50.0, 12.0, 110.0)
+        + _text_cmd(60.0, 119.0, "8.00 m", 4.0)
+        + _text_cmd(60.0, 125.0, "8.00 m", 4.0)
+        + _text_cmd(15.0, 78.0, "6.00 m", 4.0)
+        + _text_cmd(9.0, 78.0, "6.00 m", 4.0)
+    )
+    vp2_in = (
+        # Warped viewport: X is 90mm for 8.00 m (0.0889), Y is 60mm for 6.00 m (0.1000) -> ~11.8% drift!
+        _rect_cmd(170.0, 50.0, 90.0, 60.0, "S")
+        + _line_cmd(170.0, 118.0, 260.0, 118.0)
+        + _line_cmd(170.0, 124.0, 260.0, 124.0)
+        + _line_cmd(162.0, 50.0, 162.0, 110.0)
+        + _line_cmd(152.0, 50.0, 152.0, 110.0)
+        + _text_cmd(208.0, 119.0, "8.00 m", 4.0)
+        + _text_cmd(208.0, 125.0, "8.00 m", 4.0)
+        + _text_cmd(159.0, 78.0, "6.00 m", 3.5)
+        + _text_cmd(148.0, 78.0, "6.00 m", 3.5)
+    )
+    vp3_in = _rect_cmd(305.0, 50.0, 70.0, 50.0, "S")
+
+    stream = (
+        "q 0 0 0 RG 0.5 w\n/OC /L1 BDC\n"
+        + _clip_vp(5.0, 35.0, 120.0, 105.0, vp1_in)
+        + _clip_vp(142.0, 35.0, 130.0, 105.0, vp2_in)
+        + _clip_vp(290.0, 35.0, 110.0, 105.0, vp3_in)
+        + "EMC\nQ\n"
+    )
+    pdf_mv = _build_raw_pdf(tmp_path / "mv_aniso_iso.pdf", [{"w_mm": 420.0, "h_mm": 220.0, "ocgs": {"L1": "S-SLAB"}, "stream": stream}])
+    insp_mv = create_adapter([pdf_mv]).inspect().to_dict()
+    views = sorted(insp_mv["views"], key=lambda v: v["bbox"][0])
+    assert len(views) == 3
+    v1, v2, v3 = views[0], views[1], views[2]
+    # VP1 is cleanly verified at 0.100; VP2 is downgraded to UNVERIFIED with viewport-scoped defect; VP3 stays UNVERIFIED
+    assert v1.get("verified_scale_to_m") is not None and abs(v1["verified_scale_to_m"] - 0.100) < 0.002
+    assert v2.get("verified_scale_to_m") is None and v2["calibration_evidence"]["anisotropic_drift_pct"] > 5.0
+    assert v3.get("verified_scale_to_m") is None
+    assert any(
+        d["code"] == "PDF_ANISOTROPIC_SCALE_DRIFT"
+        and d["metrics"].get("view_id") == v2["view_id"]
+        and d["metrics"].get("blocked_auto_calibration") is True
+        for d in insp_mv["defects"]
+    )
+
+    def _mv_map(plan_entry: dict) -> dict:
+        return {
+            "inspection_id": insp_mv["inspection_id"],
+            "source_sha256": insp_mv["source_sha256"],
+            "unit_scale_to_m": 0.100,
+            "mom_standard": "POMI",
+            "approval": {"status": "APPROVED", "mode": "DELEGATED_BEST_PRACTICES", "authorized_by": "QS", "confirmation_statement": "OK"},
+            "dispositions": {lp["name"]: {"status": "EXCLUDED"} for lp in insp_mv["layers_or_classes"]},
+            "plans": [plan_entry],
+        }
+
+    slab_disp = {"S-SLAB": {"status": "MAPPED", "code": "03 30 00", "title": "Slab", "measurement_mode": "closed_polygon_area"}}
+
+    # (a) Clean VP1 succeeds in DELEGATED_BEST_PRACTICES!
+    validate_mapping_contract(insp_mv, _mv_map({"plan_id": "P1", "view_id": v1["view_id"], "unit_scale_to_m": 0.100, "dispositions": slab_disp}), [pdf_mv])
+
+    # (b) Warped VP2 blocks without calibration_anchors
+    with pytest.raises(EITLGateError) as exc_v2:
+        validate_mapping_contract(insp_mv, _mv_map({"plan_id": "P2", "view_id": v2["view_id"], "unit_scale_to_m": 0.100, "dispositions": slab_disp}), [pdf_mv])
+    assert exc_v2.value.code == "E_PDF_UNVERIFIED_SCALE"
+    assert any("PDF_ANISOTROPIC_SCALE_DRIFT" in v for v in exc_v2.value.violations)
+
+    # (c) Uncalibrated VP3 blocks under DELEGATED_BEST_PRACTICES
+    with pytest.raises(EITLGateError) as exc_v3:
+        validate_mapping_contract(insp_mv, _mv_map({"plan_id": "P3", "view_id": v3["view_id"], "unit_scale_to_m": 0.100, "dispositions": slab_disp}), [pdf_mv])
+    assert exc_v3.value.code == "E_PDF_UNVERIFIED_SCALE"
+
+    # (d) Full calculate() on warped VP2 with region_bbox clipping half of the 90x60 slab (50x60mm = 30.0 m2 at 0.100) + calibration_anchors!
+    vp2_plan = {
+        "plan_id": "P2_Cropped",
+        "view_id": v2["view_id"],
+        "region_bbox": [170.0, 50.0, 220.0, 110.0],  # strictly clips 90x60 slab to 50x60mm -> 30.0 m2!
+        "unit_scale_to_m": 0.100,
+        "calibration_anchors": [{"p1_mm": [162.0, 50.0], "p2_mm": [162.0, 110.0], "real_length_m": 6.0, "label": "Y-Axis 6.00 m"}],
+        "dispositions": slab_disp,
+    }
+    res_calc = run_calculation([pdf_mv], insp_mv, _mv_map(vp2_plan), proofs_dir=None)
+    assert len(res_calc.ledger_rows) == 1
+    assert abs(res_calc.ledger_rows[0].net_qty - 30.0) < 0.05, f"Expected clipped 30.0 m2, got {res_calc.ledger_rows[0].net_qty}"
+    # PDF_ANISOTROPIC_SCALE_DRIFT MUST be carried into quarantined_defects for Excel audit notes!
+    assert any(d.code == "PDF_ANISOTROPIC_SCALE_DRIFT" for d in res_calc.quarantined_defects)
+
+    # 4. SCALE_BAR combined with >5% orthogonal dimension drift MUST still downgrade to UNVERIFIED
+    from openqto.pdf_scale import ScaleAnchorEvidence
+
+    sb_anc = ScaleAnchorEvidence("SCALE_BAR", "X", "0-10m", 10.0, 100.0, 0.100, [10.0, 10.0], [110.0, 10.0])
+    x1 = ScaleAnchorEvidence("DIM_PAIR_H", "X", "10.00 m", 10.0, 110.0, 10.0 / 110.0, [20.0, 80.0], [130.0, 80.0])
+    x2 = ScaleAnchorEvidence("DIM_PAIR_H", "X", "10.00 m", 10.0, 110.0, 10.0 / 110.0, [20.0, 90.0], [130.0, 90.0])
+    y1 = ScaleAnchorEvidence("DIM_PAIR_V", "Y", "8.00 m", 8.0, 80.0, 0.100, [15.0, 20.0], [15.0, 100.0])
+    y2 = ScaleAnchorEvidence("DIM_PAIR_V", "Y", "8.00 m", 8.0, 80.0, 0.100, [10.0, 20.0], [10.0, 100.0])
+    cal_sb = calibrate_pdf_page_scale(1, [], [], extra_anchors=[sb_anc, x1, x2, y1, y2])
+    assert cal_sb.anisotropic_drift_pct > 5.0
+    assert cal_sb.verification_method == "UNVERIFIED" and cal_sb.verified_scale_to_m is None
+
+    # Sanity check unused Polygon import stays exercised
+    assert Polygon([(0, 0), (1, 0), (1, 1), (0, 1)]).area == 1.0
 
 
 

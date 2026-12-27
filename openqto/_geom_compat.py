@@ -745,8 +745,46 @@ if not HAS_SHAPELY:
                 if not _point_in_ring(other.x, other.y, self.exterior.coords[:-1]):
                     return False
                 return all(not _point_in_ring(other.x, other.y, h.coords[:-1]) for h in self.interiors)
+            sb = self.bounds
+            ob = other.bounds
+            if ob[0] < sb[0] - _EPS or ob[1] < sb[1] - _EPS or ob[2] > sb[2] + _EPS or ob[3] > sb[3] + _EPS:
+                return False
+            if isinstance(other, LineString):
+                ext_ls = LineString(self.exterior.coords)
+                for px, py in other.coords:
+                    pt = Point(px, py)
+                    if not (self.contains(pt) or ext_ls.distance(pt) <= _EPS):
+                        return False
+                # Verify segment midpoints lie inside (rejects chords crossing concavities or holes)
+                coords = other.coords
+                for k in range(len(coords) - 1):
+                    mp = Point(0.5 * (coords[k][0] + coords[k + 1][0]), 0.5 * (coords[k][1] + coords[k + 1][1]))
+                    if not (self.contains(mp) or ext_ls.distance(mp) <= _EPS):
+                        return False
+                return not any(
+                    LineString(h.coords).intersects(other) and not self.contains(other.interpolate(0.5, normalized=True))
+                    for h in self.interiors
+                )
             if isinstance(other, Polygon):
-                return self.contains(other.representative_point())
+                if not self.contains(other.representative_point()):
+                    return False
+                ext_ls = LineString(self.exterior.coords)
+                o_pts = other.exterior.coords[:-1]
+                for px, py in o_pts:
+                    pt = Point(px, py)
+                    if not (self.contains(pt) or ext_ls.distance(pt) <= _EPS):
+                        return False
+                # Ensure no exterior chord of other escapes a concavity or enters an interior hole of self
+                n_o = len(o_pts)
+                for k in range(n_o):
+                    p0, p1 = o_pts[k], o_pts[(k + 1) % n_o]
+                    mp = Point(0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1]))
+                    if not (self.contains(mp) or ext_ls.distance(mp) <= _EPS):
+                        return False
+                for h in self.interiors:
+                    if h.coords and other.contains(Point(h.coords[0][0], h.coords[0][1])):
+                        return False
+                return True
             return False
 
         def distance(self, other: BaseGeometry) -> float:

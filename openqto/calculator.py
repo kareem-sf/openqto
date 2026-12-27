@@ -469,10 +469,16 @@ def validate_mapping_contract(
                 )
             # Prefer viewport-level calibration_evidence on multi-viewport pages, falling back to page-level calibration
             v_cal = v.get("calibration_evidence") or {}
-            pcal = v_cal if (len(views) > 1 and v_cal.get("verification_method")) else (prec.get("calibration") or {})
+            parent_cal = prec.get("calibration") or {}
+            pcal = v_cal if (len(views) > 1 and v_cal.get("verification_method")) else parent_cal
             v_method = str(pcal.get("verification_method") or "UNVERIFIED")
             ver_s = pcal.get("verified_scale_to_m")
             aniso_drift = float(pcal.get("anisotropic_drift_pct") or 0.0)
+            parent_aniso = float(parent_cal.get("anisotropic_drift_pct") or 0.0)
+            # If an unverified child viewport sits on a severely drifted parent page, propagate the parent's
+            # anisotropic drift diagnosis so Check 8 blocks with consistent remediation (clean verified siblings stay isolated!).
+            if v_method == "UNVERIFIED" and aniso_drift <= ANISOTROPIC_DRIFT_BLOCK_PCT and parent_aniso > ANISOTROPIC_DRIFT_BLOCK_PCT:
+                aniso_drift = parent_aniso
 
             if aniso_drift > ANISOTROPIC_DRIFT_BLOCK_PCT:
                 if manual_scale is None and (
@@ -878,6 +884,7 @@ def _calculate_dxf(
         if isinstance(raw_def, dict) and raw_def.get("code") in (
             "DWG_CONVERSION_ENTITY_LOSS",
             "PDF_SCALE_MISMATCH",
+            "PDF_ANISOTROPIC_SCALE_DRIFT",
             "PDF_RASTER_PAGE",
             "PDF_OUTLINED_TEXT_DETECTED",
         ):
