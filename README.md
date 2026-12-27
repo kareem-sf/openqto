@@ -29,7 +29,7 @@
 - **ChatGPT, Claude, or Gemini:** Download [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`16 MB`, offline CAD + PDF + BIM bundle), upload once in **Skills** (or attach directly in chat), drop any `.dwg`, `.dxf`, `.pdf`, or `.ifc`, and write `Take off this drawing`.
 - **Cursor, Claude Code, Codex, Antigravity, or Gemini CLI:** Paste once (no `git` or PyPI needed):
   ```text
-  Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md, then take off my attached drawing.
+  Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md.
   ```
 - **Live showcase, verified proofs & licensing:** [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto)
 
