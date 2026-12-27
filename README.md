@@ -17,35 +17,32 @@
 
 > **AI chat models guess drawing quantities. OpenQTO measures real `DWG`, `DXF`, `PDF`, and `IFC` geometry deterministically inside ChatGPT, Claude, or Gemini, 100% offline.**
 
-<!-- DEMO_SLOT: 20s looping v0.0.5 deterministic PDF take-off demo GIF -->
+<!-- DEMO_SLOT: replace with zero-CLI ChatGPT/Claude prompt v0.0.5 demo GIF when ready -->
 <p align="center">
   <a href="https://kareemsafwat.com/openqto">
-    <img src="assets/demo/openqto_v005_demo.gif" alt="OpenQTO v0.0.5 20-second deterministic PDF visual proof overlay and live-formula Excel demo" width="100%">
+    <img src="assets/demo/openqto_v005_preview.png" alt="OpenQTO v0.0.5 deterministic PDF visual proof overlay and live-formula Excel output" width="100%">
   </a>
 </p>
 
-### Start in 10 Seconds
+### Start in 10 Seconds (Zero Code: ChatGPT, Claude, or Gemini)
 
-- **ChatGPT, Claude, or Gemini:** Download [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`16 MB`, offline CAD + PDF + BIM bundle), upload once in **Skills** (or attach directly in chat), drop any `.dwg`, `.dxf`, `.pdf`, or `.ifc`, and write `Take off this drawing`.
-- **Cursor, Claude Code, Codex, Antigravity, or Gemini CLI:** Paste once (no `git` or PyPI needed):
-  ```text
-  Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md.
-  ```
-- **Live showcase, verified proofs & licensing:** [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto)
+1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (`16 MB`, complete offline CAD, PDF & BIM bundle; do not unzip).
+2. **Upload once** in **ChatGPT, Claude, or Gemini** (under **Skills**, or attach directly in chat / Project files).
+3. **Drop any `.dwg`, `.dxf`, `.pdf`, or `.ifc` drawing and write:** `Take off this drawing`
+
+**Live showcase, verified visual proofs & licensing:** [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto)
 
 ### What It Does (Zero AI Guessing)
 
-- **Native PDF Take-Off (`v0.0.5`):** Measures vector OCG layers, flattened layerless PDFs, multi-page mixed-scale packets, and skewed/red-stamped scanned blueprints while automatically blocking `94.5%` Fit-to-Page shrinks and `>5%` anisotropic scale drift (`0.0%` silent hallucinations across 48 benchmark PDFs).
-- **Offline AutoCAD & 3D BIM (`DWG` / `DXF` / `IFC`):** Converts binary `.dwg` (`R14` to `2026`) and reads 3D `IFC2x3`/`IFC4`/`IFC4.3` locally with zero cloud uploads, zero telemetry, and automatic opening deductions (`POMI` / `NRM2` / `CESMM4`).
-- **Audit-Ready Excel + Visual Proofs (`QTO_Package.zip`):** Generates clean multi-tab workbooks with live `=ROUND`, `=SUBTOTAL`, and `=SUMIFS` formulas (`0` LibreOffice formula errors), clickable per-item proof overlays, and SHA-256 tamper-evident provenance.
+- **Native PDF Take-Off (`v0.0.5`):** Measures layered vector CAD exports, flattened layerless PDFs, multi-page mixed-scale tender packets, and skewed/red-stamped scanned blueprints while automatically blocking `94.5%` Fit-to-Page print shrinks and `>5%` X/Y scale distortion (`0.0%` silent hallucinations across 48 benchmark PDFs).
+- **Offline AutoCAD & 3D BIM (`DWG` / `DXF` / `IFC`):** Reads binary `.dwg` (`R14` to `2026`), `.dxf`, and 3D Revit/OpenBIM `.ifc` files locally inside your AI chat with zero cloud uploads, zero telemetry, and automatic opening deductions (`POMI` / `NRM2` / `CESMM4`).
+- **Audit-Ready Excel + Visual Proofs (`QTO_Package.zip`):** Delivers clean multi-tab workbooks with live `=ROUND`, `=SUBTOTAL`, and `=SUMIFS` formulas (`0` LibreOffice formula errors), clickable per-item proof overlays, and a built-in tamper-evident audit trail.
 
 ---
 
-## 1-Minute Setup by AI Platform
+## 1-Minute Setup (ChatGPT, Claude, or Gemini)
 
-### Option 1: ChatGPT, Claude, or Gemini (Web & Desktop Apps)
-
-Consumer chat apps run Python inside an offline sandbox. Upload the self-contained **`openqto-skill.zip`** (`~16 MB`, bundling `openqto`, `ezdxf`, `pypdf`, native Linux `pycadkit` & `pypdfium2`, and `cadkit-wasm`) **once**:
+ChatGPT, Claude, and Gemini run everything privately inside their built-in offline workspace. Upload the self-contained **`openqto-skill.zip`** (`~16 MB`, complete offline AutoCAD, PDF, and BIM bundle) **once**:
 
 1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (do not unzip it).
 2. **Upload it once** in your AI app:
@@ -62,13 +59,24 @@ Consumer chat apps run Python inside an offline sandbox. Upload the self-contain
    Take off my attached .dwg using OpenQTO (it converts .dwg offline automatically; run the openqto skill, unzip attached openqto-skill.zip, or use https://github.com/kareem-sf/openqto).
    ```
 
-### Option 2: Cursor, Antigravity, Claude Code, Codex, or Gemini CLI
+<details>
+<summary>For developers & CLI users (Cursor, Claude Code, Codex, Python)</summary>
 
-Local coding agents install directly from GitHub with one prompt (no manual download needed):
+- **Cursor, Antigravity, Claude Code, Codex, or Gemini CLI (one prompt, no `git` or PyPI needed):**
+  ```text
+  Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md instructions so it is ready for my drawings.
+  ```
+  Local installs include full 3D BRep mesh calculation (`ifcopenshell`), local `.dwg` conversion (`pycadkit` / ODA), and full scanned-blueprint CV + OCR calibration locks.
+- **Machine-readable index & skill docs:** [`llms.txt`](llms.txt), [`skills/openqto/SKILL.md`](skills/openqto/SKILL.md), and [`skills/openqto/references/mapping_and_sheetspec.md`](skills/openqto/references/mapping_and_sheetspec.md)
+- **Direct Python install (no `git`, no PyPI):**
+  - Full (CAD + PDF/CV/OCR + 3D BIM): `python -m pip install "openqto[all] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
+  - CAD + PDF/CV: `python -m pip install "openqto[pdf] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
+  - Core (CAD + pure-Python vector PDF + lightweight IFC): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
+- **Check or install updates directly from GitHub:** `openqto update` (`openqto update --check` to inspect release status only; `OPENQTO_NO_UPDATE_CHECK=1` disables passive weekly checks), or write `Update OpenQTO to the latest version` inside your local coding agent.
+- **Activate, check, or inspect an offline Commercial License:** `openqto license activate openqto-license.json`, `openqto license status`, and `openqto license inspect <file>`
+- **Build offline skill archive locally:** `python scripts/build_skill_zip.py` (pass `--license path/to/openqto-license.json` to build a pre-activated commercial archive)
 
-```text
-Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md instructions so it is ready for my drawings.
-```
+</details>
 
 ---
 
@@ -76,10 +84,9 @@ Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md inst
 
 | Platform | Setup & Plan Notes | `.dxf` / `.dwg` | `.pdf` (Vector, Hybrid & Scanned) | `.ifc` (Revit / BIM) |
 |---|---|---|---|---|
-| **Claude** (Web & Desktop) | Upload `openqto-skill.zip` once *(works end-to-end on **Free**, Pro, Max & Team)* | Full offline engine + automatic `pycadkit` / `cadkit-wasm` DWG conversion | Full vector OCG, style-clustered, multi-page & PDFium offline engine | Full counts, dimensions & `Qto_*` *(enable `Export base quantities` in Revit for 3D volumes)* |
-| **ChatGPT** (Web & Desktop) | Upload `openqto-skill.zip` once *(**Plus / Pro / Team** recommended; Free may hit daily analysis limit)* | Full offline engine + automatic `pycadkit` / `cadkit-wasm` DWG conversion | Full vector OCG, style-clustered, multi-page & PDFium offline engine | Full counts, dimensions & `Qto_*` |
-| **Gemini** (Web & Apps) | Upload `openqto-skill.zip` once | Full offline engine + native Python `pycadkit` DWG conversion | Full vector OCG, style-clustered, multi-page & PDFium offline engine | Full counts, dimensions & `Qto_*` |
-| **Cursor / Antigravity / Claude Code / Codex / Gemini CLI** | One prompt (no `git` or PyPI needed) | Full local engine + `pycadkit` / ODA DWG conversion | Full vector, hybrid, scanned blueprint CV + OCR + calibration lock | Full 3D BRep mesh (`ifcopenshell`) + lightweight fallback |
+| **Claude** (Web & Desktop) | Upload `openqto-skill.zip` once *(works end-to-end on **Free**, Pro, Max & Team)* | Full offline engine + automatic `.dwg` conversion | Vector layers, flattened, multi-page & scanned blueprints offline | Full counts, dimensions & `Qto_*` *(enable `Export base quantities` in Revit for 3D volumes)* |
+| **ChatGPT** (Web & Desktop) | Upload `openqto-skill.zip` once *(**Plus / Pro / Team** recommended; Free may hit daily analysis limit)* | Full offline engine + automatic `.dwg` conversion | Vector layers, flattened, multi-page & scanned blueprints offline | Full counts, dimensions & `Qto_*` |
+| **Gemini** (Web & Apps) | Upload `openqto-skill.zip` once | Full offline engine + automatic `.dwg` conversion | Vector layers, flattened, multi-page & scanned blueprints offline | Full counts, dimensions & `Qto_*` |
 
 ---
 
@@ -93,31 +100,15 @@ Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md inst
 
 ## Built-In Engineering Safeguards
 
-- **Visual Layer Disambiguation:** Mystery CAD layers (`Layer1`, `0`) and flattened PDF stroke styles render in high-contrast red so you confirm what they represent before any quantity is calculated.
-- **Scale-Trap & Quarantine Locks:** Independently verifies scale against printed dimension strings and graphic scale bars, blocking CAD `DIMLFAC` traps, PDF paper-reduction shrinks (`A1 -> A3`, `94.5%` Fit-to-Page `PDF_SCALE_MISMATCH`), `>5%` anisotropic X-vs-Y drift (`PDF_ANISOTROPIC_SCALE_DRIFT`), Not-To-Scale details, and blurry/occluded scans until calibrated with two-point anchors.
-- **Drafting & Geometry Integrity:** Handles double-line walls without double-counting, prevents gapped-wall opening double-deduction, bridges periodic dashed overhead beams, collapses 4-line cavity walls, deduplicates overlapping collinear lines, clips real PDF viewports (`W`/`W*`), normalizes reversed Arabic CAD/PDF text, and audits pre/post `.dwg` conversion entity loss (`DWG_CONVERSION_ENTITY_LOSS`).
-- **Tufte/Few Adaptive Excel Output (`QTO_Package.zip`):** Single sheet for single-plan drawings or unified multi-tab workbook (`Summary` with editable blue Floor Multipliers + bottom-up per-floor tabs), live `=ROUND`/`=SUBTOTAL`/`=SUMIFS` formulas, pure physical quantities (`m`, `m²`, `m³`, `No.`), clickable relative `proofs/...` hyperlinks, and embedded SHA-256 provenance.
+- **Visual Layer Disambiguation:** Mystery CAD layers (`Layer1`, `0`) and flattened PDF line groups render in high-contrast red so you confirm what they represent before any quantity is calculated.
+- **Scale-Trap & Quarantine Locks:** Independently verifies drawing scale against printed dimension strings and graphic scale bars, blocking AutoCAD `DIMLFAC` traps, PDF paper-reduction print shrinks (`A1 -> A3`, `94.5%` Fit-to-Page), `>5%` X-vs-Y scale distortion, Not-To-Scale details, and blurry/occluded scans until calibrated with two-point anchors.
+- **Drafting & Geometry Integrity:** Handles double-line walls without double-counting, prevents gapped-wall opening double-deduction, bridges dashed overhead beams, collapses 4-line cavity walls, deduplicates overlapping lines, clips real PDF viewports, normalizes reversed Arabic CAD/PDF text, and audits pre/post `.dwg` conversion for any dropped elements.
+- **Tufte/Few Adaptive Excel Output (`QTO_Package.zip`):** Single sheet for single-plan drawings or unified multi-tab workbook (`Summary` with editable blue Floor Multipliers + bottom-up per-floor tabs), live `=ROUND`/`=SUBTOTAL`/`=SUMIFS` formulas, pure physical quantities (`m`, `m²`, `m³`, `No.`), clickable relative `proofs/...` hyperlinks, and embedded tamper-evident provenance.
 
 ## Staying Up to Date
 
 - **Release Notifications:** Click **Watch → Custom → Releases** at the top of [github.com/kareem-sf/openqto](https://github.com/kareem-sf/openqto).
 - **ChatGPT, Claude, or Gemini:** Download the latest [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) and replace the old skill in your **Skills** tab (or Project files).
-- **Cursor, Antigravity, Claude Code, Codex, or Gemini CLI:** Local agents check GitHub Releases once a week (zero telemetry, offline-safe) - or simply write `Update OpenQTO to the latest version`.
-
-<details>
-<summary>For AI Assistants & Maintainers</summary>
-
-- **Machine-readable index:** [`llms.txt`](llms.txt)
-- **Skill instructions & schema:** [`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) and [`skills/openqto/references/mapping_and_sheetspec.md`](skills/openqto/references/mapping_and_sheetspec.md)
-- **Direct Python install (no `git`, no PyPI):**
-  - Full (CAD + PDF/CV/OCR + 3D BIM): `python -m pip install "openqto[all] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
-  - CAD + PDF/CV: `python -m pip install "openqto[pdf] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
-  - Core (CAD + pure-Python vector PDF + lightweight IFC): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
-- **Check or install updates directly from GitHub:** `openqto update` (`openqto update --check` to inspect release status only; `OPENQTO_NO_UPDATE_CHECK=1` disables passive weekly checks)
-- **Activate, check, or inspect an offline Commercial License:** `openqto license activate openqto-license.json`, `openqto license status`, and `openqto license inspect <file>`
-- **Build offline skill archive locally:** `python scripts/build_skill_zip.py` (pass `--license path/to/openqto-license.json` to build a pre-activated commercial archive)
-
-</details>
 
 ## License & Commercial Use
 
