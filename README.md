@@ -1,6 +1,6 @@
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/logo_horizontal_color_dark.svg"><img alt="OpenQTO" src="assets/brand/svg/logo_horizontal_color.svg" width="420"></picture></p>
 
-# OpenQTO (`v0.0.4`)
+# OpenQTO (`v0.0.5`)
 
 **English** - **[العربية](README.ar.md)**
 
