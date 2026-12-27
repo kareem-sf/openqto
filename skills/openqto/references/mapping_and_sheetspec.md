@@ -129,6 +129,28 @@ When a CAD drawing contains multiple floor plans or views in Model Space (detect
 - **Floor Multiplier**: Set `floor_multiplier` (`1` by default, or the confirmed count of typical floors). On Tab 1 (`Summary` / `ملخص_الحصر`), OpenQTO writes live cross-sheet links (`='03_الدور_المتكرر'!H5`), an editable Floors column, `=ROUND(PerFloor*Floors,3)` totals, and a `=SUMIFS` consolidated building rollup.
 - **Clean Delivery Folder**: Always target ONE clean folder `QTO_<DrawingName>/` (`--out-dir QTO_<DrawingName>`) containing strictly `QTO_Takeoff.xlsx`, `QTO_Package.zip`, and `proofs/` (with ordered per-plan subfolders `proofs/01_Foundations/`, `proofs/02_Ground_Floor/`, ... for multi-plan runs, or flat `proofs/` for single-plan runs). Place intermediate `inspection.json`, `mapping.json`, `cache/`, and `previews/` inside `QTO_<DrawingName>/.openqto_work/`.
 
+## 2B. PDF Scale Calibration, Mixed-Scale Packets & Quarantine Fields
+
+PDF drawings use upright paper millimeters (`paper_mm`) as their internal coordinate basis, so scale `1:100` corresponds to `unit_scale_to_m: 0.100`, `1:50` to `0.050`, `1:200` to `0.200`, and Imperial `1/4" = 1'-0"` (`1:48`) to `0.048`.
+
+- **Per-Plan Mixed Scales**: Inside `plans[]`, each plan/viewport may specify its own `unit_scale_to_m` (for example, `0.050` for a `1:50` foundation sheet and `0.100` for a `1:100` floor plan in the same packet or same page).
+- **Multi-PDF Packets (`PDF_PACKET`)**: Pass multiple PDFs together to `inspect`, `validate`, and `calculate` (for example, architectural floor plans plus a separate door/window schedule PDF).
+- **Scale Mismatch Acknowledgment**: When `inspect` flags `PDF_SCALE_MISMATCH` (such as an A1 `1:100` sheet reduced to A3 = true `1:200`), set `unit_scale_to_m` to the verified scale and include `"acknowledge_scale_mismatch": true` (or `"scale_evidence_ref"` from `inspection.intelligence.pdf_calibration.verified_evidence_refs`).
+- **Manual Two-Point Engineer Calibration (`calibration_anchors`)**: For uncalibrated scans or vector PDFs lacking a scale bar or readable dimensions, add `calibration_anchors` at top-level or inside a `plans[]` entry after the engineer confirms one known bay/wall length:
+
+```json
+"calibration_anchors": [
+  {
+    "p1_mm": [45.0, 62.0],
+    "p2_mm": [165.0, 62.0],
+    "real_length_m": 12.0,
+    "label": "Grid A-C Bay (12.00 m)"
+  }
+]
+```
+
+- **Hard Quarantine & NTS Locks**: Views marked `is_nts: true` (`E_PDF_NTS_BLOCKED`) and low-DPI/occluded scans (`E_PDF_RASTER_QUARANTINED`) cannot be mapped for scaled geometric takeoffs; mark them `EXCLUDED` or `DEFERRED`.
+
 ## 3. AI-Authored `sheet_spec.json` (`DynamicSheetSpec`)
 
 Available field keys in `AVAILABLE_FIELD_META`:

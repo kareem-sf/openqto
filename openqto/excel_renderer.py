@@ -130,6 +130,12 @@ def _format_audit_note_clean(qd: DefectItem, *, is_rtl: bool) -> str:
         m_open = re.search(r"Open polyline\s+(#\S+)\s+on\s+'([^']+)'", msg)
         if code == "QUARANTINED_OPEN_POLYLINE" and m_open:
             return f"تم استبعاد مضلع مفتوح ({m_open.group(1)}) في طبقة {m_open.group(2)} لعدم إغلاق حدوده."
+        if code == "PDF_SCALE_MISMATCH":
+            return "تم اكتشاف اختلاف بين مقياس الرسم المكتوب والمقياس الفعلي على الورقة، وتمت المعايرة على الأبعاد الحقيقية."
+        if code == "PDF_RASTER_PAGE":
+            return "تم حصر لوحة ممسوحة ضوئياً بعد تصحيح الميل والمعايرة على مقياس الرسم مع هامش دقة محدد."
+        if code == "PDF_OUTLINED_TEXT_DETECTED":
+            return "اللوحة تحتوي على نصوص محوّلة إلى خطوط متجهة وتمت قراءتها تلقائياً."
     return msg
 
 
@@ -140,6 +146,9 @@ def _unit_label_from_scale(scale: float, *, is_rtl: bool) -> str:
         return "الملليمتر (محوّل إلى متر)" if is_rtl else "Millimeters (converted to m)"
     if abs(scale - 0.01) < 1e-6:
         return "السنتيمتر (محوّل إلى متر)" if is_rtl else "Centimeters (converted to m)"
+    if 0.015 <= scale <= 1.0:
+        den = round(scale * 1000.0)
+        return f"لوحة PDF بمقياس معاير 1:{den}" if is_rtl else f"Calibrated PDF Scale 1:{den}"
     return f"معامل التحويل إلى متر: {scale:g}" if is_rtl else f"Scale to m: {scale:g}"
 
 

@@ -4,7 +4,7 @@
 
 **English** - **[العربية](README.ar.md)**
 
-**OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate, 100% deterministic **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)** and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, Cursor, Antigravity, Claude Code, or Codex** using plain engineering prompts.
+**OpenQTO** lets any Quantity Surveyor, Technical Office, Civil, Architectural, or MEP Engineer run accurate, 100% deterministic **Quantity Take-Off (QTO)** on **AutoCAD (`DWG` / `DXF`)**, **PDF construction drawings (Vector, Hybrid & Scanned Blueprints)**, and **Revit / BIM (`IFC`)** files inside **ChatGPT, Claude, Gemini, Cursor, Antigravity, Claude Code, or Codex** using plain engineering prompts.
 
 No coding. No cloud servers. No complex setup. No expensive QTO software licenses. Your drawings stay 100% private.
 
@@ -14,15 +14,15 @@ No coding. No cloud servers. No complex setup. No expensive QTO software license
 
 ### Option 1: ChatGPT, Claude, or Gemini (Web & Desktop Apps)
 
-Consumer chat apps run Python inside an offline sandbox (they cannot install packages from the internet via chat prompts). Instead, upload the self-contained **`openqto-skill.zip`** (~8 MB, includes the CAD/BIM engine plus native Python `pycadkit` & `cadkit-wasm` automatic offline DWG converters) **once**:
+Consumer chat apps run Python inside an offline sandbox (they cannot install packages from the internet via chat prompts). Instead, upload the self-contained **`openqto-skill.zip`** (~16 MB, includes the CAD/PDF/BIM engine plus native Python `pycadkit`, `pypdf`, `pypdfium2`, & `cadkit-wasm` automatic offline DWG/PDF processors) **once**:
 
 1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (do not unzip it).
 2. **Upload it once** in your AI app:
    - **ChatGPT (Web / Desktop, Plus, Pro, Team, or Enterprise recommended):** Sidebar -> **Plugins** -> **Skills** tab -> **Add** -> **Upload from your computer** -> select `openqto-skill.zip`. *(Note: The **ChatGPT Free plan** may stop mid-run with `"I can't do more advanced data analysis right now"` due to OpenAI's daily Code Interpreter analysis quota.)*
    - **Claude (Web / Desktop, all plans including Free):** Make sure **Settings -> Capabilities -> Code execution** is ON -> **Customize** -> **Skills** -> **+** -> **Upload a skill** -> select `openqto-skill.zip`. *(Verified completing the full take-off and delivering `QTO_Package.zip` on the **Claude Free plan**.)*
    - **Gemini (Web / Enterprise):** **Skills** -> **+** -> **Upload skill** -> select `openqto-skill.zip`.
-   - *(No Skills tab yet? Simply attach `openqto-skill.zip` directly in your chat message, or as a **ChatGPT / Claude Project File**, alongside your `.dwg`/`.dxf`/`.ifc` drawing and paste the one-shot prompt below.)*
-3. **Start taking off with plain prompts:** Attach any **`.dwg`**, **`.dxf`**, or **`.ifc`** drawing and write:
+   - *(No Skills tab yet? Simply attach `openqto-skill.zip` directly in your chat message, or as a **ChatGPT / Claude Project File**, alongside your `.dwg`/`.dxf`/`.pdf`/`.ifc` drawing and paste the one-shot prompt below.)*
+3. **Start taking off with plain prompts:** Attach any **`.dwg`**, **`.dxf`**, **`.pdf`**, or **`.ifc`** drawing and write:
    ```text
    Take off this drawing
    ```
@@ -41,18 +41,18 @@ These AI assistants have built-in local tool execution, so no manual downloads a
 Set up OpenQTO from https://github.com/kareem-sf/openqto using its SKILL.md instructions so it is ready for my drawings.
 ```
 
-From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask for your take-off in plain words.
+From then on, attach or reference any `.dwg`, `.dxf`, `.pdf`, or `.ifc` drawing and ask for your take-off in plain words.
 
 ---
 
 ## Platform & Format Matrix
 
-| Platform | Setup & Plan Notes | `.dxf` | `.dwg` | `.ifc` (Revit / BIM) |
+| Platform | Setup & Plan Notes | `.dxf` / `.dwg` | `.pdf` (Vector, Hybrid & Scanned) | `.ifc` (Revit / BIM) |
 |---|---|---|---|---|
-| **Claude** (Web & Desktop) | Upload `openqto-skill.zip` once *(works end-to-end on **Free**, Pro, Max & Team)* | Full offline engine | Automatic (`pycadkit` + `cadkit-wasm` built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` *(tip: enable `Export base quantities` in Revit for 3D volumes)* |
-| **ChatGPT** (Web & Desktop) | Upload `openqto-skill.zip` once *(**Plus / Pro / Team** recommended; Free plan may hit daily data-analysis limit mid-run)* | Full offline engine | Automatic (`pycadkit` + `cadkit-wasm` built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` |
-| **Gemini** (Web & Apps) | Upload `openqto-skill.zip` once | Full offline engine | Automatic (`pycadkit` native Python built-in + entity-loss audit) | Full counts, dimensions & `Qto_*` |
-| **Cursor / Antigravity / Claude Code / Codex / Gemini CLI** | One prompt (no `git` or PyPI needed) | Full local engine | Automatic (`pycadkit` / ODA built-in + entity-loss audit) | Full 3D BRep mesh (`ifcopenshell`) + lightweight fallback |
+| **Claude** (Web & Desktop) | Upload `openqto-skill.zip` once *(works end-to-end on **Free**, Pro, Max & Team)* | Full offline engine + automatic `pycadkit` / `cadkit-wasm` DWG conversion | Full vector OCG, style-clustered, multi-page & PDFium offline engine | Full counts, dimensions & `Qto_*` *(tip: enable `Export base quantities` in Revit for 3D volumes)* |
+| **ChatGPT** (Web & Desktop) | Upload `openqto-skill.zip` once *(**Plus / Pro / Team** recommended; Free plan may hit daily data-analysis limit mid-run)* | Full offline engine + automatic `pycadkit` / `cadkit-wasm` DWG conversion | Full vector OCG, style-clustered, multi-page & PDFium offline engine | Full counts, dimensions & `Qto_*` |
+| **Gemini** (Web & Apps) | Upload `openqto-skill.zip` once | Full offline engine + native Python `pycadkit` DWG conversion | Full vector OCG, style-clustered, multi-page & PDFium offline engine | Full counts, dimensions & `Qto_*` |
+| **Cursor / Antigravity / Claude Code / Codex / Gemini CLI** | One prompt (no `git` or PyPI needed) | Full local engine + `pycadkit` / ODA DWG conversion | Full vector, hybrid, scanned blueprint CV + OCR + calibration lock | Full 3D BRep mesh (`ifcopenshell`) + lightweight fallback |
 
 ---
 
@@ -84,7 +84,7 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
   - Adapts automatically: single sheet for single-plan drawings, or unified multi-tab workbook with Tab 1 `Summary` (editable blue Floor Multiplier column + live cross-sheet links) and bottom-up per-floor tabs (ordered Structural -> Architectural -> MEP).
   - Pure physical QTO (`m`, `m²`, `m³`, `No.`), free of commercial BOQ pricing clutter or unrequested waste percentages.
   - Delivered cleanly inside `QTO_<DrawingName>/` as `QTO_Takeoff.xlsx`, `QTO_Package.zip`, and `proofs/` (flat or ordered per-plan subfolders with working relative hyperlinks), while internal scratch/cache files stay tucked inside `.openqto_work/`.
-- **Built-In Drafting & Conversion Safeguards:** Automatically handles double-line walls without counting twice, full-perimeter wall & healed-polygon visual proofs, curved arches, dynamic blocks, 3D BIM door/window void deductions, scale (`DIMLFAC`) traps, duplicate overlapping lines, corrupted Arabic AutoCAD text, and pre/post `.dwg` conversion entity-loss auditing (`DWG_CONVERSION_ENTITY_LOSS` - reporting any unsupported DWG objects such as `3DSOLID`, `REGION`, `ACAD_TABLE`, `MULTILEADER`, `MLINE`, or `WIPEOUT` in one plain line so nothing is ever dropped silently).
+- **Built-In Drafting, PDF Scale & Conversion Safeguards:** Automatically handles double-line walls without counting twice, full-perimeter wall & healed-polygon visual proofs, curved arches, dynamic blocks, 3D BIM door/window void deductions, CAD (`DIMLFAC`) and PDF paper-reduction (`A1 -> A3` `PDF_SCALE_MISMATCH`) scale traps, flattened vector PDFs (stroke-style clustering), real PDF viewport (`W`/`W*`) clipping, same-page mixed-scale viewports, bordered & borderless PDF schedules, manual two-point scan calibration anchors, low-DPI/occluded scan quarantine locks, duplicate overlapping lines, corrupted/reversed Arabic CAD & PDF text, and pre/post `.dwg` conversion entity-loss auditing (`DWG_CONVERSION_ENTITY_LOSS`).
 
 <details>
 <summary>For AI Assistants & Maintainers</summary>
@@ -92,8 +92,9 @@ From then on, attach or reference any `.dwg`, `.dxf`, or `.ifc` drawing and ask 
 - **Machine-readable index:** [`llms.txt`](llms.txt)
 - **Skill instructions & schema:** [`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) and [`skills/openqto/references/mapping_and_sheetspec.md`](skills/openqto/references/mapping_and_sheetspec.md)
 - **Direct Python install (no `git`, no PyPI):**
-  - Full (CAD + 3D BIM): `python -m pip install "openqto[bim] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
-  - Core (CAD + lightweight IFC): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
+  - Full (CAD + PDF/CV/OCR + 3D BIM): `python -m pip install "openqto[all] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
+  - CAD + PDF/CV: `python -m pip install "openqto[pdf] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
+  - Core (CAD + pure-Python vector PDF + lightweight IFC): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
 - **Check or install updates directly from GitHub:** `openqto update` (`openqto update --check` to inspect release status only; `OPENQTO_NO_UPDATE_CHECK=1` disables passive weekly checks)
 - **Activate, check, or inspect an offline Commercial License:** `openqto license activate openqto-license.json`, `openqto license status`, and `openqto license inspect <file>`
 - **Build offline skill archive locally:** `python scripts/build_skill_zip.py` (pass `--license path/to/openqto-license.json` to build a pre-activated commercial archive)

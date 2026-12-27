@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,10 +28,17 @@ SURROGATE_RE = re.compile(r"[\uDC80-\uDCFF]+")
 ARABIC_SHX_FONT_HINTS = ("xarab", "sosa", "arab", "kufi", "naskh", "alfont", "medad")
 
 REVERSED_ARABIC_STEMS = (
-    "ةفرغ", "مامح", "خبطم", "لاقتسا", "مون", "ملس",
-    "كابش", "دومع", "ةرمك", "ةطلب", "طئاح", "روحم",
-    "بوسنم", "عاطق", "ةهجاو", "لوجد",
+    "ةفرغ", "مامح", "خبطم", "لاقتسا", "لابقتسا", "مون", "ملس",
+    "كابش", "دومع", "ةرمك", "ةطلب", "ةطالب", "طئاح", "روحم",
+    "بوسنم", "عاطق", "ةهجاو", "لوجد", "يسيئر", "رودلا", "يضرأ",
+    "يضرا", "رركتم", "تاساسا", "تاساسأ", "دعاوق", "تالمس", "ةدايع",
+    "لمعم", "ةلاص", "بتكم", "نزخم", "لخدم", "تامدخ", "طقسم",
+    "يقفا", "يقفأ", "سايقم", "ةدعاق", "ليصافت", "ةلصفت",
+    "ىضرملا", "عئاضب", "ةرادإ", "ةرادا", "ليلاحت", "ميقعت",
 )
+
+ARABIC_INDIC_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬", "01234567890123456789.,")
+ARABIC_WORD_RE = re.compile(r"[\u0600-\u06FF]+")
 
 
 @dataclass
@@ -131,19 +139,123 @@ def _try_cp1256_mojibake_recovery(text: str) -> tuple[str, bool]:
     return text, False
 
 
+def normalize_arabic_indic_digits(text: str) -> str:
+    """Converts Arabic-Indic / Persian digits to ASCII digits for deterministic numeric parsing."""
+    if not text:
+        return ""
+    return text.translate(ARABIC_INDIC_TRANS)
+
+
+def normalize_arabic_presentation_forms(text: str) -> tuple[str, bool]:
+    """Converts Arabic Presentation Forms-A/B (U+FB50..U+FEFF) to canonical Arabic letters without altering symbols."""
+    if not text:
+        return "", False
+    changed = False
+    out_chars: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if (0xFB50 <= cp <= 0xFDFF) or (0xFE70 <= cp <= 0xFEFF):
+            norm = unicodedata.normalize("NFKC", ch)
+            out_chars.append(norm)
+            if norm != ch:
+                changed = True
+        else:
+            out_chars.append(ch)
+    return "".join(out_chars), changed
+
+
+def _looks_visually_reversed_arabic(text: str) -> bool:
+    """Detects visual-order LTR-stored Arabic text via orthography (leading taa marbuta, trailing 'لا', or stems)."""
+    if not ARABIC_CHAR_RE.search(text):
+        return False
+    if any(stem in text for stem in REVERSED_ARABIC_STEMS):
+        return True
+    words = ARABIC_WORD_RE.findall(text)
+    if not words:
+        return False
+    rev_signals = 0
+    for w in words:
+        if len(w) >= 3 and w[0] == "\u0629":  # Taa marbuta never begins a valid Arabic word
+            rev_signals += 2
+        if len(w) >= 4 and w.endswith("\u0644\u0627") and not w.startswith("\u0627\u0644"):
+            rev_signals += 1
+    return rev_signals >= 2
+
+
 def _fix_reversed_arabic_if_needed(text: str) -> tuple[str, bool]:
-    """Detects visual-order reversed Arabic strings common in legacy DXF writers and normalizes order."""
+    """Detects visual-order reversed Arabic strings common in legacy DXF and PDF writers and normalizes order."""
     if not ARABIC_CHAR_RE.search(text):
         return text, False
-    if any(stem in text for stem in REVERSED_ARABIC_STEMS):
+    if _looks_visually_reversed_arabic(text):
         lines = text.splitlines()
         fixed_lines = []
         for line in lines:
-            tokens = re.findall(r"[0-9]+(?:\.[0-9]+)?|[^0-9]+", line)
-            rev_tokens = [tok if tok[0].isdigit() else tok[::-1] for tok in reversed(tokens)]
+            tokens = re.findall(r"[0-9A-Za-z]+(?:[./\-][0-9A-Za-z]+)*|[^0-9A-Za-z]+", line)
+            rev_tokens = [tok if tok[0].isascii() and tok[0].isalnum() else tok[::-1] for tok in reversed(tokens)]
             fixed_lines.append("".join(rev_tokens).strip())
         return "\n".join(fixed_lines), True
     return text, False
+
+
+def normalize_pdf_text(raw_text: str) -> DecodedCADText:
+    """Deterministically decodes and normalizes PDF text including Arabic Presentation Forms and visual RTL order."""
+    if raw_text is None:
+        return DecodedCADText("", "", "empty", True, False)
+    s = str(raw_text).replace("\x00", "").strip()
+    if not s:
+        return DecodedCADText("", "", "empty", True, False)
+
+    method = "pdf_utf8"
+    s, pf_changed = normalize_arabic_presentation_forms(s)
+    if pf_changed:
+        method = "pdf_arabic_nfkc"
+
+    s, cp_used = _try_cp1256_mojibake_recovery(s)
+    if cp_used:
+        method = "pdf_cp1256_recovered"
+
+    s, rev_used = _fix_reversed_arabic_if_needed(s)
+    if rev_used:
+        method += "+rtl_visual_reversal"
+
+    s = normalize_arabic_indic_digits(s)
+    # Normalize typographic primes/quotes/dashes emitted by PDF Type1/TrueType encodings (critical for Imperial feet/inches)
+    s = s.translate(
+        str.maketrans(
+            {
+                "\u2018": "'",
+                "\u2019": "'",
+                "\u2032": "'",
+                "\u201c": '"',
+                "\u201d": '"',
+                "\u2033": '"',
+                "\u2013": "-",
+                "\u2014": "-",
+                "\u2212": "-",
+            }
+        )
+    )
+
+    s = s.encode("utf-8", errors="replace").decode("utf-8")
+    has_replacement = "\ufffd" in s
+    high_garbage = sum(1 for c in s if ord(c) < 32 and c not in "\n\r\t") > 0
+    if has_replacement or high_garbage:
+        return DecodedCADText(
+            text=f"[UNREADABLE_ENCODING: {s[:40]}]",
+            raw_text=str(raw_text),
+            encoding_method="unreadable",
+            is_readable=False,
+            is_arabic=False,
+        )
+
+    is_ar = bool(ARABIC_CHAR_RE.search(s))
+    return DecodedCADText(
+        text=s,
+        raw_text=str(raw_text),
+        encoding_method=method,
+        is_readable=True,
+        is_arabic=is_ar,
+    )
 
 
 def _decode_shx_arabic(text: str, font_name: str) -> tuple[str, bool]:
@@ -188,6 +300,24 @@ def decode_cad_text(raw_text: str, style_font: str = "", dwg_codepage: str = "")
     s, rev_used = _fix_reversed_arabic_if_needed(s)
     if rev_used:
         method += "+rtl_visual_reversal"
+
+    s = normalize_arabic_indic_digits(s)
+    # Normalize typographic primes/quotes/dashes emitted by PDF Type1/TrueType encodings (critical for Imperial feet/inches)
+    s = s.translate(
+        str.maketrans(
+            {
+                "\u2018": "'",
+                "\u2019": "'",
+                "\u2032": "'",
+                "\u201c": '"',
+                "\u201d": '"',
+                "\u2033": '"',
+                "\u2013": "-",
+                "\u2014": "-",
+                "\u2212": "-",
+            }
+        )
+    )
 
     s = s.encode("utf-8", errors="replace").decode("utf-8")
     has_replacement = "\ufffd" in s

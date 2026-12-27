@@ -1,0 +1,258 @@
+[
+  {
+    "id": "D_R01",
+    "split": "dev",
+    "local_name": "D_R01_Commercial_Office_Master_Plan_Schedules.pdf",
+    "category": "VECTOR_ARCH_PLAN_SCHEDULE",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/architectural/Floor-Plan-Master-Schedule-Legend.pdf",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "paired_dwg": "10_Commercial_Office_Master_Plan_Schedules.dwg",
+    "notes": "AutoCAD-exported commercial office master floor plan with schedules and legend (paired with DWG #10)"
+  },
+  {
+    "id": "D_R02",
+    "split": "dev",
+    "local_name": "D_R02_Commercial_MEP_Gas_Distribution.pdf",
+    "category": "VECTOR_MEP_PIPING",
+    "discipline": "MEP",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/mep/Gas-Supply-Distribution-Plan.pdf",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "paired_dwg": "11_Commercial_MEP_Gas_Distribution_Plan.dwg",
+    "notes": "AutoCAD-exported MEP gas piping distribution plan (paired with DWG #11)"
+  },
+  {
+    "id": "D_R03",
+    "split": "dev",
+    "local_name": "D_R03_Commercial_Front_Elevation.pdf",
+    "category": "VECTOR_NON_PLAN_ELEVATION",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/architectural/Front-Elevation.pdf",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "paired_dwg": "13_Commercial_Front_Elevation.dwg",
+    "notes": "AutoCAD-exported front facade elevation non-plan trap (paired with DWG #13)"
+  },
+  {
+    "id": "D_R04",
+    "split": "dev",
+    "local_name": "D_R04_Lab01_Structural_Foundation.pdf",
+    "category": "VECTOR_STRUCTURAL_FOUNDATION",
+    "discipline": "Structural",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/coursework-labs/Lab-01-Foundation-Drafting-Task1.pdf",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "paired_dwg": "16_Lab01_Structural_Foundation_Footings.dwg",
+    "notes": "AutoCAD structural isolated footings plan (paired with DWG #16)"
+  },
+  {
+    "id": "D_R05",
+    "split": "dev",
+    "local_name": "D_R05_Lab06_Multi_Views.pdf",
+    "category": "VECTOR_MULTIVIEW_SHEET",
+    "discipline": "General",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/coursework-labs/Lab-06-Multi-Views.pdf",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "paired_dwg": "15_Lab06_Multi_Views_Canvas.dwg",
+    "notes": "Multi-view CAD sheet (paired with DWG #15)"
+  },
+  {
+    "id": "D_R06",
+    "split": "dev",
+    "local_name": "D_R06_Townhouse_5x18_Arch_Packet.pdf",
+    "category": "MULTIPAGE_ARCH_PACKET",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/2ez4gcx/autocad-mcp/main/examples/Nha-pho-5x18-KT.pdf",
+    "source_repo": "https://github.com/2ez4gcx/autocad-mcp",
+    "license": "MIT",
+    "notes": "Multi-page metric residential townhouse architectural drawing packet"
+  },
+  {
+    "id": "D_R07",
+    "split": "dev",
+    "local_name": "D_R07_Townhouse_5x18_Struct_Packet.pdf",
+    "category": "MULTIPAGE_STRUCT_PACKET",
+    "discipline": "Structural",
+    "url": "https://raw.githubusercontent.com/2ez4gcx/autocad-mcp/main/examples/Nha-pho-5x18-KC.pdf",
+    "source_repo": "https://github.com/2ez4gcx/autocad-mcp",
+    "license": "MIT",
+    "notes": "Multi-page metric residential townhouse structural drawing packet"
+  },
+  {
+    "id": "D_R08",
+    "split": "dev",
+    "local_name": "D_R08_ArchPipeline_Model1_MultiSheet.pdf",
+    "category": "MULTIPAGE_CODE_CAD_SET",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/Mhrnqaruni/architectural-design-pipeline/main/pages/models/model-1-drawings.pdf",
+    "source_repo": "https://github.com/Mhrnqaruni/architectural-design-pipeline",
+    "notes": "Multi-sheet architectural drawing set (plans, elevations, sections)"
+  },
+  {
+    "id": "D_R09",
+    "split": "dev",
+    "local_name": "D_R09_CADMCP_ColumnGrid_4Bay.pdf",
+    "category": "VECTOR_STRUCTURAL_GRID",
+    "discipline": "Structural",
+    "url": "https://raw.githubusercontent.com/kingworks-dev/cad-mcp/main/samples/column-grid-4bay.pdf",
+    "source_repo": "https://github.com/kingworks-dev/cad-mcp",
+    "license": "MIT",
+    "notes": "Structural 4-bay column grid vector PDF"
+  },
+  {
+    "id": "D_R10",
+    "split": "dev",
+    "local_name": "D_R10_Wikimedia_Pianta_Servizi_Plan.pdf",
+    "category": "REAL_WORLD_INTERNATIONAL_PLAN",
+    "discipline": "Architectural",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/4/45/Pianta_Servizi_Padiglione_del_Soggiorno.pdf",
+    "source_repo": "https://commons.wikimedia.org/wiki/File:Pianta_Servizi_Padiglione_del_Soggiorno.pdf",
+    "notes": "Public Wikimedia Commons European architectural plan PDF"
+  },
+  {
+    "id": "B1_R01",
+    "split": "blind_s1",
+    "local_name": "B1_R01_Commercial_Cross_Sections_AB.pdf",
+    "category": "VECTOR_NON_PLAN_SECTION",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/architectural/Cross-Sections-A-B.pdf",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "paired_dwg": "12_Commercial_Cross_Sections_AB.dwg",
+    "notes": "SEALED BLIND S1: AutoCAD cross-sections non-plan trap (paired with DWG #12)"
+  },
+  {
+    "id": "B1_R02",
+    "split": "blind_s1",
+    "local_name": "B1_R02_Lab07_Arch_Working_Plan.pdf",
+    "category": "VECTOR_ARCH_PLAN_SCHEDULE",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/coursework-labs/Lab-07-Architectural-Plan-Layout.pdf",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "paired_dwg": "14_Lab07_Architectural_Working_Plan.dwg",
+    "notes": "SEALED BLIND S1: AutoCAD architectural working plan + window schedule (paired with DWG #14)"
+  },
+  {
+    "id": "B1_R03",
+    "split": "blind_s1",
+    "local_name": "B1_R03_Townhouse_5x18_Plumbing_MEP.pdf",
+    "category": "MULTIPAGE_MEP_PLUMBING",
+    "discipline": "MEP",
+    "url": "https://raw.githubusercontent.com/2ez4gcx/autocad-mcp/main/examples/Nha-pho-5x18-CTN.pdf",
+    "source_repo": "https://github.com/2ez4gcx/autocad-mcp",
+    "license": "MIT",
+    "notes": "SEALED BLIND S1: Multi-page metric plumbing MEP packet"
+  },
+  {
+    "id": "B1_R04",
+    "split": "blind_s1",
+    "local_name": "B1_R04_House_6x15_Arch_Plan.pdf",
+    "category": "VECTOR_ARCH_PLAN",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/2ez4gcx/autocad-mcp/main/examples/Nha-6x15-KT-01.pdf",
+    "source_repo": "https://github.com/2ez4gcx/autocad-mcp",
+    "license": "MIT",
+    "notes": "SEALED BLIND S1: 6x15m residential architectural plan PDF"
+  },
+  {
+    "id": "B1_R05",
+    "split": "blind_s1",
+    "local_name": "B1_R05_CADMCP_Room_12x16.pdf",
+    "category": "VECTOR_ROOM_PLAN",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/kingworks-dev/cad-mcp/main/samples/room-12x16.pdf",
+    "source_repo": "https://github.com/kingworks-dev/cad-mcp",
+    "license": "MIT",
+    "notes": "SEALED BLIND S1: Dimensioned 12x16 room vector plan"
+  },
+  {
+    "id": "B1_R06",
+    "split": "blind_s1",
+    "local_name": "B1_R06_Wikimedia_Harlem_Meer_1990_Scanned_Elev.pdf",
+    "category": "SCANNED_HISTORIC_ELEVATION",
+    "discipline": "Architectural",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/c/c1/Harlem_Meer_Restaurant_Dwg_-4_-_1990-07-16_-_South_Elevation_%281%29.pdf",
+    "source_repo": "https://commons.wikimedia.org/wiki/File:Harlem_Meer_Restaurant_Dwg_-4_-_1990-07-16_-_South_Elevation_(1).pdf",
+    "notes": "SEALED BLIND S1: Real 1990 scanned architectural elevation blueprint"
+  },
+  {
+    "id": "B1_R07",
+    "split": "blind_s1",
+    "local_name": "B1_R07_Wikimedia_Plantegning_Floorplan.pdf",
+    "category": "REAL_WORLD_INTERNATIONAL_PLAN",
+    "discipline": "Architectural",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/0/02/Plantegning_innend%C3%B8rs.pdf",
+    "source_repo": "https://commons.wikimedia.org/wiki/File:Plantegning_innend%C3%B8rs.pdf",
+    "notes": "SEALED BLIND S1: Public Scandinavian indoor floor plan PDF"
+  },
+  {
+    "id": "B2_R01",
+    "split": "blind_s2",
+    "local_name": "B2_R01_ArchPipeline_Model2_MultiSheet.pdf",
+    "category": "MULTIPAGE_CODE_CAD_SET",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/Mhrnqaruni/architectural-design-pipeline/main/pages/models/model-2-drawings.pdf",
+    "source_repo": "https://github.com/Mhrnqaruni/architectural-design-pipeline",
+    "notes": "SEALED BLIND S2: Unseen multi-sheet architectural drawing set"
+  },
+  {
+    "id": "B2_R02",
+    "split": "blind_s2",
+    "local_name": "B2_R02_Townhouse_5x18_Electrical_MEP.pdf",
+    "category": "MULTIPAGE_MEP_ELECTRICAL",
+    "discipline": "MEP",
+    "url": "https://raw.githubusercontent.com/2ez4gcx/autocad-mcp/main/examples/Nha-pho-5x18-DIEN.pdf",
+    "source_repo": "https://github.com/2ez4gcx/autocad-mcp",
+    "license": "MIT",
+    "notes": "SEALED BLIND S2: Multi-page metric electrical MEP packet"
+  },
+  {
+    "id": "B2_R03",
+    "split": "blind_s2",
+    "local_name": "B2_R03_Townhouse_5x18_Interior_Finishes.pdf",
+    "category": "MULTIPAGE_INTERIOR_FINISHES",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/2ez4gcx/autocad-mcp/main/examples/Nha-pho-5x18-NT.pdf",
+    "source_repo": "https://github.com/2ez4gcx/autocad-mcp",
+    "license": "MIT",
+    "notes": "SEALED BLIND S2: Multi-page interior finishes layout packet"
+  },
+  {
+    "id": "B2_R04",
+    "split": "blind_s2",
+    "local_name": "B2_R04_Lab06_Section_Projections.pdf",
+    "category": "VECTOR_NON_PLAN_SECTION",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building/main/drawings/coursework-labs/Lab-06-Section-Projections.pdf",
+    "source_repo": "https://github.com/MuhammadUmerBasit/AutoCAD-Commercial-Office-Building",
+    "notes": "SEALED BLIND S2: Section projections non-plan trap"
+  },
+  {
+    "id": "B2_R05",
+    "split": "blind_s2",
+    "local_name": "B2_R05_PDF2DWG_Demo_Plan.pdf",
+    "category": "VECTOR_ARCH_PLAN",
+    "discipline": "Architectural",
+    "url": "https://raw.githubusercontent.com/smdjoo-stack/pdf2dwg/main/demo/plan.pdf",
+    "source_repo": "https://github.com/smdjoo-stack/pdf2dwg",
+    "license": "MIT",
+    "notes": "SEALED BLIND S2: Unseen vector CAD floor plan PDF"
+  },
+  {
+    "id": "B2_R06",
+    "split": "blind_s2",
+    "local_name": "B2_R06_Wikimedia_Rez4_M1_150.pdf",
+    "category": "REAL_WORLD_METRIC_1_150",
+    "discipline": "Architectural",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/5/5c/Rez_4_M1_150.pdf",
+    "source_repo": "https://commons.wikimedia.org/wiki/File:Rez_4_M1_150.pdf",
+    "notes": "SEALED BLIND S2: Public 1:150 metric architectural drawing PDF"
+  },
+  {
+    "id": "B2_R07",
+    "split": "blind_s2",
+    "local_name": "B2_R07_Wikimedia_Cortes_Fachada_Sections.pdf",
+    "category": "REAL_WORLD_NON_PLAN_SECTION",
+    "discipline": "Architectural",
+    "url": "https://upload.wikimedia.org/wikipedia/commons/7/7d/CORTES_DE_LA_FACHADA.pdf",
+    "source_repo": "https://commons.wikimedia.org/wiki/File:CORTES_DE_LA_FACHADA.pdf",
+    "notes": "SEALED BLIND S2: Spanish architectural facade sections PDF"
+  }
+]

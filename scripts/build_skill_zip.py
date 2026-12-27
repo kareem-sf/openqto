@@ -6,12 +6,12 @@ Compatible with:
 - Claude (Customize -> Skills -> Upload a skill, <= 30 MB)
 - Gemini (Skills -> Upload skill, <= 100 files / 100 MB)
 
-Archive contains <= 10 files (~3.8 MB total):
+Archive contains <= 10 files (~16 MB total):
   openqto/SKILL.md
   openqto/NOTICE
   openqto/references/mapping_and_sheetspec.md
   openqto/scripts/openqto_run.py
-  openqto/scripts/openqto_vendor.pyz      (openqto + pure-Python ezdxf/fontTools/pyparsing + Linux abi3 pycadkit)
+  openqto/scripts/openqto_vendor.pyz      (openqto + pure-Python ezdxf/pypdf/fontTools/pyparsing + Linux pycadkit & pypdfium2)
   openqto/scripts/dwg2dxf.mjs
   openqto/scripts/cadkit_wasm/node/cadkit_wasm.js
   openqto/scripts/cadkit_wasm/web/cadkit_wasm_bg.wasm
@@ -37,6 +37,7 @@ CADKIT_WASM_URL = (
 )
 PURE_VENDOR_SPECS = [
     "ezdxf>=1.3.0",
+    "pypdf>=5.0.0",
     "pyparsing>=3.0.0",
     "fonttools>=4.40.0",
     "typing_extensions>=4.8.0",
@@ -45,7 +46,11 @@ NATIVE_CADKIT_PLATFORMS: tuple[tuple[str, str], ...] = (
     ("linux_x86_64", "manylinux2014_x86_64"),
     ("linux_aarch64", "manylinux2014_aarch64"),
 )
-KEEP_TOP_DIRS = {"ezdxf", "fontTools", "pyparsing"}
+NATIVE_PDFIUM_PLATFORMS: tuple[tuple[str, str], ...] = (
+    ("linux_x86_64", "manylinux_2_17_x86_64"),
+    ("linux_aarch64", "manylinux_2_17_aarch64"),
+)
+KEEP_TOP_DIRS = {"ezdxf", "pypdf", "fontTools", "pyparsing"}
 KEEP_TOP_FILES = {"typing_extensions.py"}
 
 
@@ -86,7 +91,51 @@ def _stage_native_cadkit_wheels(work_dir: Path, stage_dir: Path) -> None:
                     target.write_bytes(zf.read(member))
 
 
-def _build_vendor_pyz(work_dir: Path, out_pyz: Path, *, include_native_cadkit: bool = True) -> None:
+def _stage_native_pdfium_wheels(work_dir: Path, stage_dir: Path) -> None:
+    """Downloads py3-none Linux pypdfium2 wheels (Chromium PDFium via ctypes) for offline sandbox PDF rendering & text."""
+    for slot, pip_platform in NATIVE_PDFIUM_PLATFORMS:
+        plat_wheels = work_dir / "native_pdfium_wheels" / slot
+        plat_wheels.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "download",
+                "--only-binary=:all:",
+                f"--platform={pip_platform}",
+                "--python-version=3.11",
+                "--implementation=cp",
+                "--no-deps",
+                "-d",
+                str(plat_wheels),
+                "pypdfium2>=4.30.0",
+            ],
+            check=True,
+        )
+        whls = sorted(plat_wheels.glob("pypdfium2-*.whl"))
+        if not whls:
+            raise FileNotFoundError(f"Failed to download pypdfium2 wheel for {pip_platform}")
+        slot_stage = stage_dir / "_native_pdfium" / slot
+        with zipfile.ZipFile(str(whls[0]), "r") as zf:
+            for member in zf.infolist():
+                name = member.filename
+                if name.endswith("/") or "__pycache__" in name:
+                    continue
+                top = name.split("/", 1)[0]
+                if top in ("pypdfium2", "pypdfium2_raw"):
+                    target = slot_stage / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(zf.read(member))
+
+
+def _build_vendor_pyz(
+    work_dir: Path,
+    out_pyz: Path,
+    *,
+    include_native_cadkit: bool = True,
+    include_native_pdfium: bool = True,
+) -> None:
     wheels_dir = work_dir / "wheels"
     wheels_dir.mkdir(parents=True, exist_ok=True)
     stage_dir = work_dir / "vendor_stage"
@@ -126,6 +175,8 @@ def _build_vendor_pyz(work_dir: Path, out_pyz: Path, *, include_native_cadkit: b
 
     if include_native_cadkit:
         _stage_native_cadkit_wheels(work_dir, stage_dir)
+    if include_native_pdfium:
+        _stage_native_pdfium_wheels(work_dir, stage_dir)
 
     # Copy openqto package source cleanly
     openqto_dst = stage_dir / "openqto"

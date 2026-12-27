@@ -13,12 +13,14 @@ matplotlib.use("Agg")
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
+from matplotlib.ticker import FuncFormatter
 
 from ._geom_compat import MultiPolygon, Point, Polygon, STRtree, box
 
 if TYPE_CHECKING:
     from .adapters.dxf_adapter import DXFAdapter
     from .adapters.ifc_adapter import ExtractedIFCElement
+    from .adapters.pdf_adapter import PDFAdapter
 from .geometry_ops import ExtractedGeomItem
 from .intelligence import DecodedTextEntity
 from .licensing import LicenseInfo, resolve_active_license
@@ -139,13 +141,40 @@ def _find_densest_cluster_bbox(geoms: Sequence[Any], canvas_bbox: list[float]) -
 
 
 def render_layer_disambiguation(
-    adapter: DXFAdapter,
+    adapter: DXFAdapter | PDFAdapter,
     target_layer: str,
     out_dir: Path,
 ) -> dict[str, Any]:
-    """Generates overview + high-DPI zoom PNG renders and spatial proximity JSON for an unknown CAD layer."""
+    """Generates overview + high-DPI zoom PNG renders and spatial proximity JSON for an unknown CAD/PDF layer."""
     out_dir.mkdir(parents=True, exist_ok=True)
     items, block_refs, texts = adapter.extract_entities()
+    pdf_backdrops: list[dict[str, Any]] = []
+    if adapter.__class__.__name__ == "PDFAdapter":
+        from pypdf import PdfReader
+
+        from .pdf_raster import deskew_rgb_image, render_pdf_page_rgb
+
+        readers_cache: dict[str, PdfReader] = {}
+        for prec in adapter.get_page_records():  # type: ignore[union-attr]
+            sf = str(prec.get("source_file") or "")
+            if not sf or not Path(sf).exists():
+                continue
+            if sf not in readers_cache:
+                try:
+                    readers_cache[sf] = PdfReader(sf)
+                except Exception:
+                    continue
+            if int(prec.get("raw_path_op_count", 0)) > 120_000 and str(prec.get("page_mode", "")) == "TRUE_VECTOR":
+                continue
+            rgb = render_pdf_page_rgb(Path(sf), readers_cache[sf], int(prec.get("local_page_index", 1)), dpi=140)
+            if rgb is not None:
+                skew_deg = float(prec.get("skew_deg_corrected", 0.0) or 0.0)
+                if abs(skew_deg) >= 0.25:
+                    rgb = deskew_rgb_image(rgb, skew_deg)
+                x0 = float(prec.get("x_offset_mm", 0.0))
+                pw = float(prec.get("paper_width_mm", 297.0))
+                ph = float(prec.get("paper_height_mm", 210.0))
+                pdf_backdrops.append({"rgb": rgb, "extent": [x0, x0 + pw, 0.0, ph]})
 
     bg_lines: list[list[tuple[float, float]]] = []
     fg_lines: list[list[tuple[float, float]]] = []
@@ -241,8 +270,10 @@ def render_layer_disambiguation(
     fig, ax = plt.subplots(figsize=(10, 7.5), dpi=160)
     fig.patch.set_facecolor("#FFFFFF")
     ax.set_facecolor("#FFFFFF")
+    for bd in pdf_backdrops:
+        ax.imshow(bd["rgb"], extent=bd["extent"], origin="upper", alpha=0.28, zorder=1)
     if bg_lines:
-        ax.add_collection(LineCollection(bg_lines, colors="#64748B", linewidths=0.45, alpha=0.15))
+        ax.add_collection(LineCollection(bg_lines, colors="#64748B", linewidths=0.45, alpha=0.15, zorder=2))
     for poly in fg_polys[:500]:
         xs, ys = poly.exterior.xy
         ax.fill(xs, ys, facecolor="#FF1E1E", alpha=0.22, zorder=3)
@@ -269,7 +300,7 @@ def render_layer_disambiguation(
     pad_h = max(1e-3, (canvas_bbox[3] - canvas_bbox[1]) * 0.04)
     ax.set_xlim(canvas_bbox[0] - pad_w, canvas_bbox[2] + pad_w)
     ax.set_ylim(canvas_bbox[1] - pad_h, canvas_bbox[3] + pad_h)
-    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_aspect("equal", adjustable="box" if pdf_backdrops else "datalim")
     ax.set_title(f"Layer Disambiguation Overview: '{target_layer}' (Red = Target, Dashed Blue = Zoom Crop)", fontsize=10, fontweight="bold")
     ax.grid(True, linestyle=":", alpha=0.25)
     fig.tight_layout()
@@ -280,8 +311,10 @@ def render_layer_disambiguation(
     fig2, ax2 = plt.subplots(figsize=(10, 7.5), dpi=200)
     fig2.patch.set_facecolor("#FFFFFF")
     ax2.set_facecolor("#FFFFFF")
+    for bd in pdf_backdrops:
+        ax2.imshow(bd["rgb"], extent=bd["extent"], origin="upper", alpha=0.30, zorder=1)
     if bg_lines:
-        ax2.add_collection(LineCollection(bg_lines, colors="#475569", linewidths=0.65, alpha=0.20))
+        ax2.add_collection(LineCollection(bg_lines, colors="#475569", linewidths=0.65, alpha=0.20, zorder=2))
     for poly in fg_polys[:500]:
         if poly.intersects(z_box_geom):
             xs, ys = poly.exterior.xy
@@ -366,6 +399,98 @@ def _collect_foreground_geom(
                 _collect_foreground_geom(sub, fg_lines, fg_polys, fg_pts, unit_scale_to_m)
 
 
+def _place_non_overlapping_annotation(
+    ax: Any,
+    ax_x: float,
+    ax_y: float,
+    text_s: str,
+    *,
+    xlim: tuple[float, float],
+    ylim: tuple[float, float],
+    placed_boxes: list[tuple[float, float, float, float]],
+    pref_dx: float = 0.0,
+    pref_dy: float = 0.0,
+    ha: str = "center",
+    va: str = "center",
+    fg_color: str,
+    fc_color: str,
+    ec_color: str,
+    alpha: float = 0.90,
+) -> None:
+    """Places a Matplotlib proof label with deterministic 2D bounding-box collision avoidance."""
+    xlim_lo, xlim_hi = xlim
+    ylim_lo, ylim_hi = ylim
+    span_x = max(1e-3, xlim_hi - xlim_lo)
+    span_y = max(1e-3, ylim_hi - ylim_lo)
+
+    def _est_box(lx: float, ly: float, b_ha: str, b_va: str) -> tuple[float, float, float, float]:
+        bw_d = max(span_x * 0.055, len(text_s) * 0.0086 * span_x)
+        bh_d = span_y * 0.042
+        if b_ha == "left":
+            bx0, bx1 = lx, lx + bw_d
+        elif b_ha == "right":
+            bx0, bx1 = lx - bw_d, lx
+        else:
+            bx0, bx1 = lx - bw_d * 0.5, lx + bw_d * 0.5
+        if b_va == "bottom":
+            by0, by1 = ly, ly + bh_d
+        elif b_va == "top":
+            by0, by1 = ly - bh_d, ly
+        else:
+            by0, by1 = ly - bh_d * 0.5, ly + bh_d * 0.5
+        return (bx0, by0, bx1, by1)
+
+    def _overlaps(cand_b: tuple[float, float, float, float]) -> bool:
+        px0, py0, px1, py1 = cand_b
+        pad_x = span_x * 0.008
+        pad_y = span_y * 0.008
+        return any(
+            px0 < ox1 + pad_x and px1 > ox0 - pad_x and py0 < oy1 + pad_y and py1 > oy0 - pad_y
+            for ox0, oy0, ox1, oy1 in placed_boxes
+        )
+
+    step_x = span_x * 0.065
+    step_y = span_y * 0.055
+    candidates: list[tuple[float, float, str, str]] = [
+        (ax_x + pref_dx, ax_y + pref_dy, ha, va),
+        (ax_x + pref_dx, ax_y + pref_dy + step_y, ha, va),
+        (ax_x + pref_dx, ax_y + pref_dy - step_y, ha, va),
+        (ax_x + pref_dx + step_x, ax_y + pref_dy, "left" if pref_dx >= 0 else ha, va),
+        (ax_x + pref_dx - step_x, ax_y + pref_dy, "right" if pref_dx <= 0 else ha, va),
+        (ax_x + pref_dx, ax_y + pref_dy + step_y * 2.0, ha, va),
+        (ax_x + pref_dx, ax_y + pref_dy - step_y * 2.0, ha, va),
+        (ax_x + pref_dx + step_x * 1.6, ax_y + pref_dy + step_y, ha, va),
+        (ax_x + pref_dx - step_x * 1.6, ax_y + pref_dy - step_y, ha, va),
+        (ax_x + pref_dx, ax_y + pref_dy + step_y * 3.0, ha, va),
+        (ax_x + pref_dx, ax_y + pref_dy - step_y * 3.0, ha, va),
+    ]
+    chosen = candidates[0]
+    chosen_box = _est_box(chosen[0], chosen[1], chosen[2], chosen[3])
+    for cx_c, cy_c, cha, cva in candidates:
+        cb = _est_box(cx_c, cy_c, cha, cva)
+        if cb[0] < xlim_lo or cb[2] > xlim_hi or cb[1] < ylim_lo or cb[3] > ylim_hi:
+            continue
+        if not _overlaps(cb):
+            chosen = (cx_c, cy_c, cha, cva)
+            chosen_box = cb
+            break
+    placed_boxes.append(chosen_box)
+    moved = abs(chosen[0] - ax_x) > span_x * 0.025 or abs(chosen[1] - ax_y) > span_y * 0.025
+    ax.annotate(
+        text_s,
+        xy=(ax_x, ax_y),
+        xytext=(chosen[0], chosen[1]),
+        ha=chosen[2],
+        va=chosen[3],
+        fontsize=6.8,
+        color=fg_color,
+        fontweight="bold",
+        bbox={"boxstyle": "round,pad=0.15", "fc": fc_color, "ec": ec_color, "alpha": alpha},
+        arrowprops={"arrowstyle": "-", "color": ec_color, "lw": 0.7, "alpha": 0.75} if moved else None,
+        zorder=7,
+    )
+
+
 def render_dxf_quantity_proofs(
     all_items: Sequence[ExtractedGeomItem],
     groups: list[QTOGroupSummary],
@@ -376,8 +501,10 @@ def render_dxf_quantity_proofs(
     deducted_geoms_by_group: dict[str, list[Any]] | None = None,
     measured_geoms_by_group: dict[str, list[Any]] | None = None,
     license_info: LicenseInfo | None = None,
+    pdf_backdrop_pages: list[dict[str, Any]] | None = None,
+    calibration_anchors: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Generates annotated visual proof PNGs per QTO group showing exact measured CAD entities & handles."""
+    """Generates annotated visual proof PNGs per QTO group showing exact measured CAD/PDF entities & calibration bar."""
     active_license = license_info if license_info is not None else resolve_active_license()
     out_dir.mkdir(parents=True, exist_ok=True)
     bg_lines_m: list[list[tuple[float, float]]] = []
@@ -495,8 +622,18 @@ def render_dxf_quantity_proofs(
         fig.patch.set_facecolor("#FFFFFF")
         ax.set_facecolor("#FFFFFF")
 
+        if pdf_backdrop_pages:
+            for bd in pdf_backdrop_pages:
+                ex = bd["extent_raw"]
+                ax.imshow(
+                    bd["rgb"],
+                    extent=[ex[0] * unit_scale_to_m, ex[1] * unit_scale_to_m, ex[2] * unit_scale_to_m, ex[3] * unit_scale_to_m],
+                    origin="upper",
+                    alpha=0.28,
+                    zorder=1,
+                )
         if bg_lines_m:
-            ax.add_collection(LineCollection(bg_lines_m, colors="#64748B", linewidths=0.45, alpha=0.16))
+            ax.add_collection(LineCollection(bg_lines_m, colors="#64748B", linewidths=0.45, alpha=0.16, zorder=2))
         for p_ring in fg_polys[:400]:
             xs = [p[0] for p in p_ring]
             ys = [p[1] for p in p_ring]
@@ -516,18 +653,28 @@ def render_dxf_quantity_proofs(
             if ded_pts:
                 ax.scatter([p[0] for p in ded_pts], [p[1] for p in ded_pts], c="#EA580C", s=55, marker="x", linewidths=1.8, zorder=6)
 
-        # Sample up to 14 non-overlapping handle callouts so image stays crisp & readable
-        step = max(1, len(callouts) // 12)
-        for cx, cy, lbl in callouts[::step][:12]:
-            ax.annotate(
-                lbl,
-                (cx, cy),
-                fontsize=6.8,
-                color="#1E293B",
-                fontweight="bold",
-                bbox={"boxstyle": "round,pad=0.15", "fc": "#FEF9C3", "ec": "#CA8A04", "alpha": 0.88},
-                zorder=7,
-            )
+        # Compute group centroid + plot extents BEFORE placing annotations so CAL REF & callout labels never collide
+        if g_bounds:
+            draw_cx = (min(b[0] for b in g_bounds) + max(b[2] for b in g_bounds)) * 0.5
+            draw_cy = (min(b[1] for b in g_bounds) + max(b[3] for b in g_bounds)) * 0.5
+        else:
+            draw_cx = (c_bbox[0] + c_bbox[2]) * 0.5
+            draw_cy = (c_bbox[1] + c_bbox[3]) * 0.5
+
+        cal_items_to_label: list[tuple[float, float, str, bool, float, float]] = []
+        if calibration_anchors:
+            for anc in calibration_anchors[:2]:
+                p1 = anc.get("p1_mm")
+                p2 = anc.get("p2_mm")
+                if isinstance(p1, list) and len(p1) == 2 and isinstance(p2, list) and len(p2) == 2:
+                    ax1_m, ay1_m = float(p1[0]) * unit_scale_to_m, float(p1[1]) * unit_scale_to_m
+                    ax2_m, ay2_m = float(p2[0]) * unit_scale_to_m, float(p2[1]) * unit_scale_to_m
+                    ax.plot([ax1_m, ax2_m], [ay1_m, ay2_m], color="#0F766E", linewidth=2.4, linestyle="-", zorder=6)
+                    ax.scatter([ax1_m, ax2_m], [ay1_m, ay2_m], c="#0F766E", s=34, marker="|", linewidths=2.0, zorder=6)
+                    cal_lbl = str(anc.get("label") or "CAL REF").replace("\u2014", "-").replace("|", "-")[:46]
+                    is_horiz = abs(ax2_m - ax1_m) >= abs(ay2_m - ay1_m)
+                    cal_items_to_label.append(((ax1_m + ax2_m) * 0.5, (ay1_m + ay2_m) * 0.5, cal_lbl, is_horiz, ax1_m, ay1_m))
+                    g_bounds.append([min(ax1_m, ax2_m), min(ay1_m, ay2_m), max(ax1_m, ax2_m), max(ay1_m, ay2_m)])
 
         if g_bounds:
             gx0 = min(b[0] for b in g_bounds)
@@ -536,13 +683,88 @@ def render_dxf_quantity_proofs(
             gy1 = max(b[3] for b in g_bounds)
             gw = max(1.0, gx1 - gx0)
             gh = max(1.0, gy1 - gy0)
-            ax.set_xlim(gx0 - gw * 0.18, gx1 + gw * 0.18)
-            ax.set_ylim(gy0 - gh * 0.18, gy1 + gh * 0.18)
+            xlim_lo, xlim_hi = gx0 - gw * 0.22, gx1 + gw * 0.24
+            ylim_lo, ylim_hi = gy0 - gh * 0.22, gy1 + gh * 0.22
         else:
-            ax.set_xlim(c_bbox[0], c_bbox[2])
-            ax.set_ylim(c_bbox[1], c_bbox[3])
+            xlim_lo, xlim_hi = c_bbox[0], c_bbox[2]
+            ylim_lo, ylim_hi = c_bbox[1], c_bbox[3]
+        ax.set_xlim(xlim_lo, xlim_hi)
+        ax.set_ylim(ylim_lo, ylim_hi)
 
-        ax.set_aspect("equal", adjustable="datalim")
+        span_x = max(1e-3, xlim_hi - xlim_lo)
+        span_y = max(1e-3, ylim_hi - ylim_lo)
+        placed_label_boxes: list[tuple[float, float, float, float]] = []
+
+        # Place entity callouts first (up to 12 non-overlapping)
+        step = max(1, len(callouts) // 12)
+        for cx, cy, lbl in callouts[::step][:12]:
+            _place_non_overlapping_annotation(
+                ax,
+                cx,
+                cy,
+                lbl,
+                xlim=(xlim_lo, xlim_hi),
+                ylim=(ylim_lo, ylim_hi),
+                placed_boxes=placed_label_boxes,
+                fg_color="#1E293B",
+                fc_color="#FEF9C3",
+                ec_color="#CA8A04",
+                alpha=0.88,
+            )
+
+        # Place CAL REF labels pushed outward away from drawing centroid so they never collide with walls/callouts
+        for mx, my, cal_lbl, is_horiz, _x1, _y1 in cal_items_to_label:
+            if is_horiz:
+                out_sign = -1.0 if my <= draw_cy else 1.0
+                _place_non_overlapping_annotation(
+                    ax,
+                    mx,
+                    my,
+                    cal_lbl,
+                    xlim=(xlim_lo, xlim_hi),
+                    ylim=(ylim_lo, ylim_hi),
+                    placed_boxes=placed_label_boxes,
+                    pref_dy=out_sign * span_y * 0.032,
+                    ha="center",
+                    va="top" if out_sign < 0 else "bottom",
+                    fg_color="#0F766E",
+                    fc_color="#F0FDFA",
+                    ec_color="#0F766E",
+                    alpha=0.92,
+                )
+            else:
+                out_sign = 1.0 if mx >= draw_cx else -1.0
+                _place_non_overlapping_annotation(
+                    ax,
+                    mx,
+                    my,
+                    cal_lbl,
+                    xlim=(xlim_lo, xlim_hi),
+                    ylim=(ylim_lo, ylim_hi),
+                    placed_boxes=placed_label_boxes,
+                    pref_dx=out_sign * span_x * 0.022,
+                    ha="left" if out_sign > 0 else "right",
+                    va="center",
+                    fg_color="#0F766E",
+                    fc_color="#F0FDFA",
+                    ec_color="#0F766E",
+                    alpha=0.92,
+                )
+
+        # Normalize X-axis tick labels to page-local origin (0.0 m at page left edge) on multi-page PDF proofs!
+        if pdf_backdrop_pages:
+            page_x0_m: float | None = None
+            for bd in pdf_backdrop_pages:
+                ex = bd["extent_raw"]
+                bx0_m = float(ex[0]) * unit_scale_to_m
+                bx1_m = float(ex[1]) * unit_scale_to_m
+                if bx0_m - 0.5 <= draw_cx <= bx1_m + 0.5:
+                    page_x0_m = bx0_m
+                    break
+            if page_x0_m is not None and page_x0_m > 1e-3:
+                ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _pos, off=page_x0_m: f"{v - off:.1f}".rstrip("0").rstrip(".")))
+
+        ax.set_aspect("equal", adjustable="box" if pdf_backdrop_pages else "datalim")
         ax.set_xlabel("X (m)", fontsize=8)
         ax.set_ylabel("Y (m)", fontsize=8)
         clean_title = grp.title.replace("\u2014", "-").replace("|", "-")

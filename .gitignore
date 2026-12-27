@@ -13,8 +13,9 @@ venv/
 .ruff_cache/
 uv.lock
 
-# Downloaded external binary CAD/BIM stress corpus (fetch via benchmarks/fetch_real_world_corpus.py)
+# Downloaded external binary CAD/BIM/PDF stress corpus (fetch via benchmarks/fetch_real_world_corpus.py and benchmarks/build_pdf_corpus.py)
 benchmarks/corpus/real_world/
+benchmarks/corpus/pdf/
 *.dwg
 
 # Commercial signing keys, secrets & customer licenses (NEVER commit private keys)
