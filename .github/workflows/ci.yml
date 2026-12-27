@@ -99,39 +99,40 @@ jobs:
         run: python benchmarks/run_eitl_behavioral_evals.py
 
   test-and-eval-macos:
-    name: Test & Zero-Assumption Gate (macos-latest, Python ${{ matrix.python-version }})
+    name: Test & Zero-Assumption Gate (macos-latest, Python 3.11 & 3.12)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        python-version: ["3.11", "3.12"]
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.11"
 
-      - name: Install OpenQTO and test dependencies
+      - name: Run full CI gate on macOS (Python 3.11)
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          python -m venv .venv-311
+          .venv-311/bin/python -m pip install --upgrade pip
+          .venv-311/bin/python -m pip install -e ".[dev]"
+          .venv-311/bin/ruff check openqto scripts skills tests benchmarks
+          .venv-311/bin/pytest
+          OPENQTO_FORCE_PURE_GEOM=1 OPENQTO_FORCE_PURE_IFC=1 .venv-311/bin/pytest
+          .venv-311/bin/python benchmarks/run_eitl_behavioral_evals.py
+          rm -rf .venv-311
 
-      - name: Run static analysis & lint checks (ruff)
-        run: ruff check openqto scripts skills tests benchmarks
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-      - name: Run full deterministic geometry, IFC, EITL gate & Excel unit tests
-        run: pytest
-
-      - name: Run offline pure-Python fallback tests (no Shapely / no ifcopenshell)
-        env:
-          OPENQTO_FORCE_PURE_GEOM: "1"
-          OPENQTO_FORCE_PURE_IFC: "1"
-        run: pytest
-
-      - name: Run 12-scenario Zero-Assumption Behavioral Eval Suite
-        run: python benchmarks/run_eitl_behavioral_evals.py
+      - name: Run full CI gate on macOS (Python 3.12)
+        run: |
+          python -m venv .venv-312
+          .venv-312/bin/python -m pip install --upgrade pip
+          .venv-312/bin/python -m pip install -e ".[dev]"
+          .venv-312/bin/ruff check openqto scripts skills tests benchmarks
+          .venv-312/bin/pytest
+          OPENQTO_FORCE_PURE_GEOM=1 OPENQTO_FORCE_PURE_IFC=1 .venv-312/bin/pytest
+          .venv-312/bin/python benchmarks/run_eitl_behavioral_evals.py
+          rm -rf .venv-312
