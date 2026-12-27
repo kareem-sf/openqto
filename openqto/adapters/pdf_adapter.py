@@ -407,6 +407,8 @@ class PDFAdapter(BaseQTOAdapter):
                     if cal.verification_method in ("NTS", "UNVERIFIED") and sheet_role == "PLAN":
                         sheet_role = "DETAIL_OR_NTS"
                         vtype = "DETAIL"
+                elif cal.verified_scale_to_m is not None and not cal.is_nts and sheet_role == "PLAN":
+                    is_nts = False
                 if rast.page_mode == "SCANNED_RASTER" and (rast.low_dpi_unmeasurable or rast.occluded_region):
                     vtype = "UNKNOWN"
                     sheet_role = "QUARANTINED_SCAN"
@@ -554,7 +556,8 @@ class PDFAdapter(BaseQTOAdapter):
 
                 if len(active_sub_vps) >= 2:
                     sched_boxes_local = [box(*sb) for sb in sched_exclude_local]
-                    for vi, vbb in enumerate(sorted(active_sub_vps, key=lambda b: (b[0], -b[1])), start=1):
+                    sub_views_added = 0
+                    for _vi, vbb in enumerate(sorted(active_sub_vps, key=lambda b: (b[0], -b[1])), start=1):
                         vx0, vy0, vx1, vy1 = vbb
                         v_box_local = box(vx0, vy0, vx1, vy1)
                         v_box_shifted = box(vx0 + x_off, vy0, vx1 + x_off, vy1)
@@ -562,6 +565,9 @@ class PDFAdapter(BaseQTOAdapter):
                         cap_box = box(vx0 - 10, vy0 - 25, vx1 + 10, vy1 + 15)
                         v_spans = [sp for sp in combined_spans if cap_box.contains(Point(sp.cx_mm, sp.cy_mm))]
                         v_items = [it for it in page_items if it.geom is not None and v_box_shifted.intersects(it.geom)]
+                        # Skip tiny text-note-only clip boxes on dense drawings (e.g. 4-entity spec note box on an 80k-entity sheet!)
+                        if len(page_items) >= 200 and len(v_items) < max(15, int(len(page_items) * 0.002)):
+                            continue
                         # Language-independent table-coverage check: if viewport is >= 45% covered by a reconstructed schedule, it IS a schedule!
                         sched_cov = 0.0
                         if sched_boxes_local and v_box_local.area > 1e-3:
@@ -590,22 +596,42 @@ class PDFAdapter(BaseQTOAdapter):
                                 has_raster_plan=False,
                                 layer_entity_counts=dict(vp_layer_counts),
                             )
-                        nts_sub = nts_sub or v_cal.is_nts
-                        # Strict per-viewport calibration isolation: NEVER inherit a mismatched/poisoned page-level scale
-                        # from another viewport! If viewport has no own anchors, inherit ONLY clean stated_scale_to_m.
-                        vp_verified_scale = v_cal.verified_scale_to_m
-                        if vp_verified_scale is None and not cal.has_scale_mismatch:
-                            vp_verified_scale = cal.stated_scale_to_m or cal.verified_scale_to_m
+                        # Inherit parent page's non-PLAN role & NTS status when child viewport lacks decisive local PLAN proof!
+                        # (Prevents S11 Connection Detail clip viewports from flipping from DETAIL_OR_NTS -> PLAN!)
+                        if sheet_role in ("DETAIL_OR_NTS", "ELEVATION_OR_SECTION", "SCHEDULE_TABLE_SHEET", "COVER_OR_SPEC_TEXT") and not ev_sub:
+                            vt_sub = vtype
+                            sr_sub = sheet_role
+                            nts_sub = is_nts
+                        elif v_cal.verified_scale_to_m is not None and v_cal.calibration_confidence == "HIGH":
+                            nts_sub = False
+                        else:
+                            nts_sub = nts_sub or v_cal.is_nts
+
+                        # Strict per-viewport calibration isolation with clean parent inheritance:
+                        # If a child viewport crops above its title bar (no local scale text/anchors), inherit parent page's
+                        # clean calibration into BOTH verified_scale_to_m AND calibration_evidence so validate stays consistent!
                         vp_cal_dict = v_cal.to_dict()
+                        vp_verified_scale = v_cal.verified_scale_to_m
+                        if vp_verified_scale is None and not cal.has_scale_mismatch and cal.verified_scale_to_m is not None:
+                            vp_verified_scale = cal.stated_scale_to_m or cal.verified_scale_to_m
+                            vp_cal_dict["stated_scale_text"] = vp_cal_dict.get("stated_scale_text") or cal.stated_scale_text
+                            vp_cal_dict["stated_scale_den"] = vp_cal_dict.get("stated_scale_den") or (round(cal.stated_scale_den, 3) if cal.stated_scale_den else None)
+                            vp_cal_dict["stated_scale_to_m"] = vp_cal_dict.get("stated_scale_to_m") or (round(cal.stated_scale_to_m, 6) if cal.stated_scale_to_m else None)
+                            vp_cal_dict["verified_scale_to_m"] = round(vp_verified_scale, 6)
+                            vp_cal_dict["verified_scale_den"] = round(vp_verified_scale * 1000.0, 3)
+                            vp_cal_dict["verification_method"] = cal.verification_method
+                            vp_cal_dict["calibration_confidence"] = cal.calibration_confidence
+                            vp_cal_dict["is_nts"] = nts_sub
                         vp_has_ocg = any(not k.startswith(("STYLE_", "PDF_")) for k in vp_layer_counts)
                         vp_cal_dict["role_confidence"] = (
                             "HIGH" if (ev_sub or sr_sub != "PLAN" or (vp_has_ocg and len(vp_layer_counts) >= 3)) else "AMBIGUOUS"
                         )
+                        sub_views_added += 1
                         all_views.append(
                             ViewCluster(
-                                view_id=f"PDF_P{global_page_idx:02d}_{sub_vp_tag}{vi}",
+                                view_id=f"PDF_P{global_page_idx:02d}_{sub_vp_tag}{sub_views_added}",
                                 view_type=vt_sub,
-                                title=ev_sub[0] if ev_sub else f"{src_path.stem} Page {local_p} {sub_vp_tag}{vi}",
+                                title=ev_sub[0] if ev_sub else f"{src_path.stem} Page {local_p} {sub_vp_tag}{sub_views_added}",
                                 bbox=[round(vx0 + x_off, 3), round(vy0, 3), round(vx1 + x_off, 3), round(vy1, 3)],
                                 entity_count=len(v_items),
                                 detected_from=sub_vp_src,
@@ -617,6 +643,32 @@ class PDFAdapter(BaseQTOAdapter):
                                 verified_scale_to_m=vp_verified_scale,
                                 is_nts=nts_sub,
                                 calibration_evidence=vp_cal_dict,
+                            )
+                        )
+                    if sub_views_added == 0:
+                        main_cal_dict = cal.to_dict()
+                        page_has_ocg = any(not k.startswith(("STYLE_", "PDF_")) for k in page_layer_counts)
+                        main_cal_dict["role_confidence"] = (
+                            "HIGH"
+                            if (ev_texts or sheet_role != "PLAN" or rast.page_mode == "SCANNED_RASTER" or (page_has_ocg and len(page_layer_counts) >= 3))
+                            else "AMBIGUOUS"
+                        )
+                        all_views.append(
+                            ViewCluster(
+                                view_id=f"PDF_P{global_page_idx:02d}",
+                                view_type=vtype,
+                                title=ev_texts[0] if ev_texts else f"{src_path.stem} Page {local_p}",
+                                bbox=page_bbox,
+                                entity_count=len(page_items),
+                                detected_from="pdf_page",
+                                evidence_texts=ev_texts,
+                                page_index=global_page_idx,
+                                source_file=src_path.name,
+                                sheet_role=sheet_role,
+                                stated_scale=cal.stated_scale_text,
+                                verified_scale_to_m=cal.verified_scale_to_m,
+                                is_nts=is_nts,
+                                calibration_evidence=main_cal_dict,
                             )
                         )
                 else:

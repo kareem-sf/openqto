@@ -147,22 +147,42 @@ def _find_densest_cluster_bbox(geoms: Sequence[Any], canvas_bbox: list[float]) -
     ]
 
 
+def _sanitize_mpl_text(text: str) -> str:
+    """Strips C0/C1 control chars and Private Use Area tofu glyphs before passing text to Matplotlib."""
+    out = []
+    for ch in str(text or ""):
+        cp = ord(ch)
+        if cp < 32 or (0x7F <= cp <= 0x9F) or (0xE000 <= cp <= 0xF8FF):
+            continue
+        out.append(ch)
+    return "".join(out).strip()
+
+
 def render_layer_disambiguation(
     adapter: DXFAdapter | PDFAdapter,
     target_layer: str,
     out_dir: Path,
+    *,
+    page_index: int | None = None,
+    view_bbox: Sequence[float] | None = None,
+    preloaded_entities: tuple[Any, Any, Any] | None = None,
+    preloaded_backdrops: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Generates overview + high-DPI zoom PNG renders and spatial proximity JSON for an unknown CAD/PDF layer."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    items, block_refs, texts = adapter.extract_entities()
+    items, block_refs, texts = preloaded_entities if preloaded_entities is not None else adapter.extract_entities()
     pdf_backdrops: list[dict[str, Any]] = []
-    if adapter.__class__.__name__ == "PDFAdapter":
+    if preloaded_backdrops is not None:
+        pdf_backdrops = list(preloaded_backdrops)
+    elif adapter.__class__.__name__ == "PDFAdapter":
         from pypdf import PdfReader
 
         from .pdf_raster import deskew_rgb_image, render_pdf_page_rgb
 
         readers_cache: dict[str, PdfReader] = {}
         for prec in adapter.get_page_records():  # type: ignore[union-attr]
+            if page_index is not None and int(prec.get("global_page_index", 0)) != page_index:
+                continue
             sf = str(prec.get("source_file") or "")
             if not sf or not Path(sf).exists():
                 continue
@@ -181,7 +201,21 @@ def render_layer_disambiguation(
                 x0 = float(prec.get("x_offset_mm", 0.0))
                 pw = float(prec.get("paper_width_mm", 297.0))
                 ph = float(prec.get("paper_height_mm", 210.0))
-                pdf_backdrops.append({"rgb": rgb, "extent": [x0, x0 + pw, 0.0, ph]})
+                pdf_backdrops.append({"rgb": rgb, "extent": [x0, x0 + pw, 0.0, ph], "page_index": int(prec.get("global_page_index", 0))})
+
+    # Optional page/view spatial crop for fast, focused multi-page PDF disambiguation
+    scope_box = None
+    if view_bbox is not None and len(view_bbox) == 4:
+        scope_box = box(float(view_bbox[0]), float(view_bbox[1]), float(view_bbox[2]), float(view_bbox[3]))
+    elif page_index is not None and pdf_backdrops:
+        pb = next((bd for bd in pdf_backdrops if bd.get("page_index") == page_index), pdf_backdrops[0])
+        ex = pb["extent"]
+        scope_box = box(ex[0], ex[2], ex[1], ex[3])
+    if scope_box is not None:
+        items = [it for it in items if it.geom is not None and not it.geom.is_empty and scope_box.intersects(it.geom)]
+        block_refs = [br for br in block_refs if br.geom is not None and scope_box.intersects(br.geom)]
+        texts = [t for t in texts if scope_box.contains(Point(t.x, t.y))]
+        pdf_backdrops = [bd for bd in pdf_backdrops if scope_box.intersects(box(bd["extent"][0], bd["extent"][2], bd["extent"][1], bd["extent"][3]))]
 
     bg_lines: list[list[tuple[float, float]]] = []
     fg_lines: list[list[tuple[float, float]]] = []
@@ -299,8 +333,13 @@ def render_layer_disambiguation(
             if br.layer != target_layer:
                 other_brefs_in_zoom.append((float(br.geom.x), float(br.geom.y), bname))
 
-    # 1. Render Overview PNG (15% dimmed base + bright #FF1E1E highlight + zoom callout frame)
-    fig, ax = plt.subplots(figsize=(10, 7.5), dpi=160)
+    # 1. Render Overview PNG (adaptive aspect ratio prevents dead whitespace on multi-page PDF strips!)
+    ov_w_raw = max(1e-3, canvas_bbox[2] - canvas_bbox[0])
+    ov_h_raw = max(1e-3, canvas_bbox[3] - canvas_bbox[1])
+    ov_aspect = ov_w_raw / ov_h_raw
+    fig_w = min(22.0, max(9.5, 6.2 * min(ov_aspect, 3.5)))
+    fig_h = max(5.2, min(9.0, fig_w / max(0.75, min(ov_aspect, 3.6))))
+    fig, ax = plt.subplots(figsize=(fig_w, fig_h), dpi=160)
     fig.patch.set_facecolor("#FFFFFF")
     ax.set_facecolor("#FFFFFF")
     for bd in pdf_backdrops:
@@ -376,7 +415,9 @@ def render_layer_disambiguation(
         if zoom_bbox[0] <= t.x <= zoom_bbox[2] and zoom_bbox[1] <= t.y <= zoom_bbox[3]
     ][:28]
     for te in texts_in_zoom:
-        lbl = te.text.replace("\n", " ").strip()[:32]
+        lbl = _sanitize_mpl_text(te.text.replace("\n", " "))[:32]
+        if not lbl:
+            continue
         ax2.annotate(
             lbl,
             (te.x, te.y),
@@ -804,7 +845,21 @@ def render_dxf_quantity_proofs(
             draw_cx = (c_bbox[0] + c_bbox[2]) * 0.5
             draw_cy = (c_bbox[1] + c_bbox[3]) * 0.5
 
+        # Only include CAL REF anchors in zoom bounds if they are spatially near the target geometry (<= 2.2x target span)!
+        # Prevents distant CAL REF anchors from zooming out 4x and shooting 50m leader lines!
+        geom_bounds_only = list(g_bounds)
+        if geom_bounds_only:
+            t_gx0 = min(b[0] for b in geom_bounds_only)
+            t_gy0 = min(b[1] for b in geom_bounds_only)
+            t_gx1 = max(b[2] for b in geom_bounds_only)
+            t_gy1 = max(b[3] for b in geom_bounds_only)
+            t_span = max(3.0, t_gx1 - t_gx0, t_gy1 - t_gy0)
+        else:
+            t_gx0, t_gy0, t_gx1, t_gy1 = c_bbox[0], c_bbox[1], c_bbox[2], c_bbox[3]
+            t_span = max(3.0, t_gx1 - t_gx0, t_gy1 - t_gy0)
+
         cal_items_to_label: list[tuple[float, float, str, bool, float, float]] = []
+        offscreen_cal_badges: list[str] = []
         if calibration_anchors:
             for anc in calibration_anchors[:2]:
                 p1 = anc.get("p1_mm")
@@ -812,12 +867,20 @@ def render_dxf_quantity_proofs(
                 if isinstance(p1, list) and len(p1) == 2 and isinstance(p2, list) and len(p2) == 2:
                     ax1_m, ay1_m = float(p1[0]) * unit_scale_to_m, float(p1[1]) * unit_scale_to_m
                     ax2_m, ay2_m = float(p2[0]) * unit_scale_to_m, float(p2[1]) * unit_scale_to_m
+                    cal_lbl = _sanitize_mpl_text(str(anc.get("label") or "CAL REF").replace("\u2014", "-").replace("|", "-"))[:68]
+                    acx, acy = (ax1_m + ax2_m) * 0.5, (ay1_m + ay2_m) * 0.5
+                    dist_to_target = math.hypot(
+                        max(0.0, t_gx0 - acx, acx - t_gx1),
+                        max(0.0, t_gy0 - acy, acy - t_gy1),
+                    )
                     ax.plot([ax1_m, ax2_m], [ay1_m, ay2_m], color="#0F766E", linewidth=2.4, linestyle="-", zorder=6)
                     ax.scatter([ax1_m, ax2_m], [ay1_m, ay2_m], c="#0F766E", s=34, marker="|", linewidths=2.0, zorder=6)
-                    cal_lbl = str(anc.get("label") or "CAL REF").replace("\u2014", "-").replace("|", "-")[:68]
-                    is_horiz = abs(ax2_m - ax1_m) >= abs(ay2_m - ay1_m)
-                    cal_items_to_label.append(((ax1_m + ax2_m) * 0.5, (ay1_m + ay2_m) * 0.5, cal_lbl, is_horiz, ax1_m, ay1_m))
-                    g_bounds.append([min(ax1_m, ax2_m), min(ay1_m, ay2_m), max(ax1_m, ax2_m), max(ay1_m, ay2_m)])
+                    if dist_to_target <= t_span * 1.4:
+                        is_horiz = abs(ax2_m - ax1_m) >= abs(ay2_m - ay1_m)
+                        cal_items_to_label.append((acx, acy, cal_lbl, is_horiz, ax1_m, ay1_m))
+                        g_bounds.append([min(ax1_m, ax2_m), min(ay1_m, ay2_m), max(ax1_m, ax2_m), max(ay1_m, ay2_m)])
+                    elif cal_lbl:
+                        offscreen_cal_badges.append(cal_lbl)
 
         if g_bounds:
             gx0 = min(b[0] for b in g_bounds)
@@ -895,6 +958,20 @@ def render_dxf_quantity_proofs(
                     renderer=agg_renderer,
                     ax_bb=ax_pixel_bb,
                 )
+        if offscreen_cal_badges and not cal_items_to_label:
+            ax.text(
+                0.015,
+                0.982,
+                f"Sheet Scale Ref: {offscreen_cal_badges[0]}",
+                transform=ax.transAxes,
+                ha="left",
+                va="top",
+                fontsize=6.8,
+                color="#0F766E",
+                fontweight="bold",
+                bbox={"boxstyle": "round,pad=0.2", "fc": "#F0FDFA", "ec": "#0F766E", "alpha": 0.90},
+                zorder=8,
+            )
 
         # Priority 2: Place up to 12 spatially separated entity callouts via farthest-point sampling in pixel space!
         selected_callouts: list[tuple[float, float, str]] = []

@@ -624,45 +624,122 @@ def compute_paired_wall_centerlines(
     for group in by_angle.values():
         group.sort(key=lambda x: x[0])
         n = len(group)
+
+        # Stage A: Periodic Parallel Hatch / Decking / Stair-Tread Rejection (zero-hardcode!)
+        # A periodic array of >= 5 equally-spaced parallel overlapping lines (CV < 0.25, spacing <= max_thickness)
+        # is decking planks, roof battens, linear hatching, or stair treads — NEVER double-line walls!
+        hatch_excluded: set[int] = set()
+        if n >= 5:
+            # Find chains along ascending rho that overlap longitudinally with their predecessor
+            visited_chain: set[int] = set()
+            for start_i in range(n):
+                if start_i in visited_chain:
+                    continue
+                chain = [start_i]
+                gaps: list[float] = []
+                cur = start_i
+                for nxt in range(start_i + 1, n):
+                    rho_c, sc, ec, _, _, _ = group[cur]
+                    rho_n, sn, en, _, _, _ = group[nxt]
+                    d_cn = rho_n - rho_c
+                    if d_cn > max_thickness_raw:
+                        break
+                    if d_cn < min_thickness_raw * 0.45:
+                        continue
+                    ov_cn = min(ec, en) - max(sc, sn)
+                    min_l = min(ec - sc, en - sn)
+                    if min_l > 1e-5 and ov_cn >= min_l * 0.60:
+                        chain.append(nxt)
+                        gaps.append(d_cn)
+                        cur = nxt
+                if len(chain) >= 5 and gaps:
+                    mean_g = sum(gaps) / len(gaps)
+                    if mean_g >= min_thickness_raw * 0.5:
+                        var_g = sum((g - mean_g) ** 2 for g in gaps) / len(gaps)
+                        cv_g = math.sqrt(var_g) / mean_g
+                        if cv_g <= 0.22:
+                            for ci in chain:
+                                hatch_excluded.add(group[ci][5])
+                                visited_chain.add(ci)
+
+        # Stage B: Nearest-First Mutual Optimal Pairing (pairs tightest true wall/pipe faces first so adjacent
+        # parallel pipes or double walls never steal each other's opposite face!)
+        cand_pairs: list[tuple[float, float, int, int]] = []
         for i in range(n):
             rho_i, s_i, e_i, _, _, idx_i = group[i]
-            len_i = e_i - s_i
-            if consumed[idx_i] >= len_i * 0.95:
+            if idx_i in hatch_excluded:
                 continue
-            best_j = -1
-            best_overlap = 0.0
-            best_dist = 0.0
             for j in range(i + 1, n):
                 rho_j, s_j, e_j, _, _, idx_j = group[j]
+                if idx_j in hatch_excluded:
+                    continue
                 dist = abs(rho_j - rho_i)
                 if dist < min_thickness_raw:
                     continue
                 if dist > max_thickness_raw:
                     break
-                len_j = e_j - s_j
-                if consumed[idx_j] >= len_j * 0.95:
-                    continue
                 ov = min(e_i, e_j) - max(s_i, s_j)
-                if ov > max(min_thickness_raw * 0.5, 1e-4) and ov > best_overlap:
-                    best_overlap = ov
-                    best_j = j
-                    best_dist = dist
-            if best_j != -1:
-                _, s_j, e_j, _, _, idx_j = group[best_j]
-                avail_i = max(0.0, seg_lengths[idx_i] - consumed[idx_i])
-                avail_j = max(0.0, seg_lengths[idx_j] - consumed[idx_j])
-                paired_span = min(best_overlap, avail_i, avail_j)
-                if paired_span > 1e-5:
-                    # QS Mean-Girth Corner Rule (NRM2/POMI): when outer wall face overhangs inner face at L-corners
-                    # by <= 2.5 * wall_thickness, true centerline length is the mean of the two paired face spans!
-                    overhang_i = max(0.0, avail_i - paired_span)
-                    overhang_j = max(0.0, avail_j - paired_span)
-                    use_i = paired_span + (overhang_i if overhang_i <= 2.5 * best_dist else 0.0)
-                    use_j = paired_span + (overhang_j if overhang_j <= 2.5 * best_dist else 0.0)
-                    consumed[idx_i] += use_i
-                    consumed[idx_j] += use_j
-                    centerline_acc += 0.5 * (use_i + use_j)
-                    thicknesses.append(round(best_dist, 4))
+                if ov > max(min_thickness_raw * 0.5, 1e-4):
+                    cand_pairs.append((dist, -ov, i, j))
+        cand_pairs.sort(key=lambda t: (t[0], t[1]))
+
+        # Stage C: Track generated centerlines per angle group to collapse 4-line cavity-wall double counting!
+        # (e.g., outer brick leaf + 100mm cavity + inner block leaf -> 2 parallel paired leaves within 0.55*max_thk collapse to 1x!)
+        emitted_centerlines: list[tuple[float, float, float]] = []  # (rho_mid, s_mid, e_mid)
+        cavity_band = max(min_thickness_raw * 1.5, max_thickness_raw * 0.55)
+
+        for dist, neg_ov, i, j in cand_pairs:
+            rho_i, s_i, e_i, _, _, idx_i = group[i]
+            rho_j, s_j, e_j, _, _, idx_j = group[j]
+            len_i = e_i - s_i
+            len_j = e_j - s_j
+            if consumed[idx_i] >= len_i * 0.95 or consumed[idx_j] >= len_j * 0.95:
+                continue
+            avail_i = max(0.0, seg_lengths[idx_i] - consumed[idx_i])
+            avail_j = max(0.0, seg_lengths[idx_j] - consumed[idx_j])
+            ov_span = -neg_ov
+            paired_span = min(ov_span, avail_i, avail_j)
+            if paired_span <= 1e-5:
+                continue
+            # QS Mean-Girth Corner Rule (NRM2/POMI)
+            overhang_i = max(0.0, avail_i - paired_span)
+            overhang_j = max(0.0, avail_j - paired_span)
+            use_i = paired_span + (overhang_i if overhang_i <= 2.5 * dist else 0.0)
+            use_j = paired_span + (overhang_j if overhang_j <= 2.5 * dist else 0.0)
+            cl_add = 0.5 * (use_i + use_j)
+
+            # Cavity-wall deduplication: check if this centerline overlaps an already-emitted parallel centerline
+            # within cavity_band (only collapse when both faces have wall-like spacing, not two distinct parallel pipes
+            # whose center-to-center distance exceeds cavity_band).
+            rho_mid = 0.5 * (rho_i + rho_j)
+            s_ov = max(s_i, s_j)
+            e_ov = min(e_i, e_j)
+            dup_intervals: list[tuple[float, float]] = []
+            for prev_rho, prev_s, prev_e in emitted_centerlines:
+                if abs(prev_rho - rho_mid) <= cavity_band:
+                    ds = max(s_ov, prev_s)
+                    de = min(e_ov, prev_e)
+                    if de > ds + 1e-5:
+                        dup_intervals.append((ds, de))
+            dup_len = 0.0
+            if dup_intervals:
+                dup_intervals.sort()
+                cs, ce = dup_intervals[0]
+                for ns, ne in dup_intervals[1:]:
+                    if ns <= ce:
+                        ce = max(ce, ne)
+                    else:
+                        dup_len += ce - cs
+                        cs, ce = ns, ne
+                dup_len += ce - cs
+
+            consumed[idx_i] += use_i
+            consumed[idx_j] += use_j
+            net_cl = max(0.0, cl_add - dup_len)
+            centerline_acc += net_cl
+            if net_cl > 1e-5:
+                thicknesses.append(round(dist, 4))
+                emitted_centerlines.append((rho_mid, s_ov, e_ov))
 
     paired_both_faces = sum(consumed.values())
     median_thk = sorted(thicknesses)[len(thicknesses) // 2] if thicknesses else 0.0

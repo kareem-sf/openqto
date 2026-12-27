@@ -42,13 +42,15 @@ def package_qto_deliverable_zip(
     license_info: LicenseInfo | None = None,
     calculation_id: str = "",
     source_files: Sequence[str] = (),
+    active_proof_files: Sequence[str] | None = None,
 ) -> Path:
-    """Bundles the QTO workbook and its visual proofs folder into a portable ZIP with provenance comment."""
+    """Bundles the QTO workbook and its active visual proofs into a portable ZIP with provenance comment."""
     active_license = license_info if license_info is not None else resolve_active_license()
     xlsx_abs = xlsx_path.resolve()
     base_dir = xlsx_abs.parent
     zip_abs = zip_out_path.resolve()
     zip_abs.parent.mkdir(parents=True, exist_ok=True)
+    active_set = {Path(p).resolve() for p in active_proof_files} if active_proof_files is not None else None
 
     with zipfile.ZipFile(str(zip_abs), "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.comment = active_license.zip_comment_bytes(
@@ -60,6 +62,8 @@ def package_qto_deliverable_zip(
             proofs_abs = proofs_dir.resolve()
             for img in sorted(proofs_abs.rglob("*")):
                 if not img.is_file():
+                    continue
+                if active_set is not None and img.resolve() not in active_set:
                     continue
                 try:
                     arc = img.relative_to(base_dir).as_posix()
@@ -1023,10 +1027,10 @@ def _populate_qto_detail_worksheet(
                 footer_notes.append(cleaned)
     if deferred_layers:
         lbl_def = "بنود مؤجلة" if is_rtl else "Deferred items"
-        footer_notes.append(f"{lbl_def}: {', '.join(deferred_layers[:20])}.")
+        footer_notes.append(_clean_display_text(f"{lbl_def}: {', '.join(deferred_layers[:20])}.", is_rtl=is_rtl))
     if include_project_meta_notes and excluded_layers:
         lbl_exc = "طبقات رموز وملاحظات مستبعدة" if is_rtl else "Excluded annotation layers"
-        footer_notes.append(f"{lbl_exc} ({len(excluded_layers)}): {', '.join(excluded_layers[:20])}.")
+        footer_notes.append(_clean_display_text(f"{lbl_exc} ({len(excluded_layers)}): {', '.join(excluded_layers[:20])}.", is_rtl=is_rtl))
 
     footer_start_row = cur_row + 2
     footer_end_row = cur_row
@@ -1355,10 +1359,10 @@ def _populate_summary_worksheet(
             summary_notes.append(cleaned)
     if result.deferred_layers:
         lbl_def = "بنود مؤجلة" if is_rtl else "Deferred items"
-        summary_notes.append(f"{lbl_def}: {', '.join(result.deferred_layers[:20])}.")
+        summary_notes.append(_clean_display_text(f"{lbl_def}: {', '.join(result.deferred_layers[:20])}.", is_rtl=is_rtl))
     if result.excluded_layers:
         lbl_exc = "طبقات رموز وملاحظات مستبعدة" if is_rtl else "Excluded annotation layers"
-        summary_notes.append(f"{lbl_exc} ({len(result.excluded_layers)}): {', '.join(result.excluded_layers[:20])}.")
+        summary_notes.append(_clean_display_text(f"{lbl_exc} ({len(result.excluded_layers)}): {', '.join(result.excluded_layers[:20])}.", is_rtl=is_rtl))
 
     notes_start_row = rollup_end_row + 2
     notes_end_row = notes_start_row

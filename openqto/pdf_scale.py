@@ -831,6 +831,9 @@ def calibrate_pdf_page_scale(
         res.stated_scale_text = best_lbl
         res.stated_scale_den = best_den
         res.stated_scale_to_m = best_den / 1000.0
+        # An explicit numeric scale (e.g. 1" = 10'-0", 1:300) overrides stray corner inset "NTS" labels!
+        if stated_cands[0][0] == 0:
+            res.is_nts = False
 
     # Hard NTS guard: never run dimension-pair scale verification on explicitly NTS sheets/tables
     if res.is_nts and res.stated_scale_den is None:
@@ -911,13 +914,33 @@ def calibrate_pdf_page_scale(
         res.verified_scale_den = verified_s * 1000.0
         if len(scales) >= 2:
             res.residual_pct = ((scales[-1] - scales[0]) / max(verified_s, 1e-9)) * 100.0
-        # Check X vs Y anisotropy if both axes present
+        # Check X vs Y anisotropy via independent per-axis RANSAC BEFORE global pruning!
+        # (If X is warped +8% vs Y, global 2.5% RANSAC prunes X as outliers, hiding true printer anisotropy!)
+        def _axis_consensus(axis_tag: str) -> tuple[float | None, int]:
+            ax_vals = sorted(a.implied_scale_to_m for a in anchors if a.axis == axis_tag and a.source != "SCALE_BAR")
+            if not ax_vals:
+                return None, 0
+            best_c: list[float] = []
+            for v in ax_vals:
+                cl = [u for u in ax_vals if abs(u - v) / max(v, 1e-9) <= tol]
+                if len(cl) > len(best_c):
+                    best_c = cl
+            return (best_c[len(best_c) // 2], len(best_c)) if best_c else (None, 0)
+
         xs = [a.implied_scale_to_m for a in best_cluster if a.axis == "X"]
         ys = [a.implied_scale_to_m for a in best_cluster if a.axis == "Y"]
-        if xs and ys:
+        ax_mx, ax_nx = _axis_consensus("X")
+        ax_my, ax_ny = _axis_consensus("Y")
+        if ax_mx is not None and ax_my is not None and ax_nx >= 2 and ax_ny >= 2:
+            res.anisotropic_drift_pct = (abs(ax_mx - ax_my) / max((ax_mx + ax_my) * 0.5, 1e-9)) * 100.0
+        elif xs and ys:
             mx = sorted(xs)[len(xs) // 2]
             my = sorted(ys)[len(ys) // 2]
             res.anisotropic_drift_pct = (abs(mx - my) / max((mx + my) * 0.5, 1e-9)) * 100.0
+
+        # Verified geometric scale anchors disprove stray NTS labels on corner details/notes!
+        if has_sb or len(best_cluster) >= 2:
+            res.is_nts = False
 
         res.verification_method = "SCALE_BAR_VERIFIED" if has_sb else "DIM_PAIR_VERIFIED"
         all_bare_only = all(parse_dimension_string_to_m(a.label)[1].startswith("bare") for a in best_cluster if a.source != "SCALE_BAR")

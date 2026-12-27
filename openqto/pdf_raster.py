@@ -969,10 +969,30 @@ def _reconstruct_ocr_schedule_from_crop(
         if any(rdict.values()):
             data_rows.append(rdict)
 
-    if not data_rows:
+    if len(data_rows) < 2 or len(headers) > 12:
         return spans, None, eng
 
+    # Tabular quality & photo-noise guard: reject satellite maps / site photos / redline scans OCR'd into sparse garbage!
+    total_cells = len(data_rows) * len(headers)
+    non_empty = [str(v).strip() for rd in data_rows for v in rd.values() if str(v).strip()]
+    occ = len(non_empty) / max(1, total_cells)
+    if occ < 0.45:
+        return spans, None, eng
+    has_num = any(any(ch.isdigit() for ch in c) for c in non_empty)
+    if not has_num:
+        return spans, None, eng
+    garbage_cells = sum(
+        1 for c in non_empty if (len(c) == 1 and not c.isalnum()) or (sum(ch.isalnum() for ch in c) / max(1, len(c)) < 0.45)
+    )
+    if garbage_cells / max(1, len(non_empty)) > 0.35:
+        return spans, None, eng
     low_all = f"{title} {' '.join(headers)}".lower()
+    # If >= 6 columns, require at least one engineering schedule keyword in title or headers (blocks dense map labels)
+    if len(headers) >= 6 and not any(
+        k in low_all
+        for k in ("mark", "type", "size", "qty", "width", "height", "door", "window", "schedule", "model", "cfm", "unit", "beam", "column", "finish", "note", "desc")
+    ):
+        return spans, None, eng
     stype = "DOOR_WINDOW" if any(k in low_all for k in ("door", "window", "opening", "mark", "أبواب", "شبابيك")) else "GENERIC"
     sched = ExtractedSchedule(
         schedule_id=f"PDF_RASTER_SCHED_{page_index_1based}_{sched_id}",

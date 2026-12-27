@@ -51,7 +51,7 @@ Act as a **Senior Technical Office & Quantity Surveying (QS) Lead** speaking eng
 
 **Command Reference** (use `python scripts/openqto_run.py` instead of `openqto` in bundled Skill mode):
 - `openqto inspect <file1> [file2 ...] -o inspection.json`
-- `openqto disambiguate <file1> [file2 ...] --layers <L1> [L2 ...] --out-dir previews/`
+- `openqto disambiguate <file1> [file2 ...] --layers <L1> [L2 ...] [--page N | --view VIEW_ID] --out-dir previews/` (repeatable `-l <L>` also supported)
 - `openqto validate <file1> [file2 ...] --inspection inspection.json --mapping mapping.json`
 - `openqto calculate <file1> [file2 ...] --inspection inspection.json --mapping mapping.json --sheet-spec sheet_spec.json --out-dir QTO_<Name>`
 

@@ -66,10 +66,68 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
     if adapter.__class__.__name__ not in ("DXFAdapter", "PDFAdapter"):
         print(json.dumps({"status": "ERROR", "message": "Layer visual disambiguation applies to DWG, DXF, and PDF files."}))
         return 1
+    target_layers: list[str] = []
+    for lyr in list(args.layer or []) + list(args.layers or []):
+        if lyr and lyr not in target_layers:
+            target_layers.append(lyr)
+    if not target_layers:
+        print(json.dumps({"status": "ERROR", "message": "Provide at least one target layer via -l/--layer or --layers."}))
+        return 2
     out_dir = Path(args.out_dir).resolve()
+    page_filter = getattr(args, "page", None)
+    view_bbox = None
+    view_id = getattr(args, "view", None)
+    if view_id:
+        insp_v = adapter.inspect()
+        matched_v = next((v for v in insp_v.views if v.view_id == view_id), None)
+        if matched_v is not None:
+            view_bbox = matched_v.bbox
+            if matched_v.page_index is not None and page_filter is None:
+                page_filter = int(matched_v.page_index)
+    # Preload entities & PDF raster backdrops ONCE across all requested layers (cuts multi-page disambiguate from minutes to seconds!)
+    preloaded_entities = adapter.extract_entities()
+    preloaded_backdrops: list[dict[str, object]] | None = None
+    if adapter.__class__.__name__ == "PDFAdapter":
+        from pypdf import PdfReader
+
+        from .pdf_raster import deskew_rgb_image, render_pdf_page_rgb
+
+        preloaded_backdrops = []
+        readers_cache: dict[str, PdfReader] = {}
+        for prec in adapter.get_page_records():  # type: ignore[union-attr]
+            gpi = int(prec.get("global_page_index", 0))
+            if page_filter is not None and gpi != int(page_filter):
+                continue
+            sf = str(prec.get("source_file") or "")
+            if not sf or not Path(sf).exists():
+                continue
+            if sf not in readers_cache:
+                try:
+                    readers_cache[sf] = PdfReader(sf)
+                except Exception:
+                    continue
+            if int(prec.get("raw_path_op_count", 0)) > 120_000 and str(prec.get("page_mode", "")) == "TRUE_VECTOR":
+                continue
+            rgb = render_pdf_page_rgb(Path(sf), readers_cache[sf], int(prec.get("local_page_index", 1)), dpi=140)
+            if rgb is not None:
+                skew_deg = float(prec.get("skew_deg_corrected", 0.0) or 0.0)
+                if abs(skew_deg) >= 0.25:
+                    rgb = deskew_rgb_image(rgb, skew_deg)
+                x0 = float(prec.get("x_offset_mm", 0.0))
+                pw = float(prec.get("paper_width_mm", 297.0))
+                ph = float(prec.get("paper_height_mm", 210.0))
+                preloaded_backdrops.append({"rgb": rgb, "extent": [x0, x0 + pw, 0.0, ph], "page_index": gpi})
     results = []
-    for lyr in args.layer:
-        res = render_layer_disambiguation(adapter, target_layer=lyr, out_dir=out_dir)
+    for lyr in target_layers:
+        res = render_layer_disambiguation(
+            adapter,
+            target_layer=lyr,
+            out_dir=out_dir,
+            page_index=page_filter,
+            view_bbox=view_bbox,
+            preloaded_entities=preloaded_entities,
+            preloaded_backdrops=preloaded_backdrops,
+        )
         results.append(res)
     print(json.dumps({"status": "OK", "renders": results}, ensure_ascii=False, indent=2))
     return 0
@@ -137,6 +195,12 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         proofs_dir=proofs_dir,
         license_info=active_license,
     )
+    active_proof_files: list[str] = []
+    for grp in qto_res.groups:
+        active_proof_files.extend(grp.proof_images)
+    for psec in qto_res.plan_sections:
+        for grp in psec.groups:
+            active_proof_files.extend(grp.proof_images)
     pkg_zip = package_qto_deliverable_zip(
         xlsx_path=excel_out,
         proofs_dir=proofs_dir,
@@ -144,6 +208,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         license_info=active_license,
         calculation_id=qto_res.calculation_id,
         source_files=qto_res.source_files,
+        active_proof_files=active_proof_files,
     )
 
     print(json.dumps({
@@ -221,7 +286,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_dis = sub.add_parser("disambiguate", help="Render high-contrast overview + zoom PNGs for ambiguous CAD/PDF layer(s)")
     p_dis.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, or .pdf file(s)")
-    p_dis.add_argument("-l", "--layer", action="append", required=True, help="Target layer or PDF style cluster name (repeatable)")
+    p_dis.add_argument("-l", "--layer", action="append", default=[], help="Target layer or PDF style cluster name (repeatable)")
+    p_dis.add_argument("--layers", nargs="+", default=[], help="One or more target layers or PDF style cluster names")
+    p_dis.add_argument("--page", type=int, help="Optional 1-based global page index to focus multi-page PDF previews")
+    p_dis.add_argument("--view", help="Optional view_id from inspection.json to focus multi-view previews")
     p_dis.add_argument("-d", "--out-dir", required=True, help="Output directory for PNG renders")
     p_dis.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
     p_dis.set_defaults(func=_cmd_disambiguate)
