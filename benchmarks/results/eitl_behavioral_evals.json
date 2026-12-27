@@ -57,7 +57,7 @@
       "passed": true,
       "error_code": "E_EITL_GATE_LOCKED",
       "violations": [
-        "Layer 'A-WALL-200' requests 'vertical_wall_area' on an ELEVATION/SECTION view (['ELEVATION']); extruding 2D vertical elevations by floor height is physically invalid."
+        "Layer 'A-WALL-200' requests 'vertical_wall_area' on an ELEVATION/SECTION view (['ELEVATION']); extruding 2D vertical elevations by floor height is physically invalid. Use 2D modes ('raw_length' / 'closed_polygon_area') or omit elevation view_ids."
       ]
     },
     {
@@ -65,7 +65,7 @@
       "passed": true,
       "error_code": "E_UNGROUNDED_DIMENSION_HALLUCINATION",
       "violations": [
-        "E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer 'A-WALL-200' specifies height_m=3.0 in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref from the drawing."
+        "E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer 'A-WALL-200' specifies height_m=3.0 in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref (valid formats: 'LEVEL_DELTA:...', 'SCHEDULE:<id>', 'CALLOUT:<text>', or 'USER_EXPLICIT_PROMPT')."
       ]
     },
     {

@@ -14,6 +14,7 @@ if not _FORCE_PURE:
     try:
         from shapely.geometry import LineString, MultiLineString, MultiPolygon, Point, Polygon, box  # type: ignore[import-not-found]
         from shapely.geometry.base import BaseGeometry  # type: ignore[import-not-found]
+        from shapely.ops import unary_union  # type: ignore[import-not-found]
         from shapely.strtree import STRtree  # type: ignore[import-not-found]
 
         HAS_SHAPELY = True
@@ -163,6 +164,179 @@ if not HAS_SHAPELY:
         py = ((x1 * y2 - y1 * x2) * (y3 - y4) - (y1 - y2) * (x3 * y4 - y3 * x4)) / denom
         return (px, py)
 
+    def _clip_ring_halfplane(
+        ring: Sequence[tuple[float, float]],
+        cp1: tuple[float, float],
+        cp2: tuple[float, float],
+        *,
+        keep_left: bool = True,
+    ) -> list[tuple[float, float]]:
+        pts = list(ring[:-1] if len(ring) >= 2 and ring[0] == ring[-1] else ring)
+        if len(pts) < 3:
+            return []
+        sign = 1.0 if keep_left else -1.0
+        out: list[tuple[float, float]] = []
+        s = pts[-1]
+        for e in pts:
+            e_in = sign * _orient(cp1[0], cp1[1], cp2[0], cp2[1], e[0], e[1]) >= -1e-9
+            s_in = sign * _orient(cp1[0], cp1[1], cp2[0], cp2[1], s[0], s[1]) >= -1e-9
+            if e_in:
+                if not s_in:
+                    out.append(_line_intersection(s, e, cp1, cp2))
+                out.append(e)
+            elif s_in:
+                out.append(_line_intersection(s, e, cp1, cp2))
+            s = e
+        # Collapse consecutive near-identical vertices
+        clean: list[tuple[float, float]] = []
+        for p in out:
+            if not clean or math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 1e-9:
+                clean.append(p)
+        if len(clean) >= 2 and math.hypot(clean[0][0] - clean[-1][0], clean[0][1] - clean[-1][1]) <= 1e-9:
+            clean.pop()
+        return clean if len(clean) >= 3 and abs(_ring_signed_area(clean)) > 1e-11 else []
+
+    def _convex_hull_ring(pts: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+        uniq = sorted({(round(p[0], 9), round(p[1], 9)): p for p in pts}.values())
+        if len(uniq) <= 2:
+            return uniq
+        lower: list[tuple[float, float]] = []
+        for p in uniq:
+            while len(lower) >= 2 and _orient(lower[-2][0], lower[-2][1], lower[-1][0], lower[-1][1], p[0], p[1]) <= 1e-12:
+                lower.pop()
+            lower.append(p)
+        upper: list[tuple[float, float]] = []
+        for p in reversed(uniq):
+            while len(upper) >= 2 and _orient(upper[-2][0], upper[-2][1], upper[-1][0], upper[-1][1], p[0], p[1]) <= 1e-12:
+                upper.pop()
+            upper.append(p)
+        return lower[:-1] + upper[:-1]
+
+    def _ear_clip_ccw(ring: Sequence[tuple[float, float]]) -> list[list[tuple[float, float]]]:
+        pts = list(ring[:-1] if len(ring) >= 2 and ring[0] == ring[-1] else ring)
+        # Remove consecutive duplicates
+        clean: list[tuple[float, float]] = []
+        for p in pts:
+            if not clean or math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) > 1e-9:
+                clean.append(p)
+        if len(clean) >= 2 and math.hypot(clean[0][0] - clean[-1][0], clean[0][1] - clean[-1][1]) <= 1e-9:
+            clean.pop()
+        if len(clean) < 3:
+            return []
+        if _ring_signed_area(clean) < 0:
+            clean.reverse()
+        ok_cvx, ccw_cvx = _is_convex_ccw(clean)
+        if ok_cvx:
+            return [ccw_cvx]
+        if len(clean) > 64:
+            # Safety guard for huge non-convex rings: keep convex hull fallback
+            h = _convex_hull_ring(clean)
+            return [h] if len(h) >= 3 else []
+        tris: list[list[tuple[float, float]]] = []
+        verts = list(clean)
+        guard = len(verts) * len(verts) + 10
+        while len(verts) > 3 and guard > 0:
+            guard -= 1
+            n = len(verts)
+            clipped_ear = False
+            for i in range(n):
+                a = verts[(i - 1) % n]
+                b = verts[i]
+                c = verts[(i + 1) % n]
+                if _orient(a[0], a[1], b[0], b[1], c[0], c[1]) <= 1e-10:
+                    continue
+                tri = [a, b, c]
+                any_inside = False
+                for j in range(n):
+                    if j in ((i - 1) % n, i, (i + 1) % n):
+                        continue
+                    pj = verts[j]
+                    if (
+                        _orient(a[0], a[1], b[0], b[1], pj[0], pj[1]) >= -1e-9
+                        and _orient(b[0], b[1], c[0], c[1], pj[0], pj[1]) >= -1e-9
+                        and _orient(c[0], c[1], a[0], a[1], pj[0], pj[1]) >= -1e-9
+                    ):
+                        any_inside = True
+                        break
+                if not any_inside:
+                    if abs(_ring_signed_area(tri)) > 1e-11:
+                        tris.append(tri)
+                    verts.pop(i)
+                    clipped_ear = True
+                    break
+            if not clipped_ear:
+                break
+        if len(verts) == 3 and abs(_ring_signed_area(verts)) > 1e-11:
+            tris.append(verts)
+        return tris
+
+    def _split_convex_by_convex(
+        subj_ccw: list[tuple[float, float]],
+        clip_ccw: list[tuple[float, float]],
+    ) -> tuple[list[tuple[float, float]] | None, list[list[tuple[float, float]]]]:
+        """Splits convex polygon subj_ccw by convex clip_ccw into (exact_inside, disjoint_outside_pieces)."""
+        rem: list[tuple[float, float]] = list(subj_ccw)
+        outside: list[list[tuple[float, float]]] = []
+        m = len(clip_ccw)
+        for i in range(m):
+            cp1 = clip_ccw[i]
+            cp2 = clip_ccw[(i + 1) % m]
+            out_half = _clip_ring_halfplane(rem, cp1, cp2, keep_left=False)
+            if out_half:
+                outside.append(out_half)
+            rem = _clip_ring_halfplane(rem, cp1, cp2, keep_left=True)
+            if not rem:
+                return None, [subj_ccw]
+        return rem, outside
+
+    def _flatten_polys(geom: BaseGeometry) -> list[Polygon]:
+        if isinstance(geom, Polygon):
+            return [] if geom.is_empty else [geom]
+        if isinstance(geom, MultiPolygon):
+            return [g for g in geom.geoms if not g.is_empty]
+        return []
+
+    def _wrap_polys(polys: list[Polygon]) -> BaseGeometry:
+        valid = [p for p in polys if not p.is_empty and p.area > 1e-11]
+        if not valid:
+            return Polygon([])
+        return valid[0] if len(valid) == 1 else MultiPolygon(valid)
+
+    def _subtract_convex_list(
+        pieces: list[list[tuple[float, float]]],
+        clip_convex_list: list[list[tuple[float, float]]],
+    ) -> list[list[tuple[float, float]]]:
+        cur = list(pieces)
+        for clip_c in clip_convex_list:
+            if not cur:
+                break
+            nxt: list[list[tuple[float, float]]] = []
+            c_xs = [p[0] for p in clip_c]
+            c_ys = [p[1] for p in clip_c]
+            cb = (min(c_xs), min(c_ys), max(c_xs), max(c_ys))
+            for subj in cur:
+                s_xs = [p[0] for p in subj]
+                s_ys = [p[1] for p in subj]
+                sb = (min(s_xs), min(s_ys), max(s_xs), max(s_ys))
+                if not _bounds_intersect(sb, cb):
+                    nxt.append(subj)
+                    continue
+                _ins, outs = _split_convex_by_convex(subj, clip_c)
+                nxt.extend(outs)
+            cur = nxt
+        return cur
+
+    def _polygon_to_convex_pieces(poly: Polygon) -> list[list[tuple[float, float]]]:
+        if poly.is_empty:
+            return []
+        pieces = _ear_clip_ccw(poly.exterior.coords)
+        for h in poly.interiors:
+            if len(h.coords) >= 4:
+                h_cvx = _ear_clip_ccw(h.coords)
+                if h_cvx:
+                    pieces = _subtract_convex_list(pieces, h_cvx)
+        return pieces
+
     def _clip_segment_to_convex(
         p0: tuple[float, float],
         p1: tuple[float, float],
@@ -267,6 +441,13 @@ if not HAS_SHAPELY:
         def difference(self, other: BaseGeometry) -> BaseGeometry:
             return self
 
+        def symmetric_difference(self, other: BaseGeometry) -> BaseGeometry:
+            return self.difference(other).union(other.difference(self))
+
+        @property
+        def convex_hull(self) -> BaseGeometry:
+            return self
+
     class Point(BaseGeometry):
         geom_type = "Point"
 
@@ -338,6 +519,37 @@ if not HAS_SHAPELY:
                 return Point(0.0, 0.0)
             mid = self.coords[len(self.coords) // 2]
             return Point(mid[0], mid[1])
+
+        def interpolate(self, distance: float, normalized: bool = False) -> Point:
+            if not self.coords:
+                return Point(0.0, 0.0)
+            if len(self.coords) == 1:
+                return Point(self.coords[0][0], self.coords[0][1])
+            tot = self.length
+            target = (distance * tot) if normalized else float(distance)
+            if target <= 0.0 or tot <= 1e-12:
+                return Point(self.coords[0][0], self.coords[0][1])
+            if target >= tot:
+                return Point(self.coords[-1][0], self.coords[-1][1])
+            acc = 0.0
+            for i in range(len(self.coords) - 1):
+                x0, y0 = self.coords[i]
+                x1, y1 = self.coords[i + 1]
+                sl = math.hypot(x1 - x0, y1 - y0)
+                if acc + sl >= target and sl > 1e-12:
+                    t = (target - acc) / sl
+                    return Point(x0 + t * (x1 - x0), y0 + t * (y1 - y0))
+                acc += sl
+            return Point(self.coords[-1][0], self.coords[-1][1])
+
+        @property
+        def convex_hull(self) -> BaseGeometry:
+            h = _convex_hull_ring(self.coords)
+            if len(h) >= 3:
+                return Polygon(h)
+            if len(h) == 2:
+                return LineString(h)
+            return Point(h[0][0], h[0][1]) if h else Polygon([])
 
         def distance(self, other: BaseGeometry) -> float:
             if self.is_empty or other.is_empty:
@@ -573,60 +785,96 @@ if not HAS_SHAPELY:
                 return any(self.intersects(g) for g in other.geoms)
             return False
 
+        @property
+        def convex_hull(self) -> BaseGeometry:
+            if not self.exterior.coords:
+                return Polygon([])
+            h = _convex_hull_ring(self.exterior.coords[:-1])
+            if len(h) >= 3:
+                return Polygon(h)
+            if len(h) == 2:
+                return LineString(h)
+            return Point(h[0][0], h[0][1]) if h else Polygon([])
+
         def intersection(self, other: BaseGeometry) -> BaseGeometry:
             if self.is_empty or other.is_empty or not _bounds_intersect(self.bounds, other.bounds):
                 return Polygon([])
             if isinstance(other, LineString):
                 return other.intersection(self)
             if isinstance(other, Polygon):
-                ok_a, ccw_a = _is_convex_ccw(self.exterior.coords)
-                ok_b, ccw_b = _is_convex_ccw(other.exterior.coords)
-                if ok_b:
-                    clipped = _clip_polygon_sutherland_hodgman(self.exterior.coords, ccw_b)
-                    return Polygon(clipped) if len(clipped) >= 3 else Polygon([])
-                if ok_a:
-                    clipped = _clip_polygon_sutherland_hodgman(other.exterior.coords, ccw_a)
-                    return Polygon(clipped) if len(clipped) >= 3 else Polygon([])
-                # General non-convex fallback: clip by intersection of bounding boxes
-                ax0, ay0, ax1, ay1 = self.bounds
-                bx0, by0, bx1, by1 = other.bounds
-                ix0, iy0 = max(ax0, bx0), max(ay0, by0)
-                ix1, iy1 = min(ax1, bx1), min(ay1, by1)
-                if ix1 <= ix0 or iy1 <= iy0:
-                    return Polygon([])
-                inter_box = [(ix0, iy0), (ix1, iy0), (ix1, iy1), (ix0, iy1)]
-                clipped = _clip_polygon_sutherland_hodgman(self.exterior.coords, inter_box)
-                if len(clipped) >= 3:
-                    p = Polygon(clipped)
-                    if p.area <= other.area * 1.05:
-                        return p
-                clipped2 = _clip_polygon_sutherland_hodgman(other.exterior.coords, inter_box)
-                return Polygon(clipped2) if len(clipped2) >= 3 else Polygon([])
+                p_a = _polygon_to_convex_pieces(self)
+                p_b = _polygon_to_convex_pieces(other)
+                out_polys: list[Polygon] = []
+                for ca in p_a:
+                    for cb in p_b:
+                        clipped = _clip_polygon_sutherland_hodgman(ca, cb)
+                        if len(clipped) >= 3 and abs(_ring_signed_area(clipped)) > 1e-11:
+                            out_polys.append(Polygon(clipped))
+                return _wrap_polys(out_polys)
             if isinstance(other, MultiPolygon):
-                parts = [self.intersection(g) for g in other.geoms]
-                polys = [p for p in parts if isinstance(p, Polygon) and not p.is_empty]
-                if not polys:
-                    return Polygon([])
-                return polys[0] if len(polys) == 1 else MultiPolygon(polys)
+                out_polys_m: list[Polygon] = []
+                for g in other.geoms:
+                    out_polys_m.extend(_flatten_polys(self.intersection(g)))
+                return _wrap_polys(out_polys_m)
             return Polygon([])
 
         def difference(self, other: BaseGeometry) -> BaseGeometry:
-            if isinstance(other, Polygon) and not other.is_empty and self.contains(other.representative_point()):
-                new_holes = [h.coords[:-1] for h in self.interiors] + [other.exterior.coords[:-1]]
-                return Polygon(self.exterior.coords[:-1], holes=new_holes)
+            if self.is_empty or other.is_empty or not _bounds_intersect(self.bounds, other.bounds):
+                return self
+            if isinstance(other, Polygon):
+                # Clean hole fast-path: if other has no holes and lies strictly inside self without crossing boundaries,
+                # store as a clean interior ring so exterior/interiors topology is preserved!
+                if (
+                    not other.interiors
+                    and self.contains(other.representative_point())
+                    and not LineString(self.exterior.coords).intersects(LineString(other.exterior.coords))
+                    and all(
+                        self.contains(Point(px, py)) for px, py in other.exterior.coords[:-1]
+                    )
+                    and all(
+                        not LineString(h.coords).intersects(LineString(other.exterior.coords))
+                        and not other.contains(Point(h.coords[0][0], h.coords[0][1]))
+                        for h in self.interiors
+                    )
+                ):
+                    new_holes = [h.coords[:-1] for h in self.interiors] + [other.exterior.coords[:-1]]
+                    return Polygon(self.exterior.coords[:-1], holes=new_holes)
+                p_a = _polygon_to_convex_pieces(self)
+                p_b = _polygon_to_convex_pieces(other)
+                rem = _subtract_convex_list(p_a, p_b)
+                return _wrap_polys([Polygon(r) for r in rem])
+            if isinstance(other, MultiPolygon):
+                cur: BaseGeometry = self
+                for g in other.geoms:
+                    cur = cur.difference(g)
+                    if cur.is_empty:
+                        break
+                return cur
             return self
 
         def union(self, other: BaseGeometry) -> BaseGeometry:
-            polys: list[Polygon] = []
-            if not self.is_empty:
-                polys.append(self)
-            if isinstance(other, Polygon) and not other.is_empty:
-                polys.append(other)
-            elif isinstance(other, MultiPolygon):
-                polys.extend(other.geoms)
-            if not polys:
-                return Polygon([])
-            return polys[0] if len(polys) == 1 else MultiPolygon(polys)
+            if self.is_empty:
+                return other
+            if other.is_empty:
+                return self
+            other_polys = _flatten_polys(other)
+            if not other_polys:
+                return self
+            if not self.intersects(other):
+                return _wrap_polys([self] + other_polys)
+            rem_self = _flatten_polys(self.difference(other))
+            return _wrap_polys(other_polys + rem_self)
+
+        def symmetric_difference(self, other: BaseGeometry) -> BaseGeometry:
+            if self.is_empty:
+                return other
+            if other.is_empty:
+                return self
+            if not self.intersects(other):
+                return _wrap_polys([self] + _flatten_polys(other))
+            d1 = _flatten_polys(self.difference(other))
+            d2 = _flatten_polys(other.difference(self))
+            return _wrap_polys(d1 + d2)
 
     class MultiPolygon(BaseGeometry):
         geom_type = "MultiPolygon"
@@ -681,16 +929,43 @@ if not HAS_SHAPELY:
                 return Polygon([])
             return polys[0] if len(polys) == 1 else MultiPolygon(polys)
 
+        @property
+        def convex_hull(self) -> BaseGeometry:
+            pts = [pt for g in self.geoms for pt in g.exterior.coords[:-1]]
+            h = _convex_hull_ring(pts)
+            return Polygon(h) if len(h) >= 3 else Polygon([])
+
         def difference(self, other: BaseGeometry) -> BaseGeometry:
-            return MultiPolygon([g.difference(other) for g in self.geoms if isinstance(g.difference(other), Polygon)])
+            out: list[Polygon] = []
+            for g in self.geoms:
+                out.extend(_flatten_polys(g.difference(other)))
+            return _wrap_polys(out)
 
         def union(self, other: BaseGeometry) -> BaseGeometry:
-            polys = list(self.geoms)
-            if isinstance(other, Polygon) and not other.is_empty:
-                polys.append(other)
-            elif isinstance(other, MultiPolygon):
-                polys.extend(other.geoms)
-            return MultiPolygon(polys)
+            if other.is_empty:
+                return self
+            if not self.geoms:
+                return other
+            other_polys = _flatten_polys(other)
+            if not other_polys:
+                return self
+            if not self.intersects(other):
+                return _wrap_polys(list(self.geoms) + other_polys)
+            rem_self = _flatten_polys(self.difference(other))
+            return _wrap_polys(other_polys + rem_self)
+
+        def symmetric_difference(self, other: BaseGeometry) -> BaseGeometry:
+            d1 = _flatten_polys(self.difference(other))
+            d2 = _flatten_polys(other.difference(self))
+            return _wrap_polys(d1 + d2)
+
+    def unary_union(geoms: Iterable[BaseGeometry]) -> BaseGeometry:
+        acc: BaseGeometry | None = None
+        for g in geoms:
+            if g is None or g.is_empty:
+                continue
+            acc = g if acc is None else acc.union(g)
+        return acc if acc is not None else Polygon([])
 
     def box(minx: float, miny: float, maxx: float, maxy: float) -> Polygon:
         return Polygon([(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy)])
@@ -725,4 +1000,5 @@ __all__ = [
     "Polygon",
     "STRtree",
     "box",
+    "unary_union",
 ]

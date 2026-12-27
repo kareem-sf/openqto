@@ -203,14 +203,26 @@ def render_layer_disambiguation(
                 ph = float(prec.get("paper_height_mm", 210.0))
                 pdf_backdrops.append({"rgb": rgb, "extent": [x0, x0 + pw, 0.0, ph], "page_index": int(prec.get("global_page_index", 0))})
 
-    # Optional page/view spatial crop for fast, focused multi-page PDF disambiguation
+    # Optional page/view spatial crop for fast, focused multi-page PDF disambiguation.
+    # Derive page scope_box directly from page_records (NEVER from pdf_backdrops, which may omit dense >120k-op pages!)
     scope_box = None
     if view_bbox is not None and len(view_bbox) == 4:
         scope_box = box(float(view_bbox[0]), float(view_bbox[1]), float(view_bbox[2]), float(view_bbox[3]))
-    elif page_index is not None and pdf_backdrops:
-        pb = next((bd for bd in pdf_backdrops if bd.get("page_index") == page_index), pdf_backdrops[0])
-        ex = pb["extent"]
-        scope_box = box(ex[0], ex[2], ex[1], ex[3])
+    elif page_index is not None and adapter.__class__.__name__ == "PDFAdapter":
+        matched_prec = next(
+            (pr for pr in adapter.get_page_records() if int(pr.get("global_page_index", 0)) == int(page_index)),  # type: ignore[union-attr]
+            None,
+        )
+        if matched_prec is not None:
+            px0 = float(matched_prec.get("x_offset_mm", 0.0))
+            pw = float(matched_prec.get("paper_width_mm", 297.0))
+            ph = float(matched_prec.get("paper_height_mm", 210.0))
+            scope_box = box(px0, 0.0, px0 + pw, ph)
+        elif pdf_backdrops:
+            pb = next((bd for bd in pdf_backdrops if bd.get("page_index") == page_index), None)
+            if pb is not None:
+                ex = pb["extent"]
+                scope_box = box(ex[0], ex[2], ex[1], ex[3])
     if scope_box is not None:
         items = [it for it in items if it.geom is not None and not it.geom.is_empty and scope_box.intersects(it.geom)]
         block_refs = [br for br in block_refs if br.geom is not None and scope_box.intersects(br.geom)]

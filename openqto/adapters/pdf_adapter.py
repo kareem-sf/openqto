@@ -237,7 +237,7 @@ class PDFAdapter(BaseQTOAdapter):
                         page_scheds.append(vs)
                 all_schedules.extend(page_scheds)
 
-                # Calibrate page scale (title-block vs dim pairs & graphic scale bar — strictly excluding schedule/table bboxes!)
+                # Calibrate page scale (title-block vs dim pairs & graphic scale bar - strictly excluding schedule/table bboxes!)
                 sched_exclude_local: list[tuple[float, float, float, float]] = []
                 for ps in page_scheds:
                     if isinstance(ps.bbox, list) and len(ps.bbox) == 4:
@@ -645,6 +645,59 @@ class PDFAdapter(BaseQTOAdapter):
                                 calibration_evidence=vp_cal_dict,
                             )
                         )
+                    # Sibling-viewport single-anchor sanity guard (P1-3):
+                    # Never promote a single uncorroborated anchor (anchor_count == 1, LOW confidence) to DIM_PAIR_VERIFIED
+                    # when high-confidence sibling viewports on the SAME page disagree sharply (> 15%)!
+                    if sub_views_added >= 2:
+                        page_sub_views = all_views[-sub_views_added:]
+                        hc_scales = sorted(
+                            float(sv.verified_scale_to_m)
+                            for sv in page_sub_views
+                            if sv.verified_scale_to_m is not None
+                            and (
+                                str((sv.calibration_evidence or {}).get("calibration_confidence", "")).upper() == "HIGH"
+                                or len((sv.calibration_evidence or {}).get("anchors") or []) >= 2
+                            )
+                        )
+                        if hc_scales:
+                            sib_med = hc_scales[len(hc_scales) // 2]
+                            for sv in page_sub_views:
+                                ce = sv.calibration_evidence or {}
+                                ancs = ce.get("anchors") or []
+                                vm = str(ce.get("verification_method") or "")
+                                if (
+                                    vm == "DIM_PAIR_VERIFIED"
+                                    and len(ancs) == 1
+                                    and sv.verified_scale_to_m is not None
+                                    and abs(float(sv.verified_scale_to_m) - sib_med) / max(sib_med, 1e-9) > 0.15
+                                ):
+                                    st_s = ce.get("stated_scale_to_m")
+                                    matches_own_stated = (
+                                        isinstance(st_s, (int, float))
+                                        and st_s > 0
+                                        and abs(float(sv.verified_scale_to_m) - float(st_s)) / float(st_s) <= 0.05
+                                    )
+                                    if not matches_own_stated:
+                                        sv.verified_scale_to_m = None
+                                        ce["verified_scale_to_m"] = None
+                                        ce["verified_scale_den"] = None
+                                        ce["verification_method"] = "UNVERIFIED"
+                                        ce["calibration_confidence"] = "UNVERIFIED"
+                                        ce["anchors"] = []
+                                        ce["rejected_single_anchor_vs_siblings"] = round(sib_med, 6)
+                                        all_defects.append(
+                                            DefectItem(
+                                                code="PDF_UNVERIFIED_SCALE",
+                                                severity="HIGH",
+                                                category="SCALE",
+                                                message=(
+                                                    f"View '{sv.view_id}' on Page {global_page_idx} had only 1 uncorroborated dimension anchor "
+                                                    f"disagreeing >15% with high-confidence sibling viewports (~{sib_med:.6f} m/mm); "
+                                                    "kept UNVERIFIED for safety."
+                                                ),
+                                                metrics={"view_id": sv.view_id, "sibling_consensus_scale_to_m": round(sib_med, 6)},
+                                            )
+                                        )
                     if sub_views_added == 0:
                         main_cal_dict = cal.to_dict()
                         page_has_ocg = any(not k.startswith(("STYLE_", "PDF_")) for k in page_layer_counts)

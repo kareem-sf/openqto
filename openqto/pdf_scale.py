@@ -471,24 +471,29 @@ def match_dimension_anchors(
         if not near_perp_xs:
             return s0, s1, False
 
-        has_direct_l = any(abs(pc - s0) <= 0.8 for pc in near_perp_xs)
-        has_direct_r = any(abs(pc - s1) <= 0.8 for pc in near_perp_xs)
-        if has_direct_l and has_direct_r:
+        # True direct contact with perpendicular witness/tick lines THAT ACTUALLY CROSS coord (<= 0.25 mm)
+        cross_perp_xs = [pc for pc, p0, p1 in perp_lines if (p0 - 0.5) <= coord <= (p1 + 0.5)]
+        has_tight_l = any(abs(pc - s0) <= 0.25 for pc in cross_perp_xs)
+        has_tight_r = any(abs(pc - s1) <= 0.25 for pc in cross_perp_xs)
+        if has_tight_l and has_tight_r:
             return s0, s1, True
 
-        # Symmetric gapped dimension stroke snap: when neither endpoint directly touches a perpendicular line,
-        # check for symmetric flanking grid/extension lines [1.5 .. 8.0 mm] that ACTUALLY CROSS the dimension axis!
-        if not has_direct_l and not has_direct_r:
-            cross_perp_xs = [pc for pc, p0, p1 in perp_lines if (p0 - 0.5) <= coord <= (p1 + 0.5)]
-            left_cands = [pc for pc in cross_perp_xs if 1.5 <= (s0 - pc) <= 8.0]
-            right_cands = [pc for pc in cross_perp_xs if 1.5 <= (pc - s1) <= 8.0]
+        # Symmetric gapped dimension stroke snap: handles BOTH filled-arrowhead shafts that stop
+        # 0.30..1.5 mm short of extension lines AND dashed/gapped shafts stopping 1.5..8.0 mm short
+        # of flanking perpendicular witness/grid lines that ACTUALLY CROSS the dimension axis!
+        if not has_tight_l and not has_tight_r:
+            left_cands = [pc for pc in cross_perp_xs if 0.30 <= (s0 - pc) <= 8.0]
+            right_cands = [pc for pc in cross_perp_xs if 0.30 <= (pc - s1) <= 8.0]
             if left_cands and right_cands:
                 best_l = max(left_cands)
                 best_r = min(right_cands)
                 gap_l = s0 - best_l
                 gap_r = best_r - s1
-                if abs(gap_l - gap_r) <= 0.8:
+                if abs(gap_l - gap_r) <= min(0.8, max(0.25, 0.30 * max(gap_l, gap_r))):
                     return best_l, best_r, True
+
+        has_direct_l = any(abs(pc - s0) <= 0.8 for pc in near_perp_xs)
+        has_direct_r = any(abs(pc - s1) <= 0.8 for pc in near_perp_xs)
         return s0, s1, (has_direct_l and has_direct_r)
 
     # Stitch ANSI broken-around-text collinear dimension-line pairs (|--- 12'-6" ---|) so centered text bridges both halves!

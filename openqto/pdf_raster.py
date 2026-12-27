@@ -54,19 +54,22 @@ def _get_rapidocr() -> Any:
     if _RAPIDOCR_PROBED:
         return _RAPIDOCR_ENGINE
     _RAPIDOCR_PROBED = True
-    try:
-        from rapidocr import RapidOCR  # type: ignore[import-not-found]
-
-        logging.getLogger("RapidOCR").setLevel(logging.ERROR)
-        _RAPIDOCR_ENGINE = RapidOCR(params={"Global.log_level": "error"})
-    except Exception:
+    # Support both `rapidocr` (v3.x) AND `rapidocr_onnxruntime` (v1.x) seamlessly!
+    for mod_name in ("rapidocr", "rapidocr_onnxruntime"):
         try:
-            from rapidocr import RapidOCR  # type: ignore[import-not-found]
-
+            mod = __import__(mod_name, fromlist=["RapidOCR"])
+            cls = getattr(mod, "RapidOCR", None)
+            if cls is None:
+                continue
             logging.getLogger("RapidOCR").setLevel(logging.ERROR)
-            _RAPIDOCR_ENGINE = RapidOCR()
+            try:
+                _RAPIDOCR_ENGINE = cls(params={"Global.log_level": "error"})
+            except TypeError:
+                _RAPIDOCR_ENGINE = cls()
+            return _RAPIDOCR_ENGINE
         except Exception:
-            _RAPIDOCR_ENGINE = None
+            continue
+    _RAPIDOCR_ENGINE = None
     return _RAPIDOCR_ENGINE
 
 
@@ -77,7 +80,10 @@ def probe_pdf_capabilities() -> dict[str, Any]:
     try:
         import importlib.util
 
-        has_rapidocr = importlib.util.find_spec("rapidocr") is not None and importlib.util.find_spec("onnxruntime") is not None
+        has_rapidocr = (
+            (importlib.util.find_spec("rapidocr") is not None or importlib.util.find_spec("rapidocr_onnxruntime") is not None)
+            and importlib.util.find_spec("onnxruntime") is not None
+        )
     except Exception:
         has_rapidocr = False
     return {
@@ -190,6 +196,18 @@ def _run_ocr_raw(rgb: np.ndarray) -> tuple[list[tuple[list[list[float]], str, fl
                     if tx and str(tx).strip() and sc >= 0.35:
                         quad = [[float(p[0]), float(p[1])] for p in bx]
                         out.append((quad, str(tx).strip(), sc))
+            elif isinstance(res, tuple) and res and isinstance(res[0], list):
+                # rapidocr_onnxruntime v1.x returns ([[quad, txt, score], ...], elapse)
+                for entry in res[0]:
+                    if isinstance(entry, (list, tuple)) and len(entry) >= 3:
+                        bx, tx, sc_raw = entry[0], entry[1], entry[2]
+                        try:
+                            sc = float(sc_raw)
+                        except (TypeError, ValueError):
+                            sc = 0.8
+                        if tx and str(tx).strip() and sc >= 0.35:
+                            quad = [[float(p[0]), float(p[1])] for p in bx]
+                            out.append((quad, str(tx).strip(), sc))
             return out, "rapidocr"
         except Exception:
             pass
@@ -1033,57 +1051,81 @@ def analyze_pdf_page_raster_and_hybrid(
     )
 
     if page_mode == "TRUE_VECTOR":
-        # 1) Dense (>120k ops) outlined-text AutoCAD sheets with zero PDF text objects: fast title-block strip OCR
+        # 1) Pure-vector AutoCAD SHX outlined-text sheets with 0 native PDF text objects:
+        #    - For normal sheets (<= 75k ops), run full-page 180 DPI OCR to recover central grid/dimension anchors!
+        #    - For ultra-dense sheets (> 75k ops), fall back to fast 95 DPI title-block strip OCR to stay responsive.
         if (
             len(vector_text_spans) == 0
             and vec_data.micro_glyph_stroke_count >= 12
             and HAS_PYPDFIUM2
             and _pdfium is not None
         ):
-            try:
-                doc = _pdfium.PdfDocument(str(pdf_path))
+            if vec_data.raw_path_op_count <= 75_000:
                 try:
-                    pg = doc[vec_data.page_index - 1]
-                    pw_pt, ph_pt = pg.get_size()
-                    scale_tb = 95.0 / 72.0
-                    strips = [
-                        (
-                            (0.0, 0.0, 0.0, ph_pt * 0.80),
-                            (0.0, 0.0, vec_data.paper_width_mm, vec_data.paper_height_mm * 0.20),
-                        ),
-                        (
-                            (pw_pt * 0.80, 0.0, 0.0, 0.0),
-                            (vec_data.paper_width_mm * 0.80, 0.0, vec_data.paper_width_mm, vec_data.paper_height_mm),
-                        ),
-                    ]
-                    for crop_rect, reg_mm in strips:
-                        bm = pg.render(scale=scale_tb, crop=crop_rect)
-                        strip_rgb = np.asarray(bm.to_pil().convert("RGB"), dtype=np.uint8)
-                        raw_tb, eng_tb = _run_ocr_raw(strip_rgb)
-                        if eng_tb:
-                            analysis.ocr_engine_used = eng_tb
-                        if raw_tb:
-                            sh, sw = strip_rgb.shape[:2]
+                    rgb_shx = render_pdf_page_rgb(pdf_path, reader, vec_data.page_index, dpi=180)
+                    if rgb_shx is not None:
+                        raw_shx, eng_shx = _run_ocr_raw(rgb_shx)
+                        if eng_shx:
+                            analysis.ocr_engine_used = eng_shx
+                        if raw_shx:
+                            sh, sw = rgb_shx.shape[:2]
                             analysis.ocr_spans.extend(
                                 _ocr_to_spans(
-                                    raw_tb,
+                                    raw_shx,
                                     img_w=sw,
                                     img_h=sh,
-                                    region_bbox_mm=reg_mm,
+                                    region_bbox_mm=(0.0, 0.0, vec_data.paper_width_mm, vec_data.paper_height_mm),
                                     page_index_1based=vec_data.page_index,
-                                    source_tag=f"ocr_titleblock_{eng_tb}",
+                                    source_tag=f"ocr_outlined_shx_{eng_shx}",
                                 )
                             )
-                finally:
-                    doc.close()
-            except Exception:
-                pass
-        # 2) Mixed TrueType titleblock + SHX outlined CAD dimensions (e.g. MEP/AutoCAD plots where titleblock
-        #    has PDF text ops but dimension strings are stroked vectors): run OCR if >= 25 micro-glyph strokes exist
+                except Exception:
+                    pass
+            else:
+                try:
+                    doc = _pdfium.PdfDocument(str(pdf_path))
+                    try:
+                        pg = doc[vec_data.page_index - 1]
+                        pw_pt, ph_pt = pg.get_size()
+                        scale_tb = 95.0 / 72.0
+                        strips = [
+                            (
+                                (0.0, 0.0, 0.0, ph_pt * 0.80),
+                                (0.0, 0.0, vec_data.paper_width_mm, vec_data.paper_height_mm * 0.20),
+                            ),
+                            (
+                                (pw_pt * 0.80, 0.0, 0.0, 0.0),
+                                (vec_data.paper_width_mm * 0.80, 0.0, vec_data.paper_width_mm, vec_data.paper_height_mm),
+                            ),
+                        ]
+                        for crop_rect, reg_mm in strips:
+                            bm = pg.render(scale=scale_tb, crop=crop_rect)
+                            strip_rgb = np.asarray(bm.to_pil().convert("RGB"), dtype=np.uint8)
+                            raw_tb, eng_tb = _run_ocr_raw(strip_rgb)
+                            if eng_tb:
+                                analysis.ocr_engine_used = eng_tb
+                            if raw_tb:
+                                sh, sw = strip_rgb.shape[:2]
+                                analysis.ocr_spans.extend(
+                                    _ocr_to_spans(
+                                        raw_tb,
+                                        img_w=sw,
+                                        img_h=sh,
+                                        region_bbox_mm=reg_mm,
+                                        page_index_1based=vec_data.page_index,
+                                        source_tag=f"ocr_titleblock_{eng_tb}",
+                                    )
+                                )
+                    finally:
+                        doc.close()
+                except Exception:
+                    pass
+        # 2) Mixed TrueType titleblock + SHX outlined CAD dimensions (e.g. AutoCAD plots where titleblock
+        #    has PDF text ops but dimension strings are stroked vectors): run OCR when micro-glyph strokes exist
         #    and existing PDF text spans contain < 4 dimension numbers!
         elif (
-            vec_data.micro_glyph_stroke_count >= 25
-            and vec_data.raw_path_op_count <= 60_000
+            vec_data.micro_glyph_stroke_count >= 12
+            and vec_data.raw_path_op_count <= 75_000
             and HAS_PYPDFIUM2
             and _pdfium is not None
         ):

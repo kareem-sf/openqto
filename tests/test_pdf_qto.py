@@ -1287,9 +1287,7 @@ def test_polygon_overlap_conservation_and_isoperimetric_wall_guards() -> None:
     """Overlapping polygons conserve Area(Union) exact; circular columns & nested diffusers excluded from wall pairing."""
     import math as _m
 
-    from shapely.geometry import LineString, Polygon
-    from shapely.ops import unary_union
-
+    from openqto._geom_compat import LineString, Polygon, unary_union
     from openqto.geometry_ops import (
         ExtractedGeomItem,
         compute_paired_wall_centerlines_from_items,
@@ -1407,8 +1405,7 @@ def test_slope_ratio_rejection_ansi_broken_dim_and_pdf_block_count_lock(tmp_path
 
 def test_cycle2_nts_boilerplate_anisotropy_cavity_wall_and_pipe_pairing(tmp_path: Path) -> None:
     """Legal 'DO NOT SCALE' & corner NTS do not block scaled plans; X-vs-Y anisotropy caught; 4-line cavity wall=1x; decking=0; 4 pipes=4x."""
-    from shapely.geometry import LineString
-
+    from openqto._geom_compat import LineString
     from openqto.geometry_ops import compute_paired_wall_centerlines
     from openqto.pdf_scale import calibrate_pdf_page_scale, parse_scale_expression
     from openqto.pdf_text import PDFTextSpan, classify_pdf_sheet_role
@@ -1473,6 +1470,323 @@ def test_cycle2_nts_boilerplate_anisotropy_cavity_wall_and_pipe_pairing(tmp_path
         pipe_segs.append(LineString([(x0 + 0.10, 0.0), (x0 + 0.10, 2.0)]))
     pw_pipes = compute_paired_wall_centerlines(pipe_segs, min_thickness_raw=0.05, max_thickness_raw=0.30)
     assert abs(pw_pipes.paired_segments_length - 8.0) < 0.05, f"4 parallel pipes should total 8.0 m exact, got {pw_pipes.paired_segments_length}"
+
+
+def test_cycle3_pure_geom_compat_parity_and_zero_em_dash_hygiene() -> None:
+    """P0-1 pure-Python _geom_compat parity (convex_hull, interpolate, booleans, unary_union) & P0-3 zero em-dash scan."""
+    from openqto._geom_compat import LineString, Polygon, unary_union
+
+    # 1. LineString.interpolate (absolute & normalized)
+    ls = LineString([(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)])
+    p_mid = ls.interpolate(0.5, normalized=True)
+    p_abs = ls.interpolate(5.0)
+    assert abs(p_mid.x - 10.0) < 1e-6 and abs(p_mid.y - 0.0) < 1e-6
+    assert abs(p_abs.x - 5.0) < 1e-6 and abs(p_abs.y - 0.0) < 1e-6
+
+    # 2. Polygon convex_hull, partial-overlap difference/union/symmetric_difference, and unary_union
+    l_shape = Polygon([(0, 0), (4, 0), (4, 1), (1, 1), (1, 4), (0, 4)])
+    assert abs(l_shape.area - 7.0) < 1e-6
+    assert abs(l_shape.convex_hull.area - 11.5) < 1e-6  # triangle (1,4)-(4,1)-(4,4) has area 4.5 -> 16 - 4.5 = 11.5
+
+    sq_a = Polygon([(0, 0), (4, 0), (4, 4), (0, 4)])
+    sq_b = Polygon([(2, 0), (6, 0), (6, 4), (2, 4)])
+    assert abs(sq_a.intersection(sq_b).area - 8.0) < 1e-5
+    assert abs(sq_a.difference(sq_b).area - 8.0) < 1e-5
+    assert abs(sq_a.union(sq_b).area - 24.0) < 1e-5
+    assert abs(sq_a.symmetric_difference(sq_b).area - 16.0) < 1e-5
+    assert abs(unary_union([sq_a, sq_b]).area - 24.0) < 1e-5
+
+    # Full containment hole preservation
+    hole = Polygon([(1, 1), (3, 1), (3, 3), (1, 3)])
+    diff_hole = sq_a.difference(hole)
+    assert abs(diff_hole.area - 12.0) < 1e-5
+
+    # 3. P0-3 Zero U+2014 em-dash hygiene across openqto/ source code & root/skill docs
+    repo_root = Path(__file__).resolve().parents[1]
+    scan_paths: list[Path] = []
+    scan_paths.extend(sorted((repo_root / "openqto").rglob("*.py")))
+    scan_paths.extend(sorted((repo_root / "skills").rglob("*.md")))
+    for fname in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "README.md", "README.ar.md"):
+        fp = repo_root / fname
+        if fp.exists():
+            scan_paths.append(fp)
+    offenders: list[str] = []
+    for fp in scan_paths:
+        txt = fp.read_text(encoding="utf-8", errors="replace")
+        if "\u2014" in txt:
+            offenders.append(str(fp.relative_to(repo_root)))
+    assert not offenders, f"Disallowed U+2014 em-dash found in: {offenders}"
+
+
+def test_cycle3_multiview_lock_vs_audit_only_and_gapped_wall_opening_guard(tmp_path: Path) -> None:
+    """P0-2 multi-view lock preserved unless explicit audit_only=True; P1-1 gapped walls skip double-deduction."""
+    # Build a 2-page PDF: Page 1 has a GAPPED double-line wall (broken across a 1.0m doorway with D1 tag in the gap)
+    # and an UNBROKEN continuous double-line wall (with D2 tag sitting directly on top of the continuous wall).
+    # Scale 1:100 (0.100 m/mm): 100mm = 10.0m, 2mm = 0.2m wall thickness, 10mm = 1.0m door gap.
+    p1_stream = (
+        "q 0 0 0 RG 0.5 w\n"
+        "/OC /L1 BDC\n"
+        # Gapped wall along y=100..102: left segment x=20..60 (4m), 10mm gap x=60..70 (1m door), right segment x=70..110 (4m) -> gross = 8.0m
+        + _line_cmd(20.0, 100.0, 60.0, 100.0)
+        + _line_cmd(20.0, 102.0, 60.0, 102.0)
+        + _line_cmd(70.0, 100.0, 110.0, 100.0)
+        + _line_cmd(70.0, 102.0, 110.0, 102.0)
+        + "EMC\n/OC /L2 BDC\n"
+        # Unbroken continuous wall along y=60..62: x=20..120 (10m) -> gross = 10.0m, D2 bridges continuously!
+        + _line_cmd(20.0, 60.0, 120.0, 60.0)
+        + _line_cmd(20.0, 62.0, 120.0, 62.0)
+        + "EMC\n/OC /L3 BDC\n"
+        + _text_cmd(63.5, 100.5, "D1", 3.5)  # inside the 60..70 physical doorway gap
+        + _text_cmd(68.0, 60.5, "D2", 3.5)   # directly on top of continuous unbroken wall
+        + _text_cmd(20.0, 20.0, "FLOOR PLAN SCALE 1:100", 6.0)
+        + "EMC\nQ\n"
+    )
+    p2_stream = (
+        "q 0 0 0 RG 0.5 w\n"
+        "/OC /L1 BDC\n"
+        + _rect_cmd(30.0, 40.0, 80.0, 50.0, "S")
+        + "EMC\n/OC /L3 BDC\n"
+        + _text_cmd(20.0, 20.0, "ROOF PLAN SCALE 1:100", 6.0)
+        + "EMC\nQ\n"
+    )
+    pdf_path = _build_raw_pdf(
+        tmp_path / "gapped_vs_continuous.pdf",
+        [
+            {"w_mm": 210.0, "h_mm": 160.0, "ocgs": {"L1": "WALL_GAPPED", "L2": "WALL_CONT", "L3": "A-TEXT"}, "stream": p1_stream},
+            {"w_mm": 210.0, "h_mm": 160.0, "ocgs": {"L1": "WALL_GAPPED", "L3": "A-TEXT"}, "stream": p2_stream},
+        ],
+    )
+    ad = create_adapter([pdf_path])
+    insp = ad.inspect().to_dict()
+    insp["inspection_sha256"] = compute_inspection_hash(insp)
+
+    # P0-2: 2 views, all layers EXCLUDED, NO active_view_ids and NO audit_only -> MUST BLOCK!
+    all_excl = {lp["name"]: {"status": "EXCLUDED"} for lp in insp["layers_or_classes"]}
+    base_map = {
+        "inspection_id": insp["inspection_id"],
+        "source_sha256": insp["source_sha256"],
+        "unit_scale_to_m": 0.100,
+        "mom_standard": "POMI",
+        "approval": {"status": "APPROVED", "mode": "STRICT_EITL", "authorized_by": "QS", "confirmation_statement": "OK"},
+        "dispositions": all_excl,
+    }
+    with pytest.raises(EITLGateError) as exc_mv:
+        validate_mapping_contract(insp, base_map, [pdf_path])
+    assert any("views/frames" in str(v) for v in exc_mv.value.violations)
+
+    # Explicit audit_only=True with 0 mapped layers unlocks cleanly
+    audit_map = dict(base_map, audit_only=True)
+    validate_mapping_contract(insp, audit_map, [pdf_path])
+
+    # P1-1: Calculate Page 1 with opening_schedule {D1: 1.0m, D2: 1.0m}
+    p1_view_id = next(v["view_id"] for v in insp["views"] if v.get("page_index") == 1)
+    disps = {lp["name"]: {"status": "EXCLUDED"} for lp in insp["layers_or_classes"]}
+    disps["WALL_GAPPED"] = {
+        "status": "MAPPED",
+        "code": "04 22 01",
+        "title": "Gapped Wall",
+        "measurement_mode": "paired_centerline_length",
+        "opening_snap_radius_m": 1.0,
+    }
+    disps["WALL_CONT"] = {
+        "status": "MAPPED",
+        "code": "04 22 02",
+        "title": "Continuous Wall",
+        "measurement_mode": "paired_centerline_length",
+        "opening_snap_radius_m": 1.0,
+    }
+    qto_map = {
+        "inspection_id": insp["inspection_id"],
+        "source_sha256": insp["source_sha256"],
+        "unit_scale_to_m": 0.100,
+        "mom_standard": "POMI",
+        "active_view_ids": [p1_view_id],
+        "opening_schedule": {
+            "D1": {"width_m": 1.0, "height_m": 2.1},
+            "D2": {"width_m": 1.0, "height_m": 2.1},
+        },
+        "approval": {"status": "APPROVED", "mode": "STRICT_EITL", "authorized_by": "QS", "confirmation_statement": "OK"},
+        "dispositions": disps,
+    }
+    res = run_calculation([pdf_path], insp, qto_map, proofs_dir=None)
+    rows_by_code = {r.code: r for r in res.ledger_rows}
+    # Gapped wall MUST NOT double-deduct D1 (deduction == 0.0, net == 8.0m)
+    r_gap = rows_by_code["04 22 01"]
+    assert abs(r_gap.gross_qty - 8.0) < 0.05
+    assert abs(r_gap.deduction_qty - 0.0) < 1e-6, f"Gapped wall double-deducted: {r_gap}"
+    assert "wall already gapped" in r_gap.notes
+    # Continuous unbroken wall MUST deduct D2 (deduction == 1.0m, net == 9.0m)
+    r_cont = rows_by_code["04 22 02"]
+    assert abs(r_cont.gross_qty - 10.0) < 0.05
+    assert abs(r_cont.deduction_qty - 1.0) < 1e-6, f"Continuous wall failed to deduct D2: {r_cont}"
+    assert abs(r_cont.net_qty - 9.0) < 0.05
+
+
+def test_cycle3_dashed_beam_bridging_and_doorway_preservation() -> None:
+    """P1-2: Periodic collinear dashed overhead beams bridge to continuous length; genuine 1.0m doorways stay unbridged."""
+    from openqto._geom_compat import LineString
+    from openqto.geometry_ops import ExtractedGeomItem, compute_paired_wall_centerlines_from_items
+
+    # Two parallel dashed beam faces 0.25m apart: 8 dashes of 0.30m with 0.15m gaps -> span = 8*0.30 + 7*0.15 = 3.45m
+    dashed_items: list[ExtractedGeomItem] = []
+    for face_idx, y in enumerate((0.0, 0.25)):
+        for k in range(8):
+            x0 = k * 0.45
+            ls = LineString([(x0, y), (x0 + 0.30, y)])
+            dashed_items.append(
+                ExtractedGeomItem(f"D{face_idx}_{k}", f"D{face_idx}_{k}", "Capital", "PDF_LINE", "curve_or_line", ls, ls.length, 0.0, False)
+            )
+    pw_dash, _ov, _used = compute_paired_wall_centerlines_from_items(dashed_items, min_thickness_raw=0.05, max_thickness_raw=0.80)
+    assert pw_dash.bridged_dash_segments == 16
+    assert abs(pw_dash.paired_segments_length - 3.45) < 0.05, f"Expected 3.45m bridged beam, got {pw_dash.paired_segments_length}"
+
+    # Two solid wall piers (4m + 4m) separated by a 1.0m doorway gap -> MUST NOT bridge (stays 8.0m, NOT 9.0m!)
+    pier_items = [
+        ExtractedGeomItem("P1", "P1", "A-WALL", "PDF_LINE", "curve_or_line", LineString([(0, 0), (4, 0)]), 4.0, 0.0, False),
+        ExtractedGeomItem("P2", "P2", "A-WALL", "PDF_LINE", "curve_or_line", LineString([(0, 0.2), (4, 0.2)]), 4.0, 0.0, False),
+        ExtractedGeomItem("P3", "P3", "A-WALL", "PDF_LINE", "curve_or_line", LineString([(5, 0), (9, 0)]), 4.0, 0.0, False),
+        ExtractedGeomItem("P4", "P4", "A-WALL", "PDF_LINE", "curve_or_line", LineString([(5, 0.2), (9, 0.2)]), 4.0, 0.0, False),
+    ]
+    pw_pier, _, _ = compute_paired_wall_centerlines_from_items(pier_items, min_thickness_raw=0.05, max_thickness_raw=0.60)
+    assert pw_pier.bridged_dash_segments == 0
+    assert abs(pw_pier.paired_segments_length - 8.0) < 0.05
+
+
+def test_cycle3_single_anchor_sibling_viewport_guard_and_arrowhead_gap_snap(tmp_path: Path) -> None:
+    """P1-3: Stray single-anchor sub-viewport demoted when sibling viewports agree at HIGH; P1-5 arrowhead gap snaps outward."""
+    from openqto._geom_compat import LineString
+    from openqto.geometry_ops import ExtractedGeomItem
+    from openqto.pdf_scale import match_dimension_anchors
+    from openqto.pdf_text import PDFTextSpan
+
+    # 1. P1-3: Multi-viewport page with 3 PDF clip viewports: VP1 (1:100, 4 anchors), VP2 (1:100, 4 anchors),
+    # and VP3 (ONLY 1 stray anchor claiming 3.00 m on a 100mm line = 0.030 m/mm != 0.100!)
+    def _clip_vp(x0: float, y0: float, w: float, h: float, inner: str) -> str:
+        x0_pt, y0_pt, w_pt, h_pt = x0 * MM_TO_PT, y0 * MM_TO_PT, w * MM_TO_PT, h * MM_TO_PT
+        return f"q {x0_pt:.2f} {y0_pt:.2f} {w_pt:.2f} {h_pt:.2f} re W n\n{inner}Q\n"
+
+    vp1_inner = (
+        _rect_cmd(25.0, 45.0, 90.0, 70.0, "S")
+        + _line_cmd(25.0, 122.0, 115.0, 122.0)
+        + _line_cmd(25.0, 128.0, 115.0, 128.0)
+        + _line_cmd(18.0, 45.0, 18.0, 115.0)
+        + _line_cmd(12.0, 45.0, 12.0, 115.0)
+        + _text_cmd(65.0, 123.0, "9.00 m", 4.0)
+        + _text_cmd(65.0, 129.0, "9.00 m", 4.0)
+        + _text_cmd(15.0, 78.0, "7.00 m", 4.0)
+        + _text_cmd(9.0, 78.0, "7.00 m", 4.0)
+    )
+    vp2_inner = (
+        _rect_cmd(165.0, 45.0, 90.0, 70.0, "S")
+        + _line_cmd(165.0, 122.0, 255.0, 122.0)
+        + _line_cmd(165.0, 128.0, 255.0, 128.0)
+        + _line_cmd(158.0, 45.0, 158.0, 115.0)
+        + _line_cmd(152.0, 45.0, 152.0, 115.0)
+        + _text_cmd(205.0, 123.0, "9.00 m", 4.0)
+        + _text_cmd(205.0, 129.0, "9.00 m", 4.0)
+        + _text_cmd(155.0, 78.0, "7.00 m", 4.0)
+        + _text_cmd(149.0, 78.0, "7.00 m", 4.0)
+    )
+    vp3_inner = (
+        _rect_cmd(305.0, 45.0, 90.0, 70.0, "S")
+        + _line_cmd(305.0, 122.0, 395.0, 122.0)
+        + _text_cmd(345.0, 123.0, "3.00 m", 4.0)
+    )
+    stream = (
+        "q 0 0 0 RG 0.5 w\n/OC /L1 BDC\n"
+        + _clip_vp(5.0, 30.0, 125.0, 115.0, vp1_inner)
+        + _clip_vp(145.0, 30.0, 125.0, 115.0, vp2_inner)
+        + _clip_vp(285.0, 30.0, 125.0, 115.0, vp3_inner)
+        + "EMC\nQ\n"
+    )
+    pdf_mv = _build_raw_pdf(tmp_path / "sibling_vp_guard.pdf", [{"w_mm": 420.0, "h_mm": 297.0, "ocgs": {"L1": "S-PLAN"}, "stream": stream}])
+    insp_mv = create_adapter([pdf_mv]).inspect().to_dict()
+    views = insp_mv["views"]
+    assert len(views) >= 3, f"Expected >=3 split viewports, got {len(views)}"
+    # Find the rightmost viewport (Cluster 3, x0 >= 290)
+    vp3 = max(views, key=lambda v: v["bbox"][0])
+    assert vp3.get("verified_scale_to_m") is None, f"Stray single-anchor VP3 should be UNVERIFIED, got {vp3}"
+    assert any(d["code"] == "PDF_UNVERIFIED_SCALE" and vp3["view_id"] in d["message"] for d in insp_mv["defects"])
+
+    # 2. P1-5 filled-arrowhead symmetric gap snap: shaft [100.75 .. 117.35] (16.60mm) flanked by crossing extension
+    # lines at x=100.00 and x=118.10 (18.10mm true span for 3000mm -> 0.1657 m/mm), plus an unrelated vertical line
+    # 8mm below at x=100.75 that must NOT block the outward snap!
+    dim_items = [
+        ExtractedGeomItem("H1", "H1", "DIM", "PDF_LINE", "curve_or_line", LineString([(100.75, 250.0), (117.35, 250.0)]), 16.60, 0.0, False),
+        ExtractedGeomItem("VL", "VL", "GRID", "PDF_LINE", "curve_or_line", LineString([(100.00, 248.0), (100.00, 252.0)]), 4.0, 0.0, False),
+        ExtractedGeomItem("VR", "VR", "GRID", "PDF_LINE", "curve_or_line", LineString([(118.10, 248.0), (118.10, 252.0)]), 4.0, 0.0, False),
+        ExtractedGeomItem("DISTANT", "DISTANT", "BEAM", "PDF_LINE", "curve_or_line", LineString([(100.75, 240.0), (100.75, 242.0)]), 2.0, 0.0, False),
+    ]
+    dim_spans = [PDFTextSpan("3000", "3000", 107.0, 250.8, 111.0, 253.0, 2.2, 1, True, False, "ocr", "rapidocr")]
+    anchors = match_dimension_anchors(dim_items, dim_spans)
+    assert len(anchors) == 1
+    assert abs(anchors[0].paper_length_mm - 18.10) < 0.05, f"Arrowhead gap did not snap to 18.10mm: {anchors[0]}"
+
+
+def test_cycle3_disambiguate_page_crop_without_backdrop_and_partial_empty_batch(tmp_path: Path) -> None:
+    """P1-4: disambiguate --page N crops strictly to page N even without raster backdrop, and skips empty layers cleanly."""
+    from openqto.cli import main as cli_main
+
+    p1 = "q 0 0 0 RG 0.5 w\n/OC /L1 BDC\n" + _rect_cmd(20.0, 20.0, 60.0, 40.0, "S") + "EMC\nQ\n"
+    p2 = "q 0 0 0 RG 0.5 w\n/OC /L2 BDC\n" + _rect_cmd(30.0, 30.0, 80.0, 50.0, "S") + "EMC\nQ\n"
+    pdf_p = _build_raw_pdf(
+        tmp_path / "two_page_dis.pdf",
+        [
+            {"w_mm": 210.0, "h_mm": 150.0, "ocgs": {"L1": "P1_ONLY"}, "stream": p1},
+            {"w_mm": 210.0, "h_mm": 150.0, "ocgs": {"L2": "P2_ONLY"}, "stream": p2},
+        ],
+    )
+    out_dir = tmp_path / "dis_out"
+    # Pass BOTH P2_ONLY (valid on page 2) and P1_ONLY (empty on page 2!) -> exit 0, P2_ONLY cropped to page 2 (x >= 400)!
+    rc = cli_main(["disambiguate", str(pdf_p), "--layers", "P2_ONLY", "P1_ONLY", "--page", "2", "--out-dir", str(out_dir)])
+    assert rc == 0
+    assert (out_dir / "P2_ONLY_overview.png").exists()
+    assert (out_dir / "P2_ONLY_zoom_context.png").exists()
+    assert not (out_dir / "P1_ONLY_overview.png").exists()
+
+    # Also verify render_layer_disambiguation with empty preloaded_backdrops still locks scope_box to page 2!
+    from openqto.visualizer import render_layer_disambiguation
+
+    ad = create_adapter([pdf_p])
+    res = render_layer_disambiguation(ad, "P2_ONLY", out_dir / "no_bg", page_index=2, preloaded_backdrops=[])
+    assert res["zoom_bbox"][0] >= 390.0, f"Page 2 disambiguation fell back to Page 1 bounds: {res['zoom_bbox']}"
+
+
+def test_cycle3_dual_rapidocr_backend_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P1-5: _run_ocr_raw cleanly parses BOTH rapidocr v3 objects AND rapidocr_onnxruntime v1 (list, elapse) tuples."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    import openqto.pdf_raster as pdf_raster
+
+    dummy_img = np.zeros((20, 60, 3), dtype=np.uint8)
+
+    # Mock rapidocr v3 object response (.boxes, .txts, .scores)
+    class _MockRapidV3:
+        def __call__(self, _img):
+            return SimpleNamespace(
+                boxes=[[[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]]],
+                txts=["3000"],
+                scores=[0.98],
+            )
+
+    # Mock rapidocr_onnxruntime v1 tuple response ([[quad, txt, score], ...], elapse)
+    class _MockRapidOnnxV1:
+        def __call__(self, _img):
+            return (
+                [[[[10.0, 5.0], [50.0, 5.0], [50.0, 15.0], [10.0, 15.0]], "15000", "0.95"]],
+                [0.01, 0.02, 0.03],
+            )
+
+    monkeypatch.setattr(pdf_raster, "_get_rapidocr", lambda: _MockRapidV3())
+    out_v3, eng_v3 = pdf_raster._run_ocr_raw(dummy_img)
+    assert eng_v3 == "rapidocr" and len(out_v3) == 1 and out_v3[0][1] == "3000" and abs(out_v3[0][2] - 0.98) < 1e-6
+
+    monkeypatch.setattr(pdf_raster, "_get_rapidocr", lambda: _MockRapidOnnxV1())
+    out_v1, eng_v1 = pdf_raster._run_ocr_raw(dummy_img)
+    assert eng_v1 == "rapidocr" and len(out_v1) == 1 and out_v1[0][1] == "15000" and abs(out_v1[0][2] - 0.95) < 1e-6
+
 
 
 
