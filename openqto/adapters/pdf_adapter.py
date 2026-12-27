@@ -1,0 +1,787 @@
+"""Unified PDF Adapter (Single PDF & Multi-PDF Packet) emitting CanonicalInspection and ExtractedGeomItems.
+
+Integrates seamlessly alongside DXFAdapter and IFCAdapter through BaseQTOAdapter, handling:
+- True vector CAD PDFs (native OCG layers OR flattened stroke-style clusters)
+- Hybrid vector + raster PDFs (outlined/stroked text + embedded raster schedules)
+- Scanned / raster blueprints with deterministic CV + OCR + explicit confidence & quarantine gates
+- Multi-page and same-page multi-viewport mixed-scale construction sets
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+import time
+import uuid
+from collections import defaultdict
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from pypdf import PdfReader
+
+from .. import __version__
+from .._geom_compat import Point, STRtree, box
+from ..geometry_ops import (
+    ExtractedGeomItem,
+    analyze_and_deduplicate_lines,
+    compute_paired_wall_centerlines,
+    detect_hatch_boundary_duplicates,
+)
+from ..intelligence import (
+    INLINE_CALLOUT_RE,
+    DecodedTextEntity,
+    extract_grid_axes,
+    extract_rooms,
+    extract_spot_levels,
+)
+from ..models import (
+    CanonicalInspection,
+    DefectItem,
+    DrawingIntelligence,
+    ExtractedSchedule,
+    LayerOrClassProfile,
+    LayerRoleHint,
+    ViewCluster,
+)
+from ..pdf_raster import (
+    PDFRasterAnalysis,
+    analyze_pdf_page_raster_and_hybrid,
+    probe_pdf_capabilities,
+)
+from ..pdf_scale import PDFScaleCalibrationResult, calibrate_pdf_page_scale
+from ..pdf_stream import PDFPageVectorData, parse_pdf_page_vectors
+from ..pdf_text import (
+    PDFTextSpan,
+    classify_pdf_sheet_role,
+    extract_pdf_page_texts,
+    reconstruct_pdf_schedules,
+)
+from .base import BaseQTOAdapter, compute_sha256
+from .dxf_adapter import _stats_summary, classify_layer_role_hint
+
+logging.getLogger("pypdf").setLevel(logging.ERROR)
+
+PDF_ANNOTATION_LAYER_RE = re.compile(
+    r"(?:border|frame|title|dim|dims|grid|axis|axes|text|anno|note|sched|scalebar|legend|hatch|"
+    r"furn|furniture|entourage|ceco\.net|dwgmodels|viewport|محاور|أبعاد|نصوص|جدول)",
+    re.IGNORECASE,
+)
+
+
+def _classify_pdf_layer_role(
+    name: str,
+    source_kind: str,
+    entity_types: dict[str, int],
+    geom_count: int,
+    style_sig: str,
+) -> LayerRoleHint:
+    if source_kind == "PDF_RASTER_CLASS":
+        return "CANDIDATE_TAKEOFF"
+    if source_kind == "PDF_OCG_LAYER":
+        if PDF_ANNOTATION_LAYER_RE.search(name):
+            return "CANDIDATE_ANNOTATION"
+        return classify_layer_role_hint(name, False, entity_types, geom_count)
+    # Flattened PDF style cluster: dashed thin gray lines are usually grid/annotation; solid dark/colored strokes/fills are takeoff candidates
+    if "DASHED" in name and ("GRAY" in name or "LW0.10mm" in name or "LW0.15mm" in name):
+        return "CANDIDATE_ANNOTATION"
+    if geom_count > 0:
+        return "AMBIGUOUS" if name.startswith("STYLE_") and "GRAY" in name and "FILLED" not in name else "CANDIDATE_TAKEOFF"
+    return "AMBIGUOUS"
+
+
+class PDFAdapter(BaseQTOAdapter):
+    """Deterministic unified PDF adapter for vector, hybrid, scanned, single-page, and multi-PDF construction sets."""
+
+    def __init__(self, source_paths: Sequence[Path], cache_dir: Path | None = None) -> None:
+        self.source_paths = [Path(p).resolve() for p in source_paths]
+        self.cache_dir = cache_dir
+        self._sha256: str | None = None
+        self._items: list[ExtractedGeomItem] = []
+        self._block_refs: list[ExtractedGeomItem] = []
+        self._texts: list[DecodedTextEntity] = []
+        self._page_records: list[dict[str, Any]] = []
+        self._page_calibrations: list[PDFScaleCalibrationResult] = []
+        self._page_views: list[ViewCluster] = []
+        self._page_schedules: list[ExtractedSchedule] = []
+        self._page_defects: list[DefectItem] = []
+        self._encoding_stats: dict[str, int] = {}
+        self._style_signatures: dict[str, str] = {}
+        self._layer_source_kind: dict[str, str] = {}
+        self._layer_confidence: dict[str, tuple[str, float | None]] = {}
+        self._off_ocgs: set[str] = set()
+        self._parsed = False
+        self._elapsed_sec = 0.0
+
+    @property
+    def sha256(self) -> str:
+        if self._sha256 is None:
+            self._sha256 = compute_sha256(self.source_paths)
+        return self._sha256
+
+    def _ensure_parsed(self) -> None:
+        if self._parsed:
+            return
+        t0 = time.perf_counter()
+
+        all_items: list[ExtractedGeomItem] = []
+        all_texts: list[DecodedTextEntity] = []
+        all_views: list[ViewCluster] = []
+        all_schedules: list[ExtractedSchedule] = []
+        all_defects: list[DefectItem] = []
+        page_records: list[dict[str, Any]] = []
+        page_cals: list[PDFScaleCalibrationResult] = []
+        enc_acc: dict[str, int] = defaultdict(int)
+
+        # Compute deterministic page strip offset across all pages of all input PDFs
+        global_page_idx = 0
+        x_cursor_mm = 0.0
+        gap_mm = 200.0
+
+        for src_path in self.source_paths:
+            reader = PdfReader(str(src_path))
+            for local_p in range(1, len(reader.pages) + 1):
+                global_page_idx += 1
+                x_off = x_cursor_mm
+                vd: PDFPageVectorData = parse_pdf_page_vectors(reader, local_p, x_offset_mm=x_off)
+                self._off_ocgs.update(vd.off_ocg_names)
+                self._style_signatures.update(vd.style_signatures)
+
+                vec_spans, vec_decoded, enc_stats = extract_pdf_page_texts(
+                    src_path,
+                    reader,
+                    local_p,
+                    (vd.crop_box_pt[0], vd.crop_box_pt[1], vd.crop_box_pt[2], vd.crop_box_pt[3]),
+                    vd.user_unit,
+                    vd.rotate_deg,
+                    x_offset_mm=x_off,
+                )
+                for k, v in enc_stats.items():
+                    enc_acc[k] += v
+
+                # Classify page mode & run hybrid/scanned CV + OCR when needed
+                rast: PDFRasterAnalysis = analyze_pdf_page_raster_and_hybrid(
+                    src_path,
+                    reader,
+                    vd,
+                    vec_spans,
+                    x_offset_mm=x_off,
+                )
+
+                # Merge OCR text spans cleanly into page spans + DecodedTextEntities
+                combined_spans: list[PDFTextSpan] = list(vec_spans) + list(rast.ocr_spans)
+                page_decoded = list(vec_decoded)
+                for oi, osp in enumerate(rast.ocr_spans, start=1):
+                    enc_acc["total"] += 1
+                    enc_acc[osp.encoding_method] += 1
+                    if osp.is_arabic:
+                        enc_acc["arabic_count"] += 1
+                    page_decoded.append(
+                        DecodedTextEntity(
+                            handle=f"PO{global_page_idx}_{oi}",
+                            layer="PDF_OCR_TEXT",
+                            text=osp.text,
+                            x=round(osp.cx_mm + x_off, 3),
+                            y=round(osp.cy_mm, 3),
+                            height=osp.height_mm,
+                            is_readable=osp.is_readable,
+                            is_arabic=osp.is_arabic,
+                            encoding_method=osp.encoding_method,
+                        )
+                    )
+
+                # Combine vector items + raster items (tagging each layer's source kind & confidence)
+                page_items: list[ExtractedGeomItem] = list(vd.items)
+                for it in vd.items:
+                    if it.layer not in self._layer_source_kind:
+                        self._layer_source_kind[it.layer] = (
+                            "PDF_OCG_LAYER" if (vd.has_ocg_layers and not it.layer.startswith("STYLE_")) else "PDF_STYLE_CLUSTER"
+                        )
+                        self._layer_confidence[it.layer] = (
+                            ("EXACT_VECTOR", 0.0)
+                            if self._layer_source_kind[it.layer] == "PDF_OCG_LAYER"
+                            else ("VECTOR_STYLE_CLUSTERED", 0.25)
+                        )
+                for rit in rast.raster_items:
+                    page_items.append(rit)
+                    self._layer_source_kind[rit.layer] = "PDF_RASTER_CLASS"
+                    self._layer_confidence[rit.layer] = (rast.confidence_tier, rast.tolerance_pct)
+
+                # Reconstruct bordered + borderless schedules + raster OCR schedules (dedup overlapping boxes)
+                vec_scheds = reconstruct_pdf_schedules(
+                    page_items,
+                    combined_spans,
+                    page_index_1based=global_page_idx,
+                    x_offset_mm=x_off,
+                    start_id=len(all_schedules) + 1,
+                    paper_w_mm=vd.paper_width_mm,
+                    paper_h_mm=vd.paper_height_mm,
+                )
+                page_scheds = list(rast.raster_schedules)
+                for vs in vec_scheds:
+                    vb = box(*vs.bbox) if len(vs.bbox) == 4 else None
+                    dup = False
+                    if vb is not None:
+                        for rs in rast.raster_schedules:
+                            rb = box(*rs.bbox) if len(rs.bbox) == 4 else None
+                            if rb is not None and vb.intersects(rb):
+                                inter = vb.intersection(rb).area
+                                if inter / max(1e-6, min(vb.area, rb.area)) >= 0.45:
+                                    dup = True
+                                    break
+                    if not dup:
+                        page_scheds.append(vs)
+                all_schedules.extend(page_scheds)
+
+                # Calibrate page scale (title-block vs dim pairs & graphic scale bar)
+                cal = calibrate_pdf_page_scale(
+                    global_page_idx,
+                    page_items,
+                    combined_spans,
+                    x_offset_mm=x_off,
+                    extra_anchors=rast.scale_anchors,
+                    is_raster=(rast.page_mode == "SCANNED_RASTER"),
+                )
+                page_cals.append(cal)
+
+                # Emit PDF-specific defects
+                if len(vec_spans) == 0 and vd.micro_glyph_stroke_count >= 12 and rast.page_mode in ("TRUE_VECTOR", "HYBRID_VECTOR_RASTER"):
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_OUTLINED_TEXT_DETECTED",
+                            severity="MEDIUM",
+                            category="TEXT_ENCODING",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) contains vector-outlined/stroked text "
+                                f"with zero embedded PDF text objects (OCR engine: {rast.ocr_engine_used or 'skipped_dense_vector'})."
+                            ),
+                            metrics={
+                                "page_index": global_page_idx,
+                                "micro_glyph_strokes": vd.micro_glyph_stroke_count,
+                                "ocr_spans_recovered": len(rast.ocr_spans),
+                            },
+                        )
+                    )
+
+                if rast.page_mode == "SCANNED_RASTER":
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_RASTER_PAGE",
+                            severity="MEDIUM",
+                            category="RASTER_SCAN",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) is a scanned/raster sheet "
+                                f"(effective {rast.effective_dpi:.0f} DPI, skew corrected {rast.skew_deg_corrected:+.2f} deg, "
+                                f"tolerance +/-{rast.tolerance_pct:.1f}%)."
+                            ),
+                            metrics={
+                                "page_index": global_page_idx,
+                                "effective_dpi": rast.effective_dpi,
+                                "skew_deg": rast.skew_deg_corrected,
+                                "is_cyanotype": rast.is_cyanotype,
+                                "had_colored_stamp": rast.had_colored_stamp,
+                                "confidence_tier": rast.confidence_tier,
+                                "tolerance_pct": rast.tolerance_pct,
+                            },
+                        )
+                    )
+
+                if rast.low_dpi_unmeasurable:
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_LOW_DPI_UNMEASURABLE",
+                            severity="HIGH",
+                            category="RASTER_QUARANTINE",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) has insufficient scan resolution or heavy blur "
+                                f"(effective {rast.effective_dpi:.0f} DPI, sharpness {rast.sharpness_score:.1f}); quarantined from automatic measurement."
+                            ),
+                            metrics={
+                                "page_index": global_page_idx,
+                                "effective_dpi": rast.effective_dpi,
+                                "sharpness_score": rast.sharpness_score,
+                            },
+                        )
+                    )
+
+                if rast.occluded_region:
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_OCCLUDED_REGION",
+                            severity="HIGH",
+                            category="RASTER_QUARANTINE",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) has a dark occluded scan margin covering "
+                                f"{rast.occluded_area_ratio * 100:.1f}% of the sheet; quarantined to prevent missing area hallucinations."
+                            ),
+                            metrics={
+                                "page_index": global_page_idx,
+                                "occluded_area_ratio": rast.occluded_area_ratio,
+                            },
+                        )
+                    )
+
+                if cal.has_scale_mismatch:
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_SCALE_MISMATCH",
+                            severity="HIGH",
+                            category="SCALE",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) title block states {cal.stated_scale_text}, "
+                                f"but verified geometry measures ~1:{cal.verified_scale_den:.1f} "
+                                f"({cal.mismatch_diagnosis}). True unit_scale_to_m = {cal.verified_scale_to_m:.6f}."
+                            ),
+                            metrics=cal.to_dict(),
+                        )
+                    )
+
+                if cal.anisotropic_drift_pct > 2.0:
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_ANISOTROPIC_SCALE_DRIFT",
+                            severity="HIGH",
+                            category="SCALE",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) exhibits {cal.anisotropic_drift_pct:.1f}% "
+                                "X-vs-Y scale distortion across orthogonal dimensions."
+                            ),
+                            metrics={"page_index": global_page_idx, "anisotropic_drift_pct": cal.anisotropic_drift_pct},
+                        )
+                    )
+
+                # Build ViewCluster(s) for this page (including same-page distinct clip viewports / NTS insets!)
+                page_bbox = [
+                    round(x_off, 3),
+                    0.0,
+                    round(x_off + vd.paper_width_mm, 3),
+                    round(vd.paper_height_mm, 3),
+                ]
+                page_txt_strings = [sp.text for sp in combined_spans if sp.is_readable]
+                # Include meaningful PDF /Title metadata when page has scarce text (e.g. dense outlined-text CAD plot)
+                if len(page_txt_strings) < 5:
+                    doc_title = str((reader.metadata or {}).get("/Title") or "").strip()
+                    if doc_title and doc_title.lower() not in ("layout1", "layout2", "model", "untitled", "sheet"):
+                        page_txt_strings.append(doc_title)
+                vtype, sheet_role, ev_texts, is_nts = classify_pdf_sheet_role(
+                    page_txt_strings,
+                    vector_item_count=len(vd.items),
+                    schedules_count=len(page_scheds),
+                    has_raster_plan=(rast.page_mode == "SCANNED_RASTER" and len(rast.raster_items) > 0),
+                )
+                if cal.is_nts:
+                    is_nts = True
+                    if cal.verification_method in ("NTS", "UNVERIFIED") and sheet_role == "PLAN":
+                        sheet_role = "DETAIL_OR_NTS"
+                        vtype = "DETAIL"
+
+                # Check for distinct non-overlapping same-page clip viewports (Upgrade #2!)
+                distinct_vps: list[tuple[float, float, float, float]] = []
+                for cvp in vd.clip_viewports:
+                    cand = box(*cvp.bbox_mm)
+                    if all(cand.intersection(box(*ex)).area / max(1e-6, min(cand.area, box(*ex).area)) < 0.25 for ex in distinct_vps):
+                        distinct_vps.append(cvp.bbox_mm)
+
+                if len(distinct_vps) >= 2:
+                    for vi, vbb in enumerate(sorted(distinct_vps, key=lambda b: (b[0], -b[1])), start=1):
+                        vx0, vy0, vx1, vy1 = vbb
+                        v_box_shifted = box(vx0 + x_off, vy0, vx1 + x_off, vy1)
+                        # Grab texts inside or immediately below/above viewport caption area
+                        cap_box = box(vx0 - 10, vy0 - 25, vx1 + 10, vy1 + 15)
+                        v_spans = [sp for sp in combined_spans if cap_box.contains(Point(sp.cx_mm, sp.cy_mm))]
+                        v_items = [it for it in page_items if it.geom is not None and v_box_shifted.intersects(it.geom)]
+                        v_cal = calibrate_pdf_page_scale(
+                            global_page_idx,
+                            v_items,
+                            v_spans,
+                            x_offset_mm=x_off,
+                            is_raster=(rast.page_mode == "SCANNED_RASTER"),
+                        )
+                        vt_sub, sr_sub, ev_sub, nts_sub = classify_pdf_sheet_role(
+                            [s.text for s in v_spans if s.is_readable],
+                            vector_item_count=len(v_items),
+                            schedules_count=0,
+                            has_raster_plan=False,
+                        )
+                        nts_sub = nts_sub or v_cal.is_nts
+                        all_views.append(
+                            ViewCluster(
+                                view_id=f"PDF_P{global_page_idx:02d}_VP{vi}",
+                                view_type=vt_sub,
+                                title=ev_sub[0] if ev_sub else f"{src_path.stem} Page {local_p} Viewport {vi}",
+                                bbox=[round(vx0 + x_off, 3), round(vy0, 3), round(vx1 + x_off, 3), round(vy1, 3)],
+                                entity_count=len(v_items),
+                                detected_from="pdf_viewport",
+                                evidence_texts=ev_sub,
+                                page_index=global_page_idx,
+                                source_file=src_path.name,
+                                sheet_role=sr_sub,
+                                stated_scale=v_cal.stated_scale_text or cal.stated_scale_text,
+                                verified_scale_to_m=v_cal.verified_scale_to_m or cal.verified_scale_to_m,
+                                is_nts=nts_sub,
+                                calibration_evidence=v_cal.to_dict(),
+                            )
+                        )
+                else:
+                    # Single main view for this page (plus check if page combines Schedule + NTS Detail inset!)
+                    main_view = ViewCluster(
+                        view_id=f"PDF_P{global_page_idx:02d}",
+                        view_type=vtype,
+                        title=ev_texts[0] if ev_texts else f"{src_path.stem} Page {local_p}",
+                        bbox=page_bbox,
+                        entity_count=len(page_items),
+                        detected_from="pdf_page",
+                        evidence_texts=ev_texts,
+                        page_index=global_page_idx,
+                        source_file=src_path.name,
+                        sheet_role=sheet_role,
+                        stated_scale=cal.stated_scale_text,
+                        verified_scale_to_m=cal.verified_scale_to_m,
+                        is_nts=is_nts,
+                        calibration_evidence=cal.to_dict(),
+                    )
+                    all_views.append(main_view)
+
+                # Emit NTS / Non-Plan / Unverified-Scale defects
+                if is_nts:
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_NTS_VIEW_DETECTED",
+                            severity="HIGH",
+                            category="SCALE",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) is marked NTS (Not To Scale); "
+                                "scaled geometric measurement is blocked on this view."
+                            ),
+                            metrics={"page_index": global_page_idx, "view_id": f"PDF_P{global_page_idx:02d}"},
+                        )
+                    )
+                if vtype in ("ELEVATION", "SECTION"):
+                    all_defects.append(
+                        DefectItem(
+                            code="NON_PLAN_VIEW_DETECTED",
+                            severity="MEDIUM",
+                            category="VIEWS",
+                            message=(
+                                f"Page {global_page_idx} classified as {vtype} ({sheet_role}). "
+                                "2D horizontal floor-height extrusion is prohibited on Elevation/Section views."
+                            ),
+                            metrics={"page_index": global_page_idx, "view_id": f"PDF_P{global_page_idx:02d}", "view_type": vtype},
+                        )
+                    )
+                if rast.page_mode == "SCANNED_RASTER" and (rast.low_dpi_unmeasurable or rast.occluded_region):
+                    vtype = "UNKNOWN"
+                    sheet_role = "QUARANTINED_SCAN"
+
+                # Flag PDF_UNVERIFIED_SCALE for drawing pages or quarantined scans lacking verified scale
+                if sheet_role in ("PLAN", "DETAIL_OR_NTS", "QUARANTINED_SCAN") and (
+                    cal.verification_method in ("UNVERIFIED", "NTS") or rast.low_dpi_unmeasurable or rast.occluded_region
+                ):
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_UNVERIFIED_SCALE",
+                            severity="HIGH",
+                            category="SCALE",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) has no verified scale calibration "
+                                "(provide two-point calibration_anchors or confirm unit_scale_to_m explicitly)."
+                            ),
+                            metrics={"page_index": global_page_idx, "verification_method": cal.verification_method},
+                        )
+                    )
+
+                page_records.append(
+                    {
+                        "global_page_index": global_page_idx,
+                        "local_page_index": local_p,
+                        "source_file": str(src_path),
+                        "source_name": src_path.name,
+                        "x_offset_mm": round(x_off, 3),
+                        "paper_width_mm": vd.paper_width_mm,
+                        "paper_height_mm": vd.paper_height_mm,
+                        "user_unit": vd.user_unit,
+                        "rotate_deg": vd.rotate_deg,
+                        "page_mode": rast.page_mode,
+                        "sheet_role": sheet_role,
+                        "view_type": vtype,
+                        "has_ocg_layers": vd.has_ocg_layers,
+                        "ocg_count": len(vd.ocg_names),
+                        "raw_path_op_count": vd.raw_path_op_count,
+                        "raw_text_op_count": vd.raw_text_op_count,
+                        "clipped_out_count": vd.clipped_out_count,
+                        "form_xobject_count": vd.form_xobject_count,
+                        "effective_dpi": rast.effective_dpi,
+                        "skew_deg_corrected": round(rast.skew_deg_corrected, 3),
+                        "confidence_tier": rast.confidence_tier,
+                        "tolerance_pct": rast.tolerance_pct,
+                        "low_dpi_unmeasurable": rast.low_dpi_unmeasurable,
+                        "occluded_region": rast.occluded_region,
+                        "calibration": cal.to_dict(),
+                    }
+                )
+
+                all_items.extend(page_items)
+                all_texts.extend(page_decoded)
+                x_cursor_mm += vd.paper_width_mm + gap_mm
+
+        self._items = all_items
+        self._texts = all_texts
+        self._page_views = all_views
+        self._page_schedules = all_schedules
+        self._page_defects = all_defects
+        self._page_records = page_records
+        self._page_calibrations = page_cals
+        self._encoding_stats = dict(enc_acc)
+        self._elapsed_sec = round(time.perf_counter() - t0, 3)
+        self._parsed = True
+
+    def extract_entities(
+        self, max_sagitta_m: float = 0.001
+    ) -> tuple[list[ExtractedGeomItem], list[ExtractedGeomItem], list[DecodedTextEntity]]:
+        """Returns unified (items, block_refs, texts) matching DXFAdapter's contract seamlessly."""
+        self._ensure_parsed()
+        return self._items, self._block_refs, self._texts
+
+    def get_page_records(self) -> list[dict[str, Any]]:
+        self._ensure_parsed()
+        return list(self._page_records)
+
+    def inspect(self) -> CanonicalInspection:
+        self._ensure_parsed()
+        items = self._items
+        texts = self._texts
+        views = self._page_views
+        defects = list(self._page_defects)
+
+        min_x, min_y = float("inf"), float("inf")
+        max_x, max_y = float("-inf"), float("-inf")
+        for it in items:
+            if it.geom is not None and not it.geom.is_empty:
+                b = it.geom.bounds
+                if all(math.isfinite(v) for v in b):
+                    min_x = min(min_x, b[0])
+                    min_y = min(min_y, b[1])
+                    max_x = max(max_x, b[2])
+                    max_y = max(max_y, b[3])
+        for v in views:
+            if len(v.bbox) == 4:
+                min_x = min(min_x, v.bbox[0])
+                min_y = min(min_y, v.bbox[1])
+                max_x = max(max_x, v.bbox[2])
+                max_y = max(max_y, v.bbox[3])
+        extents = [round(min_x, 3), round(min_y, 3), round(max_x, 3), round(max_y, 3)] if math.isfinite(min_x) else [0.0, 0.0, 0.0, 0.0]
+
+        if len(views) > 1:
+            defects.append(
+                DefectItem(
+                    code="MULTI_VIEW_MODELSPACE",
+                    severity="HIGH",
+                    category="VIEWS",
+                    message=(
+                        f"Detected {len(views)} PDF pages/viewports ({[v.view_type for v in views]}). "
+                        "Specify active_view_ids, region_bbox, or multi-plan 'plans' to prevent multi-sheet double-counting."
+                    ),
+                    metrics={"view_ids": [v.view_id for v in views]},
+                )
+            )
+
+        # Shared drawing intelligence across unified PDF coordinates
+        spot_levels, level_deltas = extract_spot_levels(texts, views)
+        grids = extract_grid_axes(items, texts, extents)
+        rooms = extract_rooms(items, texts, extents)
+        inline_callouts: list[dict[str, Any]] = []
+        for t in texts:
+            if t.is_readable and INLINE_CALLOUT_RE.search(t.text):
+                inline_callouts.append(
+                    {
+                        "text": t.text.replace("\n", " ").strip()[:80],
+                        "layer": t.layer,
+                        "position": [round(t.x, 3), round(t.y, 3)],
+                        "handle": t.handle,
+                    }
+                )
+
+        # Determine representative unit_scale_to_m for inspection wall-thickness heuristics
+        plan_scales = [
+            v.verified_scale_to_m
+            for v in views
+            if v.view_type == "PLAN" and v.verified_scale_to_m is not None and v.verified_scale_to_m > 0
+        ]
+        rep_scale = plan_scales[0] if plan_scales else (
+            next((c.verified_scale_to_m for c in self._page_calibrations if c.verified_scale_to_m), None) or 0.1
+        )
+        collinear_tol_mm = max(0.05, 0.002 / max(rep_scale, 1e-4))
+
+        items_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
+        for it in items:
+            items_by_layer[it.layer].append(it)
+
+        readable_texts = [t for t in texts if t.is_readable and t.text.strip()]
+        text_pts = [Point(t.x, t.y) for t in readable_texts]
+        text_tree = STRtree(text_pts) if text_pts else None
+        search_r = 25.0  # 25 mm paper radius
+
+        profiles: list[LayerOrClassProfile] = []
+        for lname in sorted(items_by_layer.keys()):
+            l_items = items_by_layer[lname]
+            if not l_items:
+                continue
+            et_counts: dict[str, int] = defaultdict(int)
+            for it in l_items:
+                et_counts[it.dxftype] += 1
+
+            closed_polys = [it for it in l_items if it.geom_kind == "closed_poly"]
+            open_polys = [it for it in l_items if it.geom_kind == "open_poly"]
+            hatches = [it for it in l_items if it.geom_kind == "hatch"]
+            lines_and_curves = [it for it in l_items if it.geom_kind in ("curve_or_line", "open_poly")]
+
+            pair_ratio = 0.0
+            wall_thks: list[float] = []
+            if 0 < len(lines_and_curves) <= 4000:
+                ov = analyze_and_deduplicate_lines(lines_and_curves, collinear_tol=collinear_tol_mm)
+                if ov.overlap_excess_length > collinear_tol_mm * 5 and ov.overlapping_handles:
+                    defects.append(
+                        DefectItem(
+                            code="OVERLAPPING_COLLINEAR_SEGMENTS",
+                            severity="HIGH",
+                            category="DUPLICATE_GEOMETRY",
+                            message=(
+                                f"PDF layer '{lname}' contains overlapping collinear strokes inflating raw length by "
+                                f"{ov.overlap_excess_length:.2f} paper mm ({len(ov.overlapping_handles)} entities)."
+                            ),
+                            layer_or_class=lname,
+                            entity_ids=ov.overlapping_handles[:30],
+                            metrics={
+                                "raw_length_mm": round(ov.raw_total_length, 3),
+                                "deduplicated_length_mm": round(ov.deduplicated_length, 3),
+                                "excess_length_mm": round(ov.overlap_excess_length, 3),
+                            },
+                        )
+                    )
+                if len(ov.merged_segments) <= 2000:
+                    pw = compute_paired_wall_centerlines(
+                        ov.merged_segments,
+                        min_thickness_raw=0.07 / max(rep_scale, 1e-4),
+                        max_thickness_raw=0.55 / max(rep_scale, 1e-4),
+                    )
+                    pair_ratio = pw.pair_ratio
+                    wall_thks = pw.detected_thicknesses
+
+            if hatches and closed_polys and len(hatches) <= 500 and len(closed_polys) <= 500:
+                dups = detect_hatch_boundary_duplicates(hatches, closed_polys)
+                if dups:
+                    defects.append(
+                        DefectItem(
+                            code="HATCH_BOUNDARY_DUPLICATE",
+                            severity="MEDIUM",
+                            category="DUPLICATE_GEOMETRY",
+                            message=f"PDF layer '{lname}' has {len(dups)} filled hatch regions duplicating closed boundary polygons (IoU >= 0.90).",
+                            layer_or_class=lname,
+                            entity_ids=[d[0] for d in dups[:20]] + [d[1] for d in dups[:20]],
+                            metrics={"duplicate_pair_count": len(dups)},
+                        )
+                    )
+
+            nearby_samples: list[str] = []
+            if text_tree is not None:
+                seen_txt: set[str] = set()
+                for sg in [it.geom for it in l_items[:15] if it.geom is not None]:
+                    for ti in text_tree.query(sg.buffer(search_r)):
+                        tv = readable_texts[int(ti)].text.replace("\n", " ").strip()
+                        if tv and tv not in seen_txt:
+                            seen_txt.add(tv)
+                            nearby_samples.append(tv[:60])
+                        if len(nearby_samples) >= 8:
+                            break
+                    if len(nearby_samples) >= 8:
+                        break
+
+            src_kind = self._layer_source_kind.get(lname, "PDF_STYLE_CLUSTER")
+            conf_tier, tol_pct = self._layer_confidence.get(lname, ("EXACT_VECTOR", 0.0))
+            style_sig = self._style_signatures.get(lname, "")
+            role_hint = _classify_pdf_layer_role(lname, src_kind, dict(et_counts), len(l_items), style_sig)
+
+            lengths_raw = [it.raw_length for it in lines_and_curves if it.raw_length > 0]
+            areas_raw = [it.raw_area for it in (closed_polys + hatches) if it.raw_area > 0]
+
+            profiles.append(
+                LayerOrClassProfile(
+                    name=lname,
+                    source_kind=src_kind,  # type: ignore[arg-type]
+                    entity_count=len(l_items),
+                    entity_types=dict(et_counts),
+                    suggested_role=role_hint,
+                    is_xref=False,
+                    is_frozen_or_off=lname in self._off_ocgs,
+                    closed_polyline_count=len(closed_polys),
+                    open_polyline_count=len(open_polys),
+                    hatch_count=len(hatches),
+                    parallel_pair_ratio=pair_ratio,
+                    estimated_wall_thicknesses_raw=wall_thks,
+                    length_stats_raw=_stats_summary(lengths_raw),
+                    area_stats_raw=_stats_summary(areas_raw),
+                    sample_nearby_texts=nearby_samples,
+                    confidence_tier=conf_tier,
+                    tolerance_pct=tol_pct,
+                    style_signature=style_sig,
+                )
+            )
+
+        pdf_cal_summary: dict[str, Any] = {
+            "coordinate_units": "upright_paper_mm",
+            "page_count": len(self._page_records),
+            "pages": self._page_records,
+            "recommended_unit_scale_to_m": round(rep_scale, 6) if plan_scales else None,
+            "verified_evidence_refs": [
+                f"{c.verification_method}:P{c.page_index}:{c.verified_scale_to_m:.6f}"
+                for c in self._page_calibrations
+                if c.verification_method in ("DIM_PAIR_VERIFIED", "SCALE_BAR_VERIFIED") and c.verified_scale_to_m
+            ],
+        }
+
+        unit_ev = {
+            "insunits_name": "PDF Paper Millimeters (scale 1:S -> unit_scale_to_m = S / 1000)",
+            "coordinate_units": "paper_mm",
+            "recommended_unit_scale_to_m": pdf_cal_summary["recommended_unit_scale_to_m"],
+            "page_count": len(self._page_records),
+        }
+
+        intel = DrawingIntelligence(
+            spot_levels=spot_levels[:60],
+            inferred_level_deltas=level_deltas,
+            schedules=self._page_schedules,
+            grid_system=grids,
+            rooms=rooms[:100],
+            inline_callouts=inline_callouts[:80],
+            dimension_checks=[],
+            unit_evidence=unit_ev,
+            pdf_calibration=pdf_cal_summary,
+        )
+
+        caps = probe_pdf_capabilities()
+        conv_info = {
+            "converter_used": "openqto_pdf_unified",
+            "pdf_capabilities": caps,
+            "page_count": len(self._page_records),
+            "elapsed_sec": self._elapsed_sec,
+            "warnings": [],
+        }
+
+        return CanonicalInspection(
+            inspection_id=f"INSP-{uuid.uuid4().hex[:12].upper()}",
+            engine_version=__version__,
+            source_format="PDF_PACKET" if len(self.source_paths) > 1 else "PDF",
+            source_files=[str(p) for p in self.source_paths],
+            source_sha256=self.sha256,
+            conversion_info=conv_info,
+            header_units=unit_ev,
+            extents_bbox=extents,
+            total_entities=len(items),
+            views=views,
+            xrefs=[],
+            layers_or_classes=profiles,
+            defects=defects,
+            intelligence=intel,
+            encoding_stats=self._encoding_stats,
+        )

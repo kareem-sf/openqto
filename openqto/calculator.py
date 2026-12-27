@@ -18,6 +18,7 @@ from .adapters import compute_sha256, create_adapter
 if TYPE_CHECKING:
     from .adapters.dxf_adapter import DXFAdapter
     from .adapters.ifc_adapter import IFCAdapter
+    from .adapters.pdf_adapter import PDFAdapter
 from .geometry_ops import (
     ExtractedGeomItem,
     analyze_and_deduplicate_lines,
@@ -37,6 +38,7 @@ from .models import (
     VisualProofMode,
 )
 from .mom_rules import resolve_mom_rules
+from .pdf_scale import resolve_manual_calibration_anchors
 from .visualizer import render_dxf_quantity_proofs, render_ifc_quantity_proofs
 
 
@@ -266,11 +268,123 @@ def validate_mapping_contract(
             "Drawing has unresolved MISSING_XREF defects; mapping.acknowledge_missing_xrefs=true is required."
         )
 
-    # 6. Multi-View & Elevation/Section Extrusion Protection Gate + 7. 100% Layer Disposition Accounting
+    # 6. Multi-View & Elevation/Section Extrusion Protection Gate + 7. 100% Layer Disposition Accounting + 8. PDF Calibration/Quarantine Lock
     views = inspection_dict.get("views", [])
-    view_ids_known = {str(v.get("view_id")) for v in views}
-    is_cad = inspection_dict.get("source_format") in ("DWG", "DXF")
+    view_by_id = {str(v.get("view_id")): v for v in views}
+    view_ids_known = set(view_by_id.keys())
+    src_fmt = str(inspection_dict.get("source_format", ""))
+    is_pdf = src_fmt in ("PDF", "PDF_PACKET")
+    is_cad = src_fmt in ("DWG", "DXF", "PDF", "PDF_PACKET")
     inspected_layers = {str(layer.get("name")) for layer in inspection_dict.get("layers_or_classes", [])}
+    pdf_cal_pages = {
+        int(p.get("global_page_index", 0)): p
+        for p in (inspection_dict.get("intelligence", {}).get("pdf_calibration", {}).get("pages") or [])
+        if isinstance(p, dict)
+    }
+    verified_scale_refs = set(
+        inspection_dict.get("intelligence", {}).get("pdf_calibration", {}).get("verified_evidence_refs") or []
+    )
+
+    def _validate_pdf_scope_gate(
+        scope_cfg: dict[str, Any],
+        eff_disps: dict[str, Any],
+        eff_scale: float | None,
+        scope_label: str,
+    ) -> None:
+        if not is_pdf:
+            return
+        prefix = f"[{scope_label}] " if scope_label else ""
+        mapped_geom_modes = {
+            str(d.get("measurement_mode", "")).strip()
+            for d in eff_disps.values()
+            if isinstance(d, dict) and str(d.get("status", "")).upper() == "MAPPED"
+        }
+        has_scaled_geom = bool(
+            mapped_geom_modes
+            & {
+                "raw_length",
+                "paired_centerline_length",
+                "closed_polygon_area",
+                "hatch_area",
+                "vertical_wall_area",
+                "volume_extruded",
+            }
+        )
+        if not has_scaled_geom:
+            return
+
+        # Resolve active PDF views for this scope
+        selected_views: list[dict[str, Any]] = []
+        svid = str(scope_cfg.get("view_id") or "").strip()
+        if svid and svid in view_by_id:
+            selected_views.append(view_by_id[svid])
+        for av in scope_cfg.get("active_view_ids") or []:
+            if str(av) in view_by_id and view_by_id[str(av)] not in selected_views:
+                selected_views.append(view_by_id[str(av)])
+        if not selected_views:
+            drawing_views = [
+                v for v in views if str(v.get("sheet_role") or "") in ("PLAN", "DETAIL_OR_NTS", "QUARANTINED_SCAN")
+            ]
+            selected_views = drawing_views if drawing_views else list(views)
+
+        # Manual two-point engineer calibration anchors (top-level or per-plan)
+        raw_anchors = scope_cfg.get("calibration_anchors")
+        if raw_anchors is None:
+            raw_anchors = mapping.get("calibration_anchors")
+        manual_scale: float | None = None
+        if raw_anchors is not None:
+            if not isinstance(raw_anchors, list):
+                violations.append(f"{prefix}E_PDF_UNVERIFIED_SCALE: calibration_anchors must be a list of anchor objects.")
+            else:
+                manual_scale, _, anc_errs = resolve_manual_calibration_anchors(raw_anchors)
+                for ae in anc_errs:
+                    violations.append(f"{prefix}E_PDF_UNVERIFIED_SCALE: {ae}")
+
+        ack_mismatch = bool(scope_cfg.get("acknowledge_scale_mismatch", mapping.get("acknowledge_scale_mismatch", False)))
+        ack_unverified = bool(scope_cfg.get("acknowledge_unverified_scale", mapping.get("acknowledge_unverified_scale", False)))
+        scale_ev_ref = str(scope_cfg.get("scale_evidence_ref") or mapping.get("scale_evidence_ref") or "").strip()
+
+        for v in selected_views:
+            if bool(v.get("is_nts", False)):
+                violations.append(
+                    f"{prefix}E_PDF_NTS_BLOCKED: View '{v.get('view_id')}' is marked NTS (Not To Scale); "
+                    "scaled geometric measurement is strictly prohibited."
+                )
+            p_idx = v.get("page_index")
+            prec = pdf_cal_pages.get(int(p_idx)) if p_idx is not None else None
+            if prec is None:
+                continue
+            if prec.get("low_dpi_unmeasurable") or prec.get("occluded_region"):
+                violations.append(
+                    f"{prefix}E_PDF_RASTER_QUARANTINED: Page {p_idx} is quarantined "
+                    "(low-DPI/blurry or occluded scan); defer this page or supply a clean high-resolution scan."
+                )
+            pcal = prec.get("calibration") or {}
+            v_method = str(pcal.get("verification_method") or "UNVERIFIED")
+            ver_s = pcal.get("verified_scale_to_m")
+
+            if bool(pcal.get("has_scale_mismatch", False)):
+                if manual_scale is None and not ack_mismatch and (not scale_ev_ref or scale_ev_ref not in verified_scale_refs):
+                    violations.append(
+                        f"{prefix}E_PDF_UNVERIFIED_SCALE: Page {p_idx} has PDF_SCALE_MISMATCH "
+                        f"(stated {pcal.get('stated_scale_text')}, measured ~1:{pcal.get('verified_scale_den')}). "
+                        "Confirm true unit_scale_to_m with acknowledge_scale_mismatch=true, scale_evidence_ref, or calibration_anchors."
+                    )
+                if approval_mode == "DELEGATED_BEST_PRACTICES" and isinstance(ver_s, (int, float)) and ver_s > 0 and eff_scale:
+                    target_s = manual_scale or float(ver_s)
+                    if abs(eff_scale - target_s) / target_s > 0.03:
+                        violations.append(
+                            f"{prefix}E_PDF_UNVERIFIED_SCALE: Delegated PDF scale {eff_scale} deviates >3% from verified scale {target_s:.6f}."
+                        )
+            elif (
+                v_method == "UNVERIFIED"
+                and manual_scale is None
+                and (approval_mode == "DELEGATED_BEST_PRACTICES" or not ack_unverified)
+            ):
+                violations.append(
+                    f"{prefix}E_PDF_UNVERIFIED_SCALE: Page {p_idx} has no verified scale calibration; "
+                    "provide two-point calibration_anchors or explicit engineer acknowledge_unverified_scale=true."
+                )
 
     raw_plans = mapping.get("plans")
     top_dispositions = mapping.get("dispositions")
@@ -328,6 +442,15 @@ def validate_mapping_contract(
             if is_cad and len(views) > 1 and not has_valid_rb and not p_vid and not p_vids:
                 violations.append(f"[{p_label}] Drawing contains {len(views)} views; each plan must specify view_id or region_bbox.")
 
+            p_scale = p_cfg.get("unit_scale_to_m")
+            if p_scale is not None and (
+                isinstance(p_scale, bool)
+                or not isinstance(p_scale, (int, float))
+                or p_scale <= 0
+                or not math.isfinite(float(p_scale))
+            ):
+                violations.append(f"[{p_label}] plan unit_scale_to_m must be a positive finite float (got {p_scale!r}).")
+
             p_disps = p_cfg.get("dispositions")
             if not isinstance(p_disps, dict):
                 violations.append(f"[{p_label}] Missing 'dispositions' object for plan.")
@@ -345,6 +468,10 @@ def validate_mapping_contract(
                 violations=violations,
                 scope_label=p_label,
             )
+            eff_p_scale = float(p_scale) if isinstance(p_scale, (int, float)) and not isinstance(p_scale, bool) else (
+                float(raw_scale) if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool) else None
+            )
+            _validate_pdf_scope_gate(p_cfg, effective_disps, eff_p_scale, p_label)
             total_mapped += sum(1 for v in effective_disps.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED")
             total_excluded += sum(1 for v in effective_disps.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
             total_deferred += sum(1 for v in effective_disps.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "DEFERRED")
@@ -385,17 +512,24 @@ def validate_mapping_contract(
                 selected_view_types=selected_view_types,
                 violations=violations,
             )
+            eff_top_scale = float(raw_scale) if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool) else None
+            _validate_pdf_scope_gate(mapping, dispositions, eff_top_scale, "")
         plans_count = 1
         total_mapped = sum(1 for v in dispositions.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED")
         total_excluded = sum(1 for v in dispositions.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
         total_deferred = sum(1 for v in dispositions.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "DEFERRED")
 
     if violations:
-        err_code = (
-            "E_UNGROUNDED_DIMENSION_HALLUCINATION"
-            if any("E_UNGROUNDED_DIMENSION_HALLUCINATION" in v for v in violations)
-            else "E_EITL_GATE_LOCKED"
-        )
+        if any("E_UNGROUNDED_DIMENSION_HALLUCINATION" in v for v in violations):
+            err_code = "E_UNGROUNDED_DIMENSION_HALLUCINATION"
+        elif any("E_PDF_NTS_BLOCKED" in v for v in violations):
+            err_code = "E_PDF_NTS_BLOCKED"
+        elif any("E_PDF_RASTER_QUARANTINED" in v for v in violations):
+            err_code = "E_PDF_RASTER_QUARANTINED"
+        elif any("E_PDF_UNVERIFIED_SCALE" in v for v in violations):
+            err_code = "E_PDF_UNVERIFIED_SCALE"
+        else:
+            err_code = "E_EITL_GATE_LOCKED"
         raise EITLGateError(
             code=err_code,
             message=f"Deterministic QTO Gate blocked execution due to {len(violations)} contract violation(s).",
@@ -467,7 +601,7 @@ def run_calculation(
             license_info=license_info,
         )
 
-    assert adapter.__class__.__name__ == "DXFAdapter"
+    assert adapter.__class__.__name__ in ("DXFAdapter", "PDFAdapter")
     return _calculate_dxf(
         adapter=adapter,
         inspection_dict=inspection_dict,
@@ -485,7 +619,7 @@ def run_calculation(
 
 
 def _calculate_dxf(
-    adapter: DXFAdapter,
+    adapter: DXFAdapter | PDFAdapter,
     inspection_dict: dict[str, Any],
     mapping: dict[str, Any],
     unit_scale: float,
@@ -499,11 +633,51 @@ def _calculate_dxf(
     license_info: LicenseInfo | None = None,
 ) -> QTOResult:
     items, block_refs, _ = adapter.extract_entities()
+    is_pdf = adapter.__class__.__name__ == "PDFAdapter"
     base_disps: dict[str, dict[str, Any]] = mapping.get("dispositions") or {}
     snap_gap_tol_m = float(mapping.get("snap_gap_tolerance_m", 0.0) or 0.0)
     dedup_overlaps = bool(mapping.get("deduplicate_collinear_overlaps", True))
     opening_schedule: dict[str, dict[str, float]] = mapping.get("opening_schedule", {}) or {}
     views = inspection_dict.get("views", [])
+    pdf_pages_meta = (
+        inspection_dict.get("intelligence", {}).get("pdf_calibration", {}).get("pages") or []
+        if is_pdf
+        else []
+    )
+    layer_conf_meta = {
+        str(lp.get("name")): (str(lp.get("confidence_tier") or ""), lp.get("tolerance_pct"))
+        for lp in inspection_dict.get("layers_or_classes", [])
+        if isinstance(lp, dict)
+    }
+
+    # Build optional PDF raster page backdrop map for crisp visual proofs
+    pdf_backdrop_pages: list[dict[str, Any]] = []
+    if is_pdf and proofs_dir is not None and pdf_pages_meta:
+        from pypdf import PdfReader
+
+        from .pdf_raster import deskew_rgb_image, render_pdf_page_rgb
+
+        readers_by_src: dict[str, PdfReader] = {}
+        for prec in pdf_pages_meta:
+            sf = str(prec.get("source_file") or "")
+            if not sf or not Path(sf).exists():
+                continue
+            if sf not in readers_by_src:
+                try:
+                    readers_by_src[sf] = PdfReader(sf)
+                except Exception:
+                    continue
+            if int(prec.get("raw_path_op_count", 0)) > 120_000 and str(prec.get("page_mode", "")) == "TRUE_VECTOR":
+                continue
+            rgb = render_pdf_page_rgb(Path(sf), readers_by_src[sf], int(prec.get("local_page_index", 1)), dpi=140)
+            if rgb is not None:
+                skew_deg = float(prec.get("skew_deg_corrected", 0.0) or 0.0)
+                if abs(skew_deg) >= 0.25:
+                    rgb = deskew_rgb_image(rgb, skew_deg)
+                x0 = float(prec.get("x_offset_mm", 0.0))
+                pw = float(prec.get("paper_width_mm", 297.0))
+                ph = float(prec.get("paper_height_mm", 210.0))
+                pdf_backdrop_pages.append({"rgb": rgb, "extent_raw": [x0, x0 + pw, 0.0, ph], "page_index": int(prec.get("global_page_index", 1))})
 
     intel = inspection_dict.get("intelligence", {})
     grid_raw = intel.get("grid_system", {})
@@ -527,24 +701,29 @@ def _calculate_dxf(
                 return rname
         return ""
 
-    def _bbox_m(geom_raw: Any) -> list[float]:
+    def _bbox_m(geom_raw: Any, scale_val: float) -> list[float]:
         if geom_raw is None or geom_raw.is_empty:
             return [0.0, 0.0, 0.0, 0.0]
         b = geom_raw.bounds
         return [
-            round(b[0] * unit_scale, 4),
-            round(b[1] * unit_scale, 4),
-            round(b[2] * unit_scale, 4),
-            round(b[3] * unit_scale, 4),
+            round(b[0] * scale_val, 4),
+            round(b[1] * scale_val, 4),
+            round(b[2] * scale_val, 4),
+            round(b[3] * scale_val, 4),
         ]
 
     conv_defects: list[DefectItem] = []
     for raw_def in inspection_dict.get("defects", []):
-        if isinstance(raw_def, dict) and raw_def.get("code") == "DWG_CONVERSION_ENTITY_LOSS":
+        if isinstance(raw_def, dict) and raw_def.get("code") in (
+            "DWG_CONVERSION_ENTITY_LOSS",
+            "PDF_SCALE_MISMATCH",
+            "PDF_RASTER_PAGE",
+            "PDF_OUTLINED_TEXT_DETECTED",
+        ):
             conv_defects.append(
                 DefectItem(
-                    code="DWG_CONVERSION_ENTITY_LOSS",
-                    severity="HIGH",
+                    code=str(raw_def.get("code") or ""),
+                    severity=str(raw_def.get("severity") or "HIGH"),  # type: ignore[arg-type]
                     category=str(raw_def.get("category") or "CONVERSION"),
                     message=str(raw_def.get("message") or ""),
                     layer_or_class=str(raw_def.get("layer_or_class") or ""),
@@ -553,7 +732,34 @@ def _calculate_dxf(
                 )
             )
 
-    collinear_tol_raw = max(1e-4, 0.001 / unit_scale)
+    def _collect_scope_anchors(scope_cfg: dict[str, Any], crop_poly: Polygon | None) -> list[dict[str, Any]]:
+        if not is_pdf:
+            return []
+        raw_manual = scope_cfg.get("calibration_anchors") or mapping.get("calibration_anchors")
+        if isinstance(raw_manual, list) and raw_manual:
+            _, manual_ancs, _ = resolve_manual_calibration_anchors(raw_manual)
+            return [
+                {"p1_mm": a.p1_mm, "p2_mm": a.p2_mm, "label": f"CAL REF: {a.label} ({a.real_length_m:.2f} m)"}
+                for a in manual_ancs
+            ]
+        out_ancs: list[dict[str, Any]] = []
+        for prec in pdf_pages_meta:
+            cal = prec.get("calibration") or {}
+            for a in cal.get("anchors") or []:
+                p1 = a.get("p1_mm")
+                p2 = a.get("p2_mm")
+                if not (isinstance(p1, list) and len(p1) == 2 and isinstance(p2, list) and len(p2) == 2):
+                    continue
+                if crop_poly is not None and not crop_poly.intersects(Point((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)):
+                    continue
+                out_ancs.append(
+                    {
+                        "p1_mm": p1,
+                        "p2_mm": p2,
+                        "label": f"CAL REF: {a.get('label', '')} ({float(a.get('real_length_m', 0)):.2f} m)",
+                    }
+                )
+        return out_ancs[:4]
 
     def _run_dxf_scope(
         dispositions: dict[str, dict[str, Any]],
@@ -562,7 +768,10 @@ def _calculate_dxf(
         group_prefix: str,
         scope_proofs_dir: Path | None,
         row_seq_start: int,
+        scope_unit_scale: float,
+        scope_anchors: list[dict[str, Any]] | None = None,
     ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int]:
+        collinear_tol_raw = max(1e-4, 0.001 / scope_unit_scale)
         filtered_items = [
             it for it in items
             if crop_poly is None or (it.geom is not None and crop_poly.intersects(it.geom))
@@ -607,7 +816,16 @@ def _calculate_dxf(
             code = str(cfg.get("code") or "")
             discipline = str(cfg.get("discipline") or "General")
             location = str(cfg.get("location") or location_default)
-            dim_source = str(cfg.get("dimension_source") or "Direct CAD Geometry")
+            conf_tier, tol_pct = layer_conf_meta.get(lname, ("", None))
+            default_dim_src = "Direct CAD Geometry"
+            if is_pdf:
+                if conf_tier == "RASTER_CALIBRATED" and tol_pct is not None:
+                    default_dim_src = f"Calibrated PDF Scan (+/-{tol_pct:.1f}%)"
+                elif conf_tier == "VECTOR_STYLE_CLUSTERED":
+                    default_dim_src = "Direct PDF Vector Geometry (Style Cluster)"
+                else:
+                    default_dim_src = "Direct PDF Vector Geometry"
+            dim_source = str(cfg.get("dimension_source") or default_dim_src)
             dec_source = str(
                 cfg.get("decision_source")
                 or ("AI Best-Practice (Delegated)" if approval_mode == "DELEGATED_BEST_PRACTICES" else "Engineer Confirmed (EITL)")
@@ -666,7 +884,7 @@ def _calculate_dxf(
                             unit=unit_str,
                             dimension_source=dim_source,
                             decision_source=dec_source,
-                            bbox_m=_bbox_m(br.geom),
+                            bbox_m=_bbox_m(br.geom, scope_unit_scale),
                             notes=f"Dynamic/Block: {bname}",
                         )
                     )
@@ -681,7 +899,7 @@ def _calculate_dxf(
                             code="DEDUPLICATED_OVERLAPPING_SEGMENTS",
                             severity="MEDIUM",
                             category="DUPLICATE_GEOMETRY",
-                            message=f"Removed {ov.overlap_excess_length * unit_scale:.3f} m of duplicate collinear overlap on '{lname}'.",
+                            message=f"Removed {ov.overlap_excess_length * scope_unit_scale:.3f} m of duplicate collinear overlap on '{lname}'.",
                             layer_or_class=lname,
                             entity_ids=ov.overlapping_handles[:30],
                         )
@@ -691,7 +909,7 @@ def _calculate_dxf(
                     unit_str = "m"
                     if dedup_overlaps and ov.overlap_excess_length > collinear_tol_raw * 5:
                         for seg_idx, seg in enumerate(ov.merged_segments, start=1):
-                            len_m = round(seg.length * unit_scale, 4)
+                            len_m = round(seg.length * scope_unit_scale, 4)
                             if len_m <= 1e-5:
                                 continue
                             measured_geoms_by_group[group_key].append(seg)
@@ -720,13 +938,13 @@ def _calculate_dxf(
                                     unit=unit_str,
                                     dimension_source=dim_source,
                                     decision_source=dec_source,
-                                    bbox_m=_bbox_m(seg),
+                                    bbox_m=_bbox_m(seg, scope_unit_scale),
                                 )
                             )
                             row_seq += 1
                     else:
                         for it in line_candidates:
-                            len_m = round(it.raw_length * unit_scale, 4)
+                            len_m = round(it.raw_length * scope_unit_scale, 4)
                             if len_m <= 1e-5:
                                 continue
                             if it.geom is not None:
@@ -756,7 +974,7 @@ def _calculate_dxf(
                                     unit=unit_str,
                                     dimension_source=dim_source,
                                     decision_source=dec_source,
-                                    bbox_m=_bbox_m(it.geom),
+                                    bbox_m=_bbox_m(it.geom, scope_unit_scale),
                                 )
                             )
                             row_seq += 1
@@ -774,23 +992,23 @@ def _calculate_dxf(
                     if use_pairing:
                         pw = compute_paired_wall_centerlines(
                             base_segs,
-                            min_thickness_raw=min_thk_m / unit_scale,
-                            max_thickness_raw=max_thk_m / unit_scale,
+                            min_thickness_raw=min_thk_m / scope_unit_scale,
+                            max_thickness_raw=max_thk_m / scope_unit_scale,
                         )
-                        eff_len_m = round(pw.centerline_length * unit_scale, 4)
+                        eff_len_m = round(pw.centerline_length * scope_unit_scale, 4)
                         thk_m = (
-                            round(pw.detected_thicknesses[0] * unit_scale, 3)
+                            round(pw.detected_thicknesses[0] * scope_unit_scale, 3)
                             if pw.detected_thicknesses
                             else round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
                         )
                     else:
-                        eff_len_m = round(sum(s.length for s in base_segs) * unit_scale, 4)
+                        eff_len_m = round(sum(s.length for s in base_segs) * scope_unit_scale, 4)
                         thk_m = round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
 
                     if mode == "paired_centerline_length":
                         unit_str = "m"
                         ded_len_m = 0.0
-                        snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / unit_scale
+                        snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / scope_unit_scale
                         for op_pt, _, w_m, _, op_h in scheduled_openings:
                             if op_h in consumed_opening_handles:
                                 continue
@@ -829,7 +1047,7 @@ def _calculate_dxf(
                                 unit=unit_str,
                                 dimension_source=dim_source,
                                 decision_source=dec_source,
-                                bbox_m=[round(v * unit_scale, 4) for v in agg_raw_b],
+                                bbox_m=[round(v * scope_unit_scale, 4) for v in agg_raw_b],
                                 notes=f"Paired wall faces ({len(line_candidates)} segments)",
                             )
                         )
@@ -839,7 +1057,7 @@ def _calculate_dxf(
                         h_m = float(cfg["height_m"])
                         gross_area = round(eff_len_m * h_m, 4)
                         min_ded_area = float(mom_rules.get("min_wall_opening_deduction_m2", 0.0))
-                        snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / unit_scale
+                        snap_r_raw = float(cfg.get("opening_snap_radius_m", 0.60)) / scope_unit_scale
                         ded_area = 0.0
                         skipped_small_openings = 0
 
@@ -889,7 +1107,7 @@ def _calculate_dxf(
                                 unit=unit_str,
                                 dimension_source=dim_source,
                                 decision_source=dec_source,
-                                bbox_m=[round(v * unit_scale, 4) for v in agg_raw_b],
+                                bbox_m=[round(v * scope_unit_scale, 4) for v in agg_raw_b],
                                 notes="; ".join(note_parts),
                             )
                         )
@@ -906,7 +1124,7 @@ def _calculate_dxf(
 
                 healed_polys: list[ExtractedGeomItem] = []
                 for op in open_polys:
-                    gap_m = op.open_gap_raw * unit_scale
+                    gap_m = op.open_gap_raw * scope_unit_scale
                     if 0 < gap_m <= snap_gap_tol_m and isinstance(op.geom, LineString) and len(op.geom.coords) >= 3:
                         ring = list(op.geom.coords) + [op.geom.coords[0]]
                         poly = Polygon(ring)
@@ -956,8 +1174,8 @@ def _calculate_dxf(
                         target_area_items.extend(non_dup_hatches)
 
                 for it in target_area_items:
-                    area_m2 = round(it.raw_area * (unit_scale ** 2), 4)
-                    perim_m = round(it.raw_length * unit_scale, 4)
+                    area_m2 = round(it.raw_area * (scope_unit_scale ** 2), 4)
+                    perim_m = round(it.raw_length * scope_unit_scale, 4)
                     if area_m2 <= 1e-6:
                         continue
                     if it.geom is not None:
@@ -988,7 +1206,7 @@ def _calculate_dxf(
                             unit=unit_str,
                             dimension_source=dim_source,
                             decision_source=dec_source,
-                            bbox_m=_bbox_m(it.geom),
+                            bbox_m=_bbox_m(it.geom, scope_unit_scale),
                             notes=f"Area={area_m2:.3f} m2, Perim={perim_m:.2f} m" if is_vol else f"Perim={perim_m:.2f} m",
                         )
                     )
@@ -1021,12 +1239,14 @@ def _calculate_dxf(
                 all_items=filtered_items + filtered_brefs,
                 groups=groups,
                 ledger_rows=ledger_rows,
-                unit_scale_to_m=unit_scale,
+                unit_scale_to_m=scope_unit_scale,
                 out_dir=scope_proofs_dir,
                 proof_mode=proof_mode,
                 deducted_geoms_by_group=deducted_geoms_by_group,
                 measured_geoms_by_group=measured_geoms_by_group,
                 license_info=license_info,
+                pdf_backdrop_pages=pdf_backdrop_pages if is_pdf else None,
+                calibration_anchors=scope_anchors,
             )
         return groups, ledger_rows, quarantined, row_seq
 
@@ -1046,6 +1266,7 @@ def _calculate_dxf(
             plan_title = str(p_cfg.get("title") or plan_id).strip()
             tab_name = str(p_cfg.get("tab_name") or plan_title).strip()
             floor_mult = float(p_cfg.get("floor_multiplier", 1.0) or 1.0)
+            p_scale = float(p_cfg.get("unit_scale_to_m") or unit_scale)
             p_crop, _, p_bbox, p_vid = _resolve_plan_crop_info(p_cfg, views)
             p_disps_raw = p_cfg.get("dispositions") or {}
             eff_disps = {**base_disps, **p_disps_raw}
@@ -1058,6 +1279,7 @@ def _calculate_dxf(
             proof_subdir = _safe_plan_folder_name(idx, plan_id, plan_title) if use_subdirs else ""
             scope_proofs_dir = (proofs_dir / proof_subdir) if (proofs_dir is not None and proof_subdir) else proofs_dir
             g_prefix = _safe_plan_folder_name(idx, plan_id, plan_title) if use_subdirs else ""
+            p_anchors = _collect_scope_anchors(p_cfg, p_crop)
 
             p_groups, p_rows, p_quar, row_seq = _run_dxf_scope(
                 dispositions=eff_disps,
@@ -1066,6 +1288,8 @@ def _calculate_dxf(
                 group_prefix=g_prefix,
                 scope_proofs_dir=scope_proofs_dir,
                 row_seq_start=row_seq,
+                scope_unit_scale=p_scale,
+                scope_anchors=p_anchors,
             )
             all_groups.extend(p_groups)
             all_rows.extend(p_rows)
@@ -1079,6 +1303,7 @@ def _calculate_dxf(
                     floor_multiplier=floor_mult,
                     view_id=p_vid,
                     region_bbox=p_bbox,
+                    unit_scale_to_m=p_scale,
                     groups=p_groups,
                     ledger_rows=p_rows,
                     quarantined_defects=p_quar,
@@ -1107,11 +1332,13 @@ def _calculate_dxf(
                 "deduplicate_collinear_overlaps": dedup_overlaps,
                 "visual_proof_mode": proof_mode,
                 "multi_plan_count": len(plan_sections),
+                "source_format": inspection_dict.get("source_format", ""),
             },
             plan_sections=plan_sections if len(plan_sections) >= 2 else [],
         )
 
     crop_poly, _, _, _ = _resolve_plan_crop_info(mapping, views)
+    top_anchors = _collect_scope_anchors(mapping, crop_poly)
     groups, ledger_rows, scope_quar, _ = _run_dxf_scope(
         dispositions=base_disps,
         crop_poly=crop_poly,
@@ -1119,6 +1346,8 @@ def _calculate_dxf(
         group_prefix="",
         scope_proofs_dir=proofs_dir,
         row_seq_start=1,
+        scope_unit_scale=unit_scale,
+        scope_anchors=top_anchors,
     )
     quarantined = list(conv_defects) + scope_quar
 

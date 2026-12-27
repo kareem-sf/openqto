@@ -63,8 +63,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 def _cmd_disambiguate(args: argparse.Namespace) -> int:
     adapter = create_adapter([args.file], cache_dir=Path(args.cache_dir) if args.cache_dir else None)
-    if adapter.__class__.__name__ != "DXFAdapter":
-        print(json.dumps({"status": "ERROR", "message": "Layer visual disambiguation applies to DWG/DXF files."}))
+    if adapter.__class__.__name__ not in ("DXFAdapter", "PDFAdapter"):
+        print(json.dumps({"status": "ERROR", "message": "Layer visual disambiguation applies to DWG, DXF, and PDF files."}))
         return 1
     out_dir = Path(args.out_dir).resolve()
     results = []
@@ -208,19 +208,19 @@ def _cmd_license(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="openqto", description="OpenQTO: Deterministic CAD (DWG/DXF) & OpenBIM (IFC) Quantity Take-Off Engine")
+    p = argparse.ArgumentParser(prog="openqto", description="OpenQTO: Deterministic CAD (DWG/DXF), BIM (IFC) & PDF Quantity Take-Off Engine")
     p.add_argument("-V", "--version", action="version", version=f"openqto {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_insp = sub.add_parser("inspect", help="Inspect DWG/DXF or IFC file(s) and emit canonical JSON + defect report")
-    p_insp.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, or .ifc file(s)")
+    p_insp = sub.add_parser("inspect", help="Inspect DWG/DXF, IFC, or PDF file(s) and emit canonical JSON + defect report")
+    p_insp.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, .ifc, or .pdf file(s)")
     p_insp.add_argument("-o", "--out", help="Output path for canonical inspection JSON")
     p_insp.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
     p_insp.set_defaults(func=_cmd_inspect)
 
-    p_dis = sub.add_parser("disambiguate", help="Render high-contrast overview + zoom PNGs for ambiguous CAD layer(s)")
-    p_dis.add_argument("file", help="Path to .dwg or .dxf file")
-    p_dis.add_argument("-l", "--layer", action="append", required=True, help="Target layer name (repeatable)")
+    p_dis = sub.add_parser("disambiguate", help="Render high-contrast overview + zoom PNGs for ambiguous CAD/PDF layer(s)")
+    p_dis.add_argument("file", help="Path to .dwg, .dxf, or .pdf file")
+    p_dis.add_argument("-l", "--layer", action="append", required=True, help="Target layer or PDF style cluster name (repeatable)")
     p_dis.add_argument("-d", "--out-dir", required=True, help="Output directory for PNG renders")
     p_dis.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
     p_dis.set_defaults(func=_cmd_disambiguate)
@@ -232,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.set_defaults(func=_cmd_validate)
 
     p_calc = sub.add_parser("calculate", help="Run locked deterministic QTO calculation and generate adaptive Excel workbook + QTO_Package.zip")
-    p_calc.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, or .ifc file(s)")
+    p_calc.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, .ifc, or .pdf file(s)")
     p_calc.add_argument("--inspection", required=True, help="Path to inspection.json")
     p_calc.add_argument("--mapping", required=True, help="Path to approved mapping.json")
     p_calc.add_argument("--out-dir", help="Output delivery folder (default: QTO_<DrawingName>/)")

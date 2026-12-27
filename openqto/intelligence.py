@@ -53,9 +53,20 @@ INLINE_CALLOUT_RE = re.compile(
 GRID_LABEL_RE = re.compile(r"^(?:[A-Z]{1,2}\d?|\d{1,2}[A-Z]?)$")
 
 ROOM_KEYWORDS_RE = re.compile(
-    r"\b(room|office|lobby|reception|corridor|hall|kitchen|bath|wc|toilet|store|storage|bedroom|living|dining|"
-    r"conference|meeting|stair|shaft|cafeteria|prayer|lounge|parking|garage|balcony|terrace|"
-    r"غرفة|مكتب|استقبال|طرقة|ممر|مطبخ|حمام|دورة|مخزن|نوم|معيشة|صالة|سلم|منور|تراس|بلكونة|مصلى)\b",
+    r"(?:\b(?:room|office|lobby|reception|corridor|hall|kitchen|bath|bathroom|wc|toilet|store|storage|bedroom|"
+    r"living|dining|conference|meeting|stair|shaft|cafeteria|prayer|lounge|parking|garage|balcony|terrace|"
+    r"clinic|lab|laboratory|exam|examination|sterilization|waiting|pharmacy|radiology|ward|nurse|classroom|"
+    r"auditorium|library|archive|utility|laundry|pantry|mechanical|electrical|server|pump|tank|warehouse|"
+    r"workshop|retail|shop|showroom|suite|master|guest|maid|foyer|vestibule|entry|entrance|patio|porch|"
+    r"courtyard|closet|wardrobe|dressing|study|gym|studio|janitor|security|guard|phòng|bếp|stue|køkken)\b|"
+    r"(?:^|[\s\-/])(?:ال)?(?:غرفة|غرف|مكتب|استقبال|طرقة|ممر|مطبخ|حمام|دورة|مخزن|مستودع|نوم|معيشة|سفرة|صالة|"
+    r"بهو|مدخل|سلم|منور|تراس|بلكونة|مصلى|مسجد|عيادة|معمل|مختبر|فحص|كشف|تعقيم|صيدلية|أشعة|عمليات|تمريض|"
+    r"انتظار|فصل|قاعة|مكتبة|أرشيف|إدارة|استراحة|غسيل|كهرباء|ميكانيكا|طلمبات|ورشة|معرض|محل|حراسة|أمن)(?=$|[\s\-\d/]))",
+    re.IGNORECASE,
+)
+ROOM_NUMBERED_LABEL_RE = re.compile(
+    r"^(?!SCALE\b|FFL\b|SFL\b|TOS\b|BOS\b|SSL\b|LEVEL\b|ELEV\b|SEC\b|GRID\b|AXIS\b|DWG\b|REV\b)"
+    r"[^\d\n]{2,28}\s+(?:[A-Z]{0,2}\-?)?\d{2,4}[A-Z]?$",
     re.IGNORECASE,
 )
 
@@ -765,7 +776,19 @@ def locate_on_grid(grid: GridAxisSystem, bbox: list[float]) -> str:
 def extract_rooms(items: list[ExtractedGeomItem], texts: list[DecodedTextEntity], extents_bbox: list[float]) -> list[RoomZoneItem]:
     """Associates room/space labels with enclosing closed polygons for spatial containment tagging."""
     canvas_area = max(1e-6, (extents_bbox[2] - extents_bbox[0]) * (extents_bbox[3] - extents_bbox[1]))
-    room_texts = [t for t in texts if t.is_readable and ROOM_KEYWORDS_RE.search(t.text)]
+    room_texts = [
+        t
+        for t in texts
+        if t.is_readable
+        and (
+            ROOM_KEYWORDS_RE.search(t.text)
+            or (
+                len(t.text.strip()) <= 36
+                and ROOM_NUMBERED_LABEL_RE.match(t.text.strip())
+                and not INLINE_CALLOUT_RE.search(t.text)
+            )
+        )
+    ]
     if not room_texts:
         return []
 

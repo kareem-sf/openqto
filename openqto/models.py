@@ -81,8 +81,15 @@ class ViewCluster:
     title: str
     bbox: list[float]
     entity_count: int
-    detected_from: str  # "viewport", "title_frame", "spatial_cluster", "ifc_storey"
+    detected_from: str  # "viewport", "title_frame", "spatial_cluster", "ifc_storey", "pdf_page", "pdf_viewport"
     evidence_texts: list[str] = field(default_factory=list)
+    page_index: int | None = None
+    source_file: str = ""
+    sheet_role: str = ""
+    stated_scale: str = ""
+    verified_scale_to_m: float | None = None
+    is_nts: bool = False
+    calibration_evidence: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -143,12 +150,13 @@ class DrawingIntelligence:
     inline_callouts: list[dict[str, Any]] = field(default_factory=list)
     dimension_checks: list[DimensionSanityItem] = field(default_factory=list)
     unit_evidence: dict[str, Any] = field(default_factory=dict)
+    pdf_calibration: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
 class LayerOrClassProfile:
     name: str
-    source_kind: Literal["DXF_LAYER", "IFC_CLASS_TYPE"]
+    source_kind: Literal["DXF_LAYER", "IFC_CLASS_TYPE", "PDF_OCG_LAYER", "PDF_STYLE_CLUSTER", "PDF_RASTER_CLASS"]
     entity_count: int
     entity_types: dict[str, int]
     suggested_role: LayerRoleHint
@@ -165,13 +173,16 @@ class LayerOrClassProfile:
     sample_nearby_texts: list[str] = field(default_factory=list)
     storeys: list[str] = field(default_factory=list)
     has_qto_pset: bool = False
+    confidence_tier: str = ""
+    tolerance_pct: float | None = None
+    style_signature: str = ""
 
 
 @dataclass
 class CanonicalInspection:
     inspection_id: str
     engine_version: str
-    source_format: Literal["DWG", "DXF", "IFC", "IFC_FEDERATED"]
+    source_format: Literal["DWG", "DXF", "IFC", "IFC_FEDERATED", "PDF", "PDF_PACKET"]
     source_files: list[str]
     source_sha256: str
     conversion_info: dict[str, Any]
@@ -252,6 +263,7 @@ class QTOPlanSection:
     floor_multiplier: float = 1.0
     view_id: str = ""
     region_bbox: list[float] = field(default_factory=list)
+    unit_scale_to_m: float | None = None
     groups: list[QTOGroupSummary] = field(default_factory=list)
     ledger_rows: list[QTOEntityRow] = field(default_factory=list)
     quarantined_defects: list[DefectItem] = field(default_factory=list)

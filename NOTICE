@@ -11,3 +11,7 @@ Third-Party Open-Source Components (bundled in openqto-skill.zip or installed as
 - fontTools (https://github.com/fonttools/fonttools): MIT License
 - pyparsing (https://github.com/pyparsing/pyparsing): MIT License
 - typing_extensions (https://github.com/python/typing_extensions): PSF-2.0 License
+- pypdf (https://github.com/py-pdf/pypdf): BSD-3-Clause License
+- pypdfium2 & Chromium PDFium (https://github.com/pypdfium2-team/pypdfium2): Apache-2.0 / BSD-3-Clause License
+- OpenCV (opencv-python-headless, optional PDF raster extra): Apache-2.0 License
+- RapidOCR & ONNX Runtime (optional PDF OCR extra): Apache-2.0 / MIT License

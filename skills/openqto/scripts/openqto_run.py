@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import os
 import platform
 import sys
@@ -24,7 +25,7 @@ def _detect_native_cadkit_slot() -> str | None:
 
 
 def _bootstrap_vendor_bundle(scripts_dir: Path) -> None:
-    """Unpacks bundled openqto + ezdxf + native Linux abi3 pycadkit once into temp dir when running offline."""
+    """Unpacks bundled openqto + ezdxf + pypdf + native Linux pycadkit & pypdfium2 once into temp dir offline."""
     vendor_pyz = scripts_dir / "openqto_vendor.pyz"
     if not vendor_pyz.exists():
         return
@@ -46,6 +47,12 @@ def _bootstrap_vendor_bundle(scripts_dir: Path) -> None:
             native_str = str(native_slot_dir)
             if native_str not in sys.path:
                 sys.path.insert(0, native_str)
+        if importlib.util.find_spec("pypdfium2") is None:
+            pdfium_slot_dir = cache_dir / "_native_pdfium" / slot
+            if (pdfium_slot_dir / "pypdfium2").is_dir():
+                pdfium_str = str(pdfium_slot_dir)
+                if pdfium_str not in sys.path:
+                    sys.path.insert(0, pdfium_str)
 
     cache_str = str(cache_dir)
     if cache_str not in sys.path:
