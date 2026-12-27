@@ -2,6 +2,33 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.5] - 2026-12-27
+
+### Added
+- **Unified Deterministic PDF Construction Drawing QTO Engine**:
+  - Added full end-to-end PDF intake and geometry extraction across **True Vector OCG**, **Flattened Style-Clustered Vector**, **Hybrid Outlined-Text + Embedded Raster Schedule**, **Scanned Raster Blueprints** (CV + OCR with explicit confidence tiers and tolerance bands), and **Multi-Page / Multi-PDF Packets** via `openqto/adapters/pdf_adapter.py`, `openqto/pdf_stream.py`, `openqto/pdf_text.py`, `openqto/pdf_scale.py`, and `openqto/pdf_raster.py`.
+  - Added real PDF clipping-path (`W`/`W*`), `Form XObject`, `UserUnit`, `CropBox`, and `/Rotate` transformation support, plus same-page multi-viewport isolation and spatial single-page multi-plan clustering.
+  - Added deterministic Arabic and English text decoding (`ToUnicode` CMap, glyph shaping, RTL visual-order normalization in `openqto/arabic_text.py`), bordered and borderless schedule reconstruction, and SHX vector-outlined dimension OCR (supporting both `rapidocr` v3 and `rapidocr_onnxruntime` v1 backends).
+  - Added `openqto[pdf]` (`pypdfium2`, `opencv-python-headless`) and `openqto[pdf-ocr]` (`rapidocr`, `onnxruntime`) optional extras in `pyproject.toml`, and bundled native Linux `pypdfium2` + `pypdf` inside `openqto-skill.zip` (~16 MB, 10 files) for offline ChatGPT, Claude, and Gemini sandboxes.
+- **Hard PDF Scale, Anisotropy & Quarantine Safety Gates**:
+  - Added independent dimension-pair and graphic scale-bar calibration (`openqto/pdf_scale.py`) with automatic AutoCAD `DIMDLE` overhang compensation, filled-arrowhead extension snapping, and title-block cross-checking (`PDF_SCALE_MISMATCH` catches `A1 -> A3` 50% and Fit-to-Page 94-97% reductions).
+  - Added independent per-axis X-vs-Y RANSAC drift detection (`PDF_ANISOTROPIC_SCALE_DRIFT`): severe drift (`> 5.0%`, indicating warped scans or unclipped mixed-scale views) downgrades calibration to `UNVERIFIED`, prevents cross-viewport scale inheritance, blocks Check 8 in `openqto/calculator.py` until cropped with two-point `calibration_anchors` (or explicit `STRICT_EITL` confirmation), and surfaces warnings directly in Excel notes.
+  - Added hard locks for Not-To-Scale views (`PDF_NTS_VIEW_DETECTED`), low-resolution or blurry scans (`PDF_LOW_DPI_UNMEASURABLE`), occluded scan margins (`PDF_OCCLUDED_REGION`), sibling single-anchor viewport outliers, and unpaired wall layer contamination (`E_PDF_UNPAIRED_WALL_CONTAMINATION`).
+- **Pure-Python Geometry Parity & Offline PDF Fallback**:
+  - Expanded `openqto/_geom_compat.py` with pure-Python `convex_hull`, `LineString.interpolate`, real polygon/line box clipping, overlapping polygon decomposition, and hole-aware `unary_union` so `openqto-skill.zip` runs identically without `shapely` or `ifcopenshell`.
+- **Advanced Drafting & Measurement Safeguards**:
+  - Added gapped-wall opening double-deduction prevention (`_opening_bridged_by_wall` in `openqto/calculator.py` with optional `force_opening_deduction` override), periodic dashed overhead beam bridging (`bridge_periodic_dashed_segments` in `openqto/geometry_ops.py`), and 4-line cavity-wall centerline collapse without false-pairing periodic hatching/decking.
+  - Upgraded `openqto disambiguate` (`--page N` / `--view VIEW_ID`, repeatable `-l` / `--layers`) to crop strictly to page bounds even without raster backdrops and skip empty layers cleanly with structured warnings instead of aborting batches.
+  - Added PDF calibration reference bars (`CAL REF:`), page-local X-axis coordinates on multi-page visual proofs (`openqto/visualizer.py`), and a 24-sheet multi-split PDF evaluation harness (`benchmarks/run_pdf_evals.py`).
+
+### Changed
+- Updated `NOTICE` with third-party open-source attributions for `pypdf`, `pypdfium2` / Chromium PDFium, `OpenCV`, and `RapidOCR` / `ONNX Runtime`.
+- Synced `README.md`, `README.ar.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `llms.txt`, `skills/openqto/SKILL.md`, and `skills/openqto/references/mapping_and_sheetspec.md` for unified CAD + PDF + BIM QTO in `v0.0.5`.
+
+### Fixed
+- Restored strict multi-view lock gate enforcement in `openqto/calculator.py` (requiring explicit `audit_only=true` for zero-mapping audits) and non-zero exit codes on failures in `benchmarks/run_eitl_behavioral_evals.py`.
+- Eliminated remaining em-dash (`U+2014`) and vertical-pipe (`U+007C`) formatting violations across source, scripts, and documentation with permanent regression tests in `tests/test_pdf_qto.py`.
+
 ## [0.0.4] - 2026-12-24
 
 ### Added

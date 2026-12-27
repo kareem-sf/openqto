@@ -1,4 +1,4 @@
-# OpenQTO (v0.0.4)
+# OpenQTO (v0.0.5)
 > Prompt-first deterministic 2D AutoCAD (DWG/DXF), PDF construction drawings (vector, flattened, hybrid, scanned blueprints, multi-page/multi-PDF packets), and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine and Universal Agent Skill for non-technical Quantity Surveyors and Engineers.
 
 ## Installation & Distribution
