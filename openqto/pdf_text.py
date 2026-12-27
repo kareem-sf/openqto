@@ -64,13 +64,14 @@ SCHEDULE_HEADER_KEYWORDS = (
 )
 
 COVER_INDEX_RE = re.compile(
-    r"(?:\b(sheet\s+index|drawing\s+list|drawing\s+index|cover\s+sheet|table\s+of\s+contents|general\s+notes|"
-    r"project\s+construction\s+drawing\s+set|specifications)\b|"
+    r"(?:\b(sheet\s+index|drawing\s+list|list\s+of\s+drawings?|drawing\s+index|cover\s+sheet|title\s+sheet|"
+    r"table\s+of\s+contents|general\s+notes|project\s+construction\s+drawing\s+set|specifications)\b|"
     r"فهرس\s+اللوحات|قائمة\s+اللوحات|ملاحظات\s+عامة|غلاف|HỒ\s+SƠ\s+BẢN\s+VẼ|DANH\s+MỤC\s+BẢN\s+VẼ|TỜ\s+BÌA)",
     re.IGNORECASE,
 )
 
-NTS_RE = re.compile(r"(?:\bN\.?\s*T\.?\s*S\.?\b|\bNOT\s+TO\s+SCALE\b|\bDO\s+NOT\s+SCALE\b|بدون\s+مقياس)", re.IGNORECASE)
+# True NTS markers only: NEVER match standard legal boilerplate "DO NOT SCALE DRAWING" printed on scaled plans!
+NTS_RE = re.compile(r"(?:\bN\.?\s*T\.?\s*S\.?\b|\bNOT\s+TO\s+SCALE\b|\bNO\s+SCALE\b|بدون\s+مقياس|غير\s+خاضع\s+للمقياس)", re.IGNORECASE)
 IMPERIAL_STACKED_FRAC_RE = re.compile(r"(\d+'\-\d{1,2})\s*(\d)\s+(\d)\"")
 
 
@@ -361,9 +362,14 @@ def classify_pdf_sheet_role(
         elif detl_cnt >= max(10, wall_cnt * 2):
             vtype = "DETAIL"
 
-    if COVER_INDEX_RE.search(joined) and vector_item_count < 150 and not has_raster_plan:
-        cover_hits = [t.strip() for t in texts if COVER_INDEX_RE.search(t)][:4]
-        return "UNKNOWN", "COVER_OR_SPEC_TEXT", cover_hits or ev, is_nts
+    cover_hits = [t.strip() for t in texts if COVER_INDEX_RE.search(t)][:4]
+    if cover_hits and not has_raster_plan:
+        has_drawing_list = any(
+            re.search(r"\b(sheet\s+index|drawing\s+list|list\s+of\s+drawings?|drawing\s+index|cover\s+sheet|title\s+sheet|table\s+of\s+contents)\b", h, re.I)
+            for h in cover_hits
+        )
+        if vector_item_count < 150 or (has_drawing_list and vector_item_count < 6000):
+            return "UNKNOWN", "COVER_OR_SPEC_TEXT", cover_hits or ev, is_nts
 
     if vtype == "ELEVATION":
         return "ELEVATION", "ELEVATION_OR_SECTION", ev, is_nts
@@ -372,8 +378,6 @@ def classify_pdf_sheet_role(
     if vtype == "DETAIL":
         return "DETAIL", "DETAIL_OR_NTS", ev, is_nts
     if vtype == "SCHEDULE":
-        if vector_item_count >= 1000:
-            return "PLAN", "PLAN", ev, is_nts
         return "SCHEDULE", "SCHEDULE_TABLE_SHEET", ev, is_nts
     if schedules_count > 0 and vtype not in ("PLAN",) and vector_item_count < 250:
         return "SCHEDULE", "SCHEDULE_TABLE_SHEET", ev, is_nts

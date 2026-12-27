@@ -212,7 +212,8 @@ def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]
         re.IGNORECASE,
     )
     sec_re = re.compile(
-        r"(?:\b(section[ \t]+[a-z0-9\-]+|cross[ \t\-]?section|longitudinal[ \t]+section|sections?|"
+        r"(?:\b(section[ \t]+[a-z0-9\-]+|cross[ \t\-]?section|longitudinal[ \t]+section|"
+        r"building[ \t]+sections?|wall[ \t]+sections?|typical[ \t]+sections?|sections|"
         r"schnitt(?:e)?(?:\s+[a-z0-9\-]+)?|querschnitt|coupe(?:\s+[a-z0-9\-]+)?|corte(?:s)?(?:\s+[a-z0-9\-]+)?|"
         r"sección|przekrój|řez(?:\s+[a-z0-9\-]+)?)\b"
         r"|قطاع[ \t]+(?:نمطي|رأسي|راسي|عرضي|طولي|في|أ|ب|[A-Za-z0-9])|mặt\s+cắt)",
@@ -227,7 +228,9 @@ def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]
     )
     sched_re = re.compile(
         r"(?:\b(schedule\s+of|door\s+schedule|window\s+schedule|finish\s+schedule|column\s+schedule|beam\s+schedule|"
-        r"footing\s+schedule|door\s+and\s+window\s+schedule)\b"
+        r"footing\s+schedule|door\s+and\s+window\s+schedule|joist\s+(?:and|&)\s+girder\s+schedule|"
+        r"girder\s+schedule|joist\s+schedule|equipment\s+schedule|panel\s+schedule|fixture\s+schedule|"
+        r"slab\s+schedule|wall\s+schedule|pile\s+schedule|lintel\s+schedule|mechanical\s+schedule|air\s+handler\s+schedule)\b"
         r"|danh\s+mục\s+bản\s+vẽ|thống\s+kê\s+vật\s+liệu|bảng\s+khối\s+lượng|bảng\s+thống\s+kê"
         r"|(?:ج?دول)\s*(?:نماذج|القواعد|الاعمد[ةه]|الأعمد[ةه]|السملات|الكمرات|ال:مرات|الأبواب|الابواب|الشبابيك|التشطيبات))",
         re.IGNORECASE,
@@ -280,7 +283,7 @@ def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]
     has_sched = bool(sched_ev or sched_re.search(joined))
     has_det = bool(det_ev or det_re.search(joined))
 
-    if has_sched and not has_plan and len(sched_ev) >= max(1, len(elev_ev) + len(sec_ev)):
+    if has_sched and not has_explicit_plan and len(sched_ev) >= max(1, len(elev_ev)):
         return "SCHEDULE", (sched_ev + evidence)[:5]
     if has_elev and (not has_plan or (not has_explicit_plan and len(elev_ev) >= 2)):
         return "ELEVATION", (elev_ev + evidence)[:5]

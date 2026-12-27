@@ -1401,6 +1401,79 @@ def test_slope_ratio_rejection_ansi_broken_dim_and_pdf_block_count_lock(tmp_path
     assert ns_pos.pos_files == ["a.pdf", "b.pdf"]
     ns_flag = parser.parse_args(["validate", "--files", "a.pdf", "--inspection", "i.json", "--mapping", "m.json"])
     assert ns_flag.files == ["a.pdf"]
+    ns_dis = parser.parse_args(["disambiguate", "a.pdf", "--layers", "L1", "L2", "--page", "2", "--out-dir", "p"])
+    assert ns_dis.layers == ["L1", "L2"] and ns_dis.page == 2
+
+
+def test_cycle2_nts_boilerplate_anisotropy_cavity_wall_and_pipe_pairing(tmp_path: Path) -> None:
+    """Legal 'DO NOT SCALE' & corner NTS do not block scaled plans; X-vs-Y anisotropy caught; 4-line cavity wall=1x; decking=0; 4 pipes=4x."""
+    from shapely.geometry import LineString
+
+    from openqto.geometry_ops import compute_paired_wall_centerlines
+    from openqto.pdf_scale import calibrate_pdf_page_scale, parse_scale_expression
+    from openqto.pdf_text import PDFTextSpan, classify_pdf_sheet_role
+
+    # 1. Legal boilerplate "DO NOT SCALE THE DRAWING." MUST NOT trigger is_nts
+    assert parse_scale_expression("2. DO NOT SCALE THE DRAWING.")[2] is False
+    assert parse_scale_expression("DETAIL A - N.T.S.")[2] is True
+    vt_s, sr_s, _, _ = classify_pdf_sheet_role(
+        ["JOIST AND GIRDER SCHEDULE", "MARK", "SECTION", "W200X71", "W530X92"],
+        vector_item_count=1500,
+        schedules_count=1,
+        has_raster_plan=False,
+    )
+    assert vt_s == "SCHEDULE" and sr_s == "SCHEDULE_TABLE_SHEET"
+
+    # Corner NTS inset photo alongside explicit main plan scale 1" = 10'-0" -> is_nts MUST stay False
+    sp_main = PDFTextSpan('SCALE: 1" = 10\'-0"', 'SCALE: 1" = 10\'-0"', 10, 10, 40, 15, 4.0, 1, True, False, "native", "pypdf")
+    sp_corner = PDFTextSpan("SITE PHOTO (NTS)", "SITE PHOTO (NTS)", 200, 180, 230, 185, 4.0, 1, True, False, "native", "pypdf")
+    cal_corner = calibrate_pdf_page_scale(1, [], [sp_main, sp_corner])
+    assert cal_corner.is_nts is False and abs((cal_corner.verified_scale_to_m or 0.0) - 0.12) < 0.001
+
+    # 2. Independent per-axis RANSAC catches +8% X-vs-Y printer warp!
+    stream_w = (
+        "q 0 0 0 RG 0.5 w\n"
+        "/OC /L1 BDC\n"
+        + _line_cmd(40.0, 140.0, 148.0, 140.0)  # 108mm for 10.00 m (+8% X stretch!)
+        + _line_cmd(40.0, 148.0, 148.0, 148.0)  # 108mm for 10.00 m
+        + _line_cmd(30.0, 40.0, 30.0, 120.0)    # 80mm for 8.00 m (exact Y!)
+        + _line_cmd(22.0, 40.0, 22.0, 120.0)    # 80mm for 8.00 m
+        + _text_cmd(88.0, 142.0, "10.00 m", 5.0)
+        + _text_cmd(88.0, 150.0, "10.00 m", 5.0)
+        + _text_cmd(25.0, 78.0, "8.00 m", 5.0)
+        + _text_cmd(15.0, 78.0, "8.00 m", 5.0)
+        + _text_cmd(40.0, 15.0, "FLOOR PLAN SCALE 1:100", 7.0)
+        + "EMC\nQ\n"
+    )
+    pdf_w = _build_raw_pdf(tmp_path / "aniso_warp.pdf", [{"w_mm": 220.0, "h_mm": 180.0, "ocgs": {"L1": "A-DIMS"}, "stream": stream_w}])
+    insp_w = create_adapter([pdf_w]).inspect().to_dict()
+    cal_w = insp_w["intelligence"]["pdf_calibration"]["pages"][0]["calibration"]
+    assert cal_w["anisotropic_drift_pct"] >= 6.0, f"Expected >=6% anisotropic drift, got {cal_w}"
+
+    # 3. 4-line 300mm cavity wall (outer brick + 100mm cavity + inner block) MUST collapse to ~10.0 m (1x, NOT 20.0 m!)
+    cavity_segs = [
+        LineString([(0.0, 0.00), (10.0, 0.00)]),
+        LineString([(0.0, 0.10), (10.0, 0.10)]),
+        LineString([(0.0, 0.20), (10.0, 0.20)]),
+        LineString([(0.0, 0.30), (10.0, 0.30)]),
+    ]
+    pw_cav = compute_paired_wall_centerlines(cavity_segs, min_thickness_raw=0.05, max_thickness_raw=0.50)
+    assert abs(pw_cav.paired_segments_length - 10.0) < 0.05, f"4-line cavity wall should be 10.0 m (1x), got {pw_cav.paired_segments_length}"
+
+    # 4. Periodic parallel wood decking planks (8 lines @ 0.15m spacing) MUST be rejected (0.0 m paired!)
+    deck_segs = [LineString([(0.0, i * 0.15), (6.0, i * 0.15)]) for i in range(8)]
+    pw_deck = compute_paired_wall_centerlines(deck_segs, min_thickness_raw=0.05, max_thickness_raw=0.50)
+    assert pw_deck.paired_segments_length < 0.05, f"Periodic decking planks must not pair as walls, got {pw_deck.paired_segments_length}"
+
+    # 5. 4 adjacent parallel insulated pipes (dia=0.10m, pitch=0.35m, L=2.0m each -> exact 8.0 m!)
+    pipe_segs = []
+    for k in range(4):
+        x0 = k * 0.35
+        pipe_segs.append(LineString([(x0, 0.0), (x0, 2.0)]))
+        pipe_segs.append(LineString([(x0 + 0.10, 0.0), (x0 + 0.10, 2.0)]))
+    pw_pipes = compute_paired_wall_centerlines(pipe_segs, min_thickness_raw=0.05, max_thickness_raw=0.30)
+    assert abs(pw_pipes.paired_segments_length - 8.0) < 0.05, f"4 parallel pipes should total 8.0 m exact, got {pw_pipes.paired_segments_length}"
+
 
 
 

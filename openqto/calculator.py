@@ -380,7 +380,7 @@ def validate_mapping_contract(
                         "double_line_wall=false (for single-line elements), or allow_unpaired_wall_segments=true."
                     )
 
-        # Resolve active PDF views for this scope
+        # Resolve active PDF views for this scope (including region_bbox intersection when view_id is omitted!)
         selected_views: list[dict[str, Any]] = []
         svid = str(scope_cfg.get("view_id") or "").strip()
         if svid and svid in view_by_id:
@@ -388,6 +388,19 @@ def validate_mapping_contract(
         for av in scope_cfg.get("active_view_ids") or []:
             if str(av) in view_by_id and view_by_id[str(av)] not in selected_views:
                 selected_views.append(view_by_id[str(av)])
+        if not selected_views:
+            s_rb = scope_cfg.get("region_bbox")
+            if isinstance(s_rb, list) and len(s_rb) == 4:
+                try:
+                    rb_box = box(float(s_rb[0]), float(s_rb[1]), float(s_rb[2]), float(s_rb[3]))
+                    for v in views:
+                        vb = v.get("bbox")
+                        if isinstance(vb, list) and len(vb) == 4:
+                            v_box = box(float(vb[0]), float(vb[1]), float(vb[2]), float(vb[3]))
+                            if rb_box.intersects(v_box) and rb_box.intersection(v_box).area > 1e-3:
+                                selected_views.append(v)
+                except Exception:
+                    pass
         if not selected_views:
             drawing_views = [
                 v for v in views if str(v.get("sheet_role") or "") in ("PLAN", "DETAIL_OR_NTS", "QUARANTINED_SCAN")
@@ -602,7 +615,11 @@ def validate_mapping_contract(
     else:
         active_views = mapping.get("active_view_ids") or []
         region_bbox = mapping.get("region_bbox")
-        if is_cad and len(views) > 1 and not active_views and not (isinstance(region_bbox, list) and len(region_bbox) == 4):
+        has_any_mapped_top = isinstance(top_dispositions, dict) and any(
+            isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED"
+            for v in top_dispositions.values()
+        )
+        if has_any_mapped_top and is_cad and len(views) > 1 and not active_views and not (isinstance(region_bbox, list) and len(region_bbox) == 4):
             violations.append(
                 f"Drawing contains {len(views)} views/frames in Model Space; specify active_view_ids, region_bbox, or multi-plan 'plans'."
             )
