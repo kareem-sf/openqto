@@ -426,6 +426,7 @@ def _finalize_ooxml_package(
 
                 elif item.filename == "docProps/app.xml":
                     xml_txt = raw.decode("utf-8")
+                    xml_txt = re.sub(r"<Company>.*?</Company>", "", xml_txt, flags=re.DOTALL)
                     app_block = f"<Company>{xml_escape(company_str)}</Company><Application>OpenQTO</Application>"
                     if "<Application>" in xml_txt:
                         xml_txt = re.sub(r"<Application>.*?</Application>", app_block, xml_txt, count=1, flags=re.DOTALL)
@@ -484,8 +485,8 @@ def _finalize_ooxml_package(
                         xml_txt = xml_txt.replace("<oddHeader/>", "<oddHeader>&amp;C&amp;G</oddHeader>", 1)
                     elif "<oddHeader>" in xml_txt:
                         xml_txt = re.sub(r"<oddHeader>.*?</oddHeader>", "<oddHeader>&amp;C&amp;G</oddHeader>", xml_txt, count=1)
-                    elif "<headerFooter>" in xml_txt:
-                        xml_txt = xml_txt.replace("<headerFooter>", "<headerFooter><oddHeader>&amp;C&amp;G</oddHeader>", 1)
+                    elif re.search(r"<headerFooter\b[^>]*>", xml_txt):
+                        xml_txt = re.sub(r"(<headerFooter\b[^>]*>)", r"\1<oddHeader>&amp;C&amp;G</oddHeader>", xml_txt, count=1)
                     else:
                         xml_txt = xml_txt.replace(
                             "</worksheet>",

@@ -15,7 +15,7 @@ from typing import Any
 
 from pypdf import PdfReader
 
-from ._geom_compat import Point, Polygon, box
+from ._geom_compat import Point, Polygon, STRtree, box
 from .arabic_text import normalize_arabic_indic_digits, normalize_pdf_text
 from .geometry_ops import ExtractedGeomItem
 from .intelligence import SCHEDULE_TITLE_HINTS, DecodedTextEntity, classify_view_type_from_texts
@@ -66,7 +66,7 @@ SCHEDULE_HEADER_KEYWORDS = (
 COVER_INDEX_RE = re.compile(
     r"(?:\b(sheet\s+index|drawing\s+list|drawing\s+index|cover\s+sheet|table\s+of\s+contents|general\s+notes|"
     r"project\s+construction\s+drawing\s+set|specifications)\b|"
-    r"فهرس\s+اللوحات|قائمة\s+اللوحات|ملاحظات\s+عامة|غلاف|HỒ\s+SƠ\s+BẢN\s+VẼ)",
+    r"فهرس\s+اللوحات|قائمة\s+اللوحات|ملاحظات\s+عامة|غلاف|HỒ\s+SƠ\s+BẢN\s+VẼ|DANH\s+MỤC\s+BẢN\s+VẼ|TỜ\s+BÌA)",
     re.IGNORECASE,
 )
 
@@ -170,13 +170,9 @@ def _extract_spans_pypdfium2(
                     continue
                 if prev_c is not None:
                     if is_vert:
-                        up_gap = cy0 - prev_c[4]
-                        dn_gap = prev_c[2] - cy1
-                        gap = min(abs(up_gap), abs(dn_gap)) if (up_gap < -0.5 or dn_gap > -0.5) else up_gap
+                        gap = max(0.0, cy0 - prev_c[4], prev_c[2] - cy1)
                     else:
-                        ltr_gap = cx0 - prev_c[3]
-                        rtl_gap = prev_c[1] - cx1
-                        gap = min(abs(ltr_gap), abs(rtl_gap)) if (ltr_gap < -0.5 or rtl_gap > -0.5) else ltr_gap
+                        gap = max(0.0, cx0 - prev_c[3], prev_c[1] - cx1)
                     if gap > char_size_mm * 0.45 and out_s and out_s[-1] != " ":
                         out_s.append(" ")
                 out_s.append(ch)
@@ -345,13 +341,27 @@ def classify_pdf_sheet_role(
     vector_item_count: int,
     schedules_count: int,
     has_raster_plan: bool,
+    layer_entity_counts: dict[str, int] | None = None,
 ) -> tuple[ViewType, str, list[str], bool]:
     """Classifies a PDF page/viewport into (ViewType, sheet_role, evidence_texts, is_nts)."""
     joined = "\n".join(texts)
     is_nts = bool(NTS_RE.search(joined))
     vtype, ev = classify_view_type_from_texts(texts)
 
-    if COVER_INDEX_RE.search(joined) and vector_item_count < 120 and not has_raster_plan:
+    # Language-independent CAD OCG layer signal when text evidence did not explicitly prove a PLAN
+    if vtype == "PLAN" and not ev and layer_entity_counts:
+        elev_cnt = sum(c for k, c in layer_entity_counts.items() if re.search(r"(?:^|[\-_])(elev|ansicht|fassade|facade)", k, re.I))
+        sect_cnt = sum(c for k, c in layer_entity_counts.items() if re.search(r"(?:^|[\-_])(sect|schnitt|coupe|corte)", k, re.I))
+        detl_cnt = sum(c for k, c in layer_entity_counts.items() if re.search(r"(?:^|[\-_])(detl|detail|detials)", k, re.I))
+        wall_cnt = sum(c for k, c in layer_entity_counts.items() if re.search(r"(?:^|[\-_])(wall|flor|area|room|cols)", k, re.I))
+        if sect_cnt >= max(10, wall_cnt * 2):
+            vtype = "SECTION"
+        elif elev_cnt >= max(10, wall_cnt * 2):
+            vtype = "ELEVATION"
+        elif detl_cnt >= max(10, wall_cnt * 2):
+            vtype = "DETAIL"
+
+    if COVER_INDEX_RE.search(joined) and vector_item_count < 150 and not has_raster_plan:
         cover_hits = [t.strip() for t in texts if COVER_INDEX_RE.search(t)][:4]
         return "UNKNOWN", "COVER_OR_SPEC_TEXT", cover_hits or ev, is_nts
 
@@ -359,13 +369,15 @@ def classify_pdf_sheet_role(
         return "ELEVATION", "ELEVATION_OR_SECTION", ev, is_nts
     if vtype == "SECTION":
         return "SECTION", "ELEVATION_OR_SECTION", ev, is_nts
+    if vtype == "DETAIL":
+        return "DETAIL", "DETAIL_OR_NTS", ev, is_nts
     if vtype == "SCHEDULE":
         if vector_item_count >= 1000:
             return "PLAN", "PLAN", ev, is_nts
         return "SCHEDULE", "SCHEDULE_TABLE_SHEET", ev, is_nts
     if schedules_count > 0 and vtype not in ("PLAN",) and vector_item_count < 250:
         return "SCHEDULE", "SCHEDULE_TABLE_SHEET", ev, is_nts
-    if vtype == "DETAIL" or (is_nts and vtype != "PLAN"):
+    if is_nts and vtype != "PLAN":
         return "DETAIL", "DETAIL_OR_NTS", ev, is_nts
     if vtype == "PLAN":
         return "PLAN", "PLAN", ev, is_nts
@@ -563,78 +575,185 @@ def reconstruct_pdf_schedules(
         schedules.append(cand_sched)
         sched_seq += 1
 
-    # 2. Borderless Column-Aligned Schedule / BOQ Tables (Chief Upgrade #3!)
+    # 2. Language-Agnostic 2D Cartesian Borderless Schedule Detector (TRIZ Zero-Hardcode Upgrade!)
+    # Partitions spans into local 2D spatial blocks BEFORE row grouping so left-side room labels can NEVER
+    # merge with right-side titleblocks, checks plan-geometry obstruction, and verifies strict column alignment!
     rem_spans = [
         sp
         for sp in spans
         if sp.is_readable and all(not ub.contains(Point(sp.cx_mm, sp.cy_mm)) for ub in used_bboxes)
     ]
     if len(rem_spans) >= 9:
-        # Cluster spans into horizontal rows by y-baseline proximity
-        sorted_sp = sorted(rem_spans, key=lambda s: (-s.cy_mm, s.x0_mm))
-        rows_sp: list[list[PDFTextSpan]] = []
-        for sp in sorted_sp:
-            if rows_sp and abs(sp.cy_mm - rows_sp[-1][0].cy_mm) <= max(2.2, sp.height_mm * 0.75):
-                rows_sp[-1].append(sp)
-            else:
-                rows_sp.append([sp])
+        # Step 2A: Build local 2D proximity connected components (prevents cross-sheet row bleed!)
+        n_rem = len(rem_spans)
+        parent_r = list(range(n_rem))
 
-        # Find contiguous vertical blocks of >= 3 rows each having >= 3 columns where top row has schedule keywords
-        i = 0
-        while i < len(rows_sp):
-            r0 = sorted(rows_sp[i], key=lambda s: s.x0_mm)
-            header_joined = " ".join(s.text.lower() for s in r0)
-            kw_hits = sum(1 for kw in SCHEDULE_HEADER_KEYWORDS if kw in header_joined)
-            if len(r0) >= 3 and kw_hits >= 2:
-                col_xs = [s.x0_mm for s in r0]
-                headers = [s.text.strip() or f"Col_{ci + 1}" for ci, s in enumerate(r0)]
-                block_rows: list[list[PDFTextSpan]] = [r0]
-                j = i + 1
-                while j < len(rows_sp):
-                    rj = sorted(rows_sp[j], key=lambda s: s.x0_mm)
-                    v_gap = block_rows[-1][0].cy_mm - rj[0].cy_mm
-                    if v_gap > max(14.0, r0[0].height_mm * 4.5) or len(rj) < 2:
-                        break
-                    block_rows.append(rj)
-                    j += 1
-                if len(block_rows) >= 3:
-                    data_rows = []
-                    for rj in block_rows[1:]:
-                        row_dict = dict.fromkeys(headers, "")
-                        for cell in rj:
-                            best_c = min(range(len(col_xs)), key=lambda ci: abs(cell.x0_mm - col_xs[ci]))
-                            row_dict[headers[best_c]] = (row_dict[headers[best_c]] + " " + cell.text.strip()).strip()
-                        if any(row_dict.values()):
-                            data_rows.append(row_dict)
-                    if data_rows:
+        def _rfind(x: int) -> int:
+            while parent_r[x] != x:
+                parent_r[x] = parent_r[parent_r[x]]
+                x = parent_r[x]
+            return x
+
+        def _runion(a: int, b: int) -> None:
+            ra, rb = _rfind(a), _rfind(b)
+            if ra != rb:
+                parent_r[rb] = ra
+
+        for a_i in range(n_rem):
+            sa = rem_spans[a_i]
+            ha = max(sa.height_mm, 2.0)
+            for b_i in range(a_i + 1, n_rem):
+                sb = rem_spans[b_i]
+                hb = max(sb.height_mm, 2.0)
+                hm = max(ha, hb)
+                dy = abs(sa.cy_mm - sb.cy_mm)
+                h_gap = max(0.0, sb.x0_mm - sa.x1_mm, sa.x0_mm - sb.x1_mm)
+                if (dy <= max(2.2, hm * 0.85) and h_gap <= max(90.0, hm * 24.0)) or (
+                    dy <= max(14.0, hm * 4.5) and (h_gap <= max(10.0, hm * 3.0) or abs(sa.x0_mm - sb.x0_mm) <= max(10.0, hm * 3.0))
+                ):
+                    _runion(a_i, b_i)
+
+        blocks_map: dict[int, list[PDFTextSpan]] = defaultdict(list)
+        for idx_r in range(n_rem):
+            blocks_map[_rfind(idx_r)].append(rem_spans[idx_r])
+
+        # Pre-index non-horizontal-rule plan geometry to reject scattered room labels overlaid on floor plans
+        plan_geom_items = [
+            it.geom
+            for it in items
+            if it.geom is not None and not it.geom.is_empty and it.layer != "PDF_OUTLINED_TEXT"
+        ]
+        plan_geom_tree = STRtree(plan_geom_items) if plan_geom_items else None
+
+        def _disambig_headers(raw_hdrs: list[str]) -> list[str]:
+            seen_h: dict[str, int] = {}
+            out_h: list[str] = []
+            for idx_h, h_txt in enumerate(raw_hdrs, start=1):
+                base = h_txt.strip() or f"Col_{idx_h}"
+                cnt = seen_h.get(base, 0) + 1
+                seen_h[base] = cnt
+                out_h.append(base if cnt == 1 else f"{base}_{cnt}")
+            return out_h
+
+        for blk in blocks_map.values():
+            if len(blk) < 9:
+                continue
+            sorted_sp = sorted(blk, key=lambda s: (-s.cy_mm, s.x0_mm))
+            rows_sp: list[list[PDFTextSpan]] = []
+            for sp in sorted_sp:
+                if rows_sp and abs(sp.cy_mm - rows_sp[-1][0].cy_mm) <= max(2.2, sp.height_mm * 0.75):
+                    rows_sp[-1].append(sp)
+                else:
+                    rows_sp.append([sp])
+
+            i = 0
+            while i < len(rows_sp):
+                r0 = sorted(rows_sp[i], key=lambda s: s.x0_mm)
+                header_joined = " ".join(s.text.lower() for s in r0)
+                # Word-boundary header check (avoids substring prose hits like "note", "type", "area" inside sentences!)
+                kw_hits = sum(
+                    1
+                    for kw in SCHEDULE_HEADER_KEYWORDS
+                    if re.search(rf"(?<!\w){re.escape(kw)}(?!\w)", header_joined)
+                )
+                # Reject prose sentences (> 6 words in a single header cell)
+                is_compact_hdr = all(len(s.text.split()) <= 6 for s in r0)
+                if len(r0) >= 3 and is_compact_hdr and kw_hits >= 2:
+                    col_xs = [s.x0_mm for s in r0]
+                    col_cxs = [s.cx_mm for s in r0]
+                    col_x1s = [s.x1_mm for s in r0]
+                    col_spans_w = [max(8.0, (col_xs[ci + 1] - col_xs[ci]) * 0.65) if ci + 1 < len(col_xs) else 40.0 for ci in range(len(col_xs))]
+                    headers = _disambig_headers([s.text.strip() for s in r0])
+                    block_rows: list[list[PDFTextSpan]] = [r0]
+                    j = i + 1
+                    while j < len(rows_sp):
+                        rj = sorted(rows_sp[j], key=lambda s: s.x0_mm)
+                        v_gap = block_rows[-1][0].cy_mm - rj[0].cy_mm
+                        if v_gap > max(14.0, r0[0].height_mm * 4.5) or len(rj) < 2:
+                            break
+                        # Require every cell on row j to align horizontally within at least one column band!
+                        aligned_ok = all(
+                            any(
+                                min(abs(cell.x0_mm - col_xs[ci]), abs(cell.cx_mm - col_cxs[ci]), abs(cell.x1_mm - col_x1s[ci]))
+                                <= max(col_spans_w[ci], 18.0)
+                                for ci in range(len(col_xs))
+                            )
+                            for cell in rj
+                        )
+                        if not aligned_ok:
+                            break
+                        block_rows.append(rj)
+                        j += 1
+                    if len(block_rows) >= 3:
                         all_cells = [c for rr in block_rows for c in rr]
                         bx0 = min(c.x0_mm for c in all_cells)
                         by0 = min(c.y0_mm for c in all_cells)
                         bx1 = max(c.x1_mm for c in all_cells)
                         by1 = max(c.y1_mm for c in all_cells)
-                        title_above = next(
-                            (
-                                s.text.strip()
-                                for s in rem_spans
-                                if bx0 - 10 <= s.cx_mm <= bx1 + 10 and by1 < s.cy_mm <= by1 + 20.0
-                            ),
-                            "",
-                        )
-                        schedules.append(
-                            ExtractedSchedule(
-                                schedule_id=f"PDF_SCHED_{page_index_1based}_{sched_seq}",
-                                title=title_above or f"PDF Borderless Schedule P{page_index_1based}-{sched_seq}",
-                                schedule_type=_classify_schedule_type(f"{title_above} {' '.join(headers)}"),
-                                headers=headers,
-                                rows=data_rows,
-                                bbox=[round(bx0 + x_offset_mm, 3), round(by0, 3), round(bx1 + x_offset_mm, 3), round(by1, 3)],
-                                source_kind="PDF_BORDERLESS_TABLE",
-                            )
-                        )
-                        sched_seq += 1
-                i = j
-            else:
-                i += 1
+                        b_area = max(1.0, (bx1 - bx0) * (by1 - by0))
+                        # Plan-geometry obstruction guard: reject annotations overlaid on dense floor-plan polygons/walls!
+                        obstructed = False
+                        if plan_geom_tree is not None and b_area > 50.0:
+                            t_box_shifted = box(bx0 + x_offset_mm, by0, bx1 + x_offset_mm, by1)
+                            obs_polys = 0
+                            obs_len = 0.0
+                            for g_idx in plan_geom_tree.query(t_box_shifted):
+                                g_ob = plan_geom_items[int(g_idx)]
+                                if g_ob.geom_type == "Polygon" and g_ob.area < b_area * 0.85 and t_box_shifted.intersects(g_ob):
+                                    obs_polys += 1
+                                elif g_ob.geom_type == "LineString":
+                                    gb = g_ob.bounds
+                                    # Ignore horizontal table separator rules spanning >= 55% of table width
+                                    if abs(gb[3] - gb[1]) > 0.6 or (gb[2] - gb[0]) < 0.55 * (bx1 - bx0):
+                                        obs_len += float(g_ob.intersection(t_box_shifted).length)
+                            if obs_polys >= 4 or (obs_len / math.sqrt(b_area)) > 4.0:
+                                obstructed = True
+
+                        if not obstructed:
+                            data_rows = []
+                            for rj in block_rows[1:]:
+                                row_dict = dict.fromkeys(headers, "")
+                                for cell in rj:
+                                    best_c = min(
+                                        range(len(col_xs)),
+                                        key=lambda ci: min(abs(cell.x0_mm - col_xs[ci]), abs(cell.cx_mm - col_cxs[ci])),
+                                    )
+                                    row_dict[headers[best_c]] = (row_dict[headers[best_c]] + " " + cell.text.strip()).strip()
+                                if any(row_dict.values()):
+                                    data_rows.append(row_dict)
+                            # Require >= 50% matrix occupancy and at least one numeric/code column
+                            if data_rows:
+                                filled = sum(1 for rd in data_rows for v in rd.values() if v)
+                                occ = filled / max(1, len(data_rows) * len(headers))
+                                has_num_or_code = any(
+                                    any(ch.isdigit() for ch in str(v))
+                                    for rd in data_rows
+                                    for v in rd.values()
+                                )
+                                if occ >= 0.45 and has_num_or_code:
+                                    title_above = next(
+                                        (
+                                            s.text.strip()
+                                            for s in blk
+                                            if bx0 - 10 <= s.cx_mm <= bx1 + 10 and by1 < s.cy_mm <= by1 + 20.0
+                                        ),
+                                        "",
+                                    )
+                                    schedules.append(
+                                        ExtractedSchedule(
+                                            schedule_id=f"PDF_SCHED_{page_index_1based}_{sched_seq}",
+                                            title=title_above or f"PDF Borderless Schedule P{page_index_1based}-{sched_seq}",
+                                            schedule_type=_classify_schedule_type(f"{title_above} {' '.join(headers)}"),
+                                            headers=headers,
+                                            rows=data_rows,
+                                            bbox=[round(bx0 + x_offset_mm, 3), round(by0, 3), round(bx1 + x_offset_mm, 3), round(by1, 3)],
+                                            source_kind="PDF_BORDERLESS_TABLE",
+                                        )
+                                    )
+                                    sched_seq += 1
+                    i = j
+                else:
+                    i += 1
 
     return schedules
 

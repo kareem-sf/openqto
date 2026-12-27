@@ -22,7 +22,8 @@ if TYPE_CHECKING:
 from .geometry_ops import (
     ExtractedGeomItem,
     analyze_and_deduplicate_lines,
-    compute_paired_wall_centerlines,
+    compute_paired_wall_centerlines_from_items,
+    decompose_overlapping_polygons,
     detect_hatch_boundary_duplicates,
 )
 from .intelligence import locate_on_grid
@@ -120,6 +121,28 @@ def _resolve_plan_crop_info(
     return None, [str(v.get("view_type", "UNKNOWN")) for v in views], [], ""
 
 
+VALID_CAD_MEASUREMENT_MODES: frozenset[str] = frozenset(
+    {
+        "raw_length",
+        "paired_centerline_length",
+        "vertical_wall_area",
+        "closed_polygon_area",
+        "hatch_area",
+        "volume_extruded",
+        "block_count",
+        "entity_count",
+    }
+)
+VALID_IFC_MEASUREMENT_MODES: frozenset[str] = frozenset(
+    {
+        "ifc_net_volume",
+        "ifc_net_area",
+        "ifc_length",
+        "ifc_count",
+    }
+)
+
+
 def _validate_dispositions_block(
     dispositions: dict[str, Any],
     inspection_dict: dict[str, Any],
@@ -131,6 +154,7 @@ def _validate_dispositions_block(
 ) -> None:
     """Validates each layer disposition entry against mode, view-type extrusion lock, and dimension evidence rules."""
     prefix = f"[{scope_label}] " if scope_label else ""
+    allowed_modes = VALID_CAD_MEASUREMENT_MODES if is_cad else VALID_IFC_MEASUREMENT_MODES
     for lname, dcfg in dispositions.items():
         if not isinstance(dcfg, dict):
             violations.append(f"{prefix}Disposition entry for '{lname}' must be an object.")
@@ -147,6 +171,21 @@ def _validate_dispositions_block(
         mode = str(dcfg.get("measurement_mode", "")).strip()
         if not mode:
             violations.append(f"{prefix}Mapped layer/class '{lname}' is missing mandatory 'measurement_mode'.")
+            continue
+        if mode not in allowed_modes:
+            violations.append(
+                f"{prefix}Mapped layer/class '{lname}' has unrecognized measurement_mode '{mode}'. "
+                f"Valid modes: {sorted(allowed_modes)}."
+            )
+            continue
+
+        # Prevent silent 0-row PDF drop when an agent mistakenly uses CAD-only 'block_count' on a PDF
+        if mode == "block_count" and str(inspection_dict.get("source_format", "")).upper() in ("PDF", "PDF_PACKET"):
+            violations.append(
+                f"{prefix}Layer '{lname}' uses 'block_count' on a PDF drawing, which has zero CAD INSERT blocks. "
+                "Use 'entity_count' to count symbols/shapes on PDF layers."
+            )
+            continue
 
         # Hard block 2D floor height extrusion on Elevation or Section views
         if (
@@ -156,35 +195,38 @@ def _validate_dispositions_block(
         ):
             violations.append(
                 f"{prefix}Layer '{lname}' requests '{mode}' on an ELEVATION/SECTION view ({selected_view_types}); "
-                "extruding 2D vertical elevations by floor height is physically invalid."
+                "extruding 2D vertical elevations by floor height is physically invalid. "
+                "Use 2D modes ('raw_length' / 'closed_polygon_area') or omit elevation view_ids."
             )
 
         if mode == "vertical_wall_area":
             h_val = dcfg.get("height_m")
             if not isinstance(h_val, (int, float)) or h_val <= 0:
                 violations.append(
-                    f"{prefix}Layer '{lname}' uses 'vertical_wall_area' without a valid positive height_m."
+                    f"{prefix}Layer '{lname}' uses 'vertical_wall_area' without a valid positive 'height_m'."
                 )
             elif approval_mode == "DELEGATED_BEST_PRACTICES" and not _verify_dimension_evidence_exists(
                 inspection_dict, dcfg.get("dimension_evidence_ref")
             ):
                 violations.append(
                     f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
-                    "in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref from the drawing."
+                    "in DELEGATED_BEST_PRACTICES mode without a verified dimension_evidence_ref "
+                    "(valid formats: 'LEVEL_DELTA:...', 'SCHEDULE:<id>', 'CALLOUT:<text>', or 'USER_EXPLICIT_PROMPT')."
                 )
 
         if mode == "volume_extruded":
             h_val = dcfg.get("height_m")
             if not isinstance(h_val, (int, float)) or h_val <= 0:
                 violations.append(
-                    f"{prefix}Layer '{lname}' uses 'volume_extruded' without a valid positive height_m/depth_m."
+                    f"{prefix}Layer '{lname}' uses 'volume_extruded' without a valid positive 'height_m'."
                 )
             elif approval_mode == "DELEGATED_BEST_PRACTICES" and not _verify_dimension_evidence_exists(
                 inspection_dict, dcfg.get("dimension_evidence_ref")
             ):
                 violations.append(
                     f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies height_m={h_val} "
-                    "in DELEGATED_BEST_PRACTICES mode without verified drawing evidence."
+                    "in DELEGATED_BEST_PRACTICES mode without verified dimension_evidence_ref "
+                    "(valid formats: 'LEVEL_DELTA:...', 'SCHEDULE:<id>', 'CALLOUT:<text>', or 'USER_EXPLICIT_PROMPT')."
                 )
 
 
@@ -285,6 +327,13 @@ def validate_mapping_contract(
         inspection_dict.get("intelligence", {}).get("pdf_calibration", {}).get("verified_evidence_refs") or []
     )
 
+    # Map layer profiles for unpaired-wall contamination check
+    layer_profile_by_name = {
+        str(lp.get("name")): lp
+        for lp in (inspection_dict.get("layers_or_classes") or [])
+        if isinstance(lp, dict)
+    }
+
     def _validate_pdf_scope_gate(
         scope_cfg: dict[str, Any],
         eff_disps: dict[str, Any],
@@ -310,8 +359,26 @@ def validate_mapping_contract(
                 "volume_extruded",
             }
         )
-        if not has_scaled_geom:
-            return
+
+        # Smart-Balance Guard 1: >35% unpaired wall-segment contamination check (prevents 2x-3x over-counts on mixed layers)
+        for lname, dcfg in eff_disps.items():
+            if not isinstance(dcfg, dict) or str(dcfg.get("status", "")).upper() != "MAPPED":
+                continue
+            lmode = str(dcfg.get("measurement_mode", "")).strip()
+            if lmode in ("paired_centerline_length", "vertical_wall_area") and bool(dcfg.get("double_line_wall", True)):
+                if bool(dcfg.get("paired_only", False)) or bool(dcfg.get("allow_unpaired_wall_segments", False)):
+                    continue
+                lprof = layer_profile_by_name.get(lname) or {}
+                ecnt = int(lprof.get("entity_count", 0) or 0)
+                pratio = float(lprof.get("parallel_pair_ratio", 1.0) or 0.0)
+                if ecnt >= 12 and pratio < 0.65:
+                    unpaired_pct = round((1.0 - pratio) * 100.0, 1)
+                    violations.append(
+                        f"{prefix}E_PDF_UNPAIRED_WALL_CONTAMINATION: Layer '{lname}' has {unpaired_pct}% unpaired segments "
+                        f"(parallel_pair_ratio={pratio:.2f} < 0.65 across {ecnt} entities; likely mixed hatch/doors/dimensions/thick walls). "
+                        f"Inspect via 'disambiguate', then inside dispositions['{lname}'] set paired_only=true (recommended for double-line walls), "
+                        "double_line_wall=false (for single-line elements), or allow_unpaired_wall_segments=true."
+                    )
 
         # Resolve active PDF views for this scope
         selected_views: list[dict[str, Any]] = []
@@ -326,6 +393,34 @@ def validate_mapping_contract(
                 v for v in views if str(v.get("sheet_role") or "") in ("PLAN", "DETAIL_OR_NTS", "QUARANTINED_SCAN")
             ]
             selected_views = drawing_views if drawing_views else list(views)
+
+        # Smart-Balance Guard 2: Ambiguous sheet role vertical-extrusion lock (requires visual confirmation confirmed_view_type='PLAN')
+        has_vertical_extrusion = bool(mapped_geom_modes & {"vertical_wall_area", "volume_extruded"})
+        confirmed_vtype = str(
+            scope_cfg.get("confirmed_view_type") or mapping.get("confirmed_view_type") or ""
+        ).strip().upper()
+        if has_vertical_extrusion and confirmed_vtype != "PLAN":
+            for v in selected_views:
+                rc = str((v.get("calibration_evidence") or {}).get("role_confidence") or "HIGH").upper()
+                if rc == "AMBIGUOUS":
+                    violations.append(
+                        f"{prefix}E_PDF_AMBIGUOUS_SHEET_ROLE: View '{v.get('view_id')}' has AMBIGUOUS sheet role "
+                        "(no explicit plan title or layer proof). Visually verify the sheet is a horizontal floor plan "
+                        "and set confirmed_view_type='PLAN' (at top-level or inside plans[]) before applying vertical extrusion."
+                    )
+
+        # Always block quarantined low-DPI / occluded scans when selected with empty dispositions (0-entity quarantined sheet)
+        if not has_scaled_geom:
+            if not eff_disps:
+                for v in selected_views:
+                    p_idx = v.get("page_index")
+                    prec = pdf_cal_pages.get(int(p_idx)) if p_idx is not None else None
+                    if prec and (prec.get("low_dpi_unmeasurable") or prec.get("occluded_region")):
+                        violations.append(
+                            f"{prefix}E_PDF_RASTER_QUARANTINED: Page {p_idx} is quarantined "
+                            "(low-DPI/blurry or occluded scan) with zero measurable geometry; supply a clean high-resolution scan."
+                        )
+            return
 
         # Manual two-point engineer calibration anchors (top-level or per-plan)
         raw_anchors = scope_cfg.get("calibration_anchors")
@@ -348,7 +443,7 @@ def validate_mapping_contract(
             if bool(v.get("is_nts", False)):
                 violations.append(
                     f"{prefix}E_PDF_NTS_BLOCKED: View '{v.get('view_id')}' is marked NTS (Not To Scale); "
-                    "scaled geometric measurement is strictly prohibited."
+                    f"scaled geometric measurement is strictly prohibited. Omit '{v.get('view_id')}' from active_view_ids / plans[] to proceed with valid scaled plans."
                 )
             p_idx = v.get("page_index")
             prec = pdf_cal_pages.get(int(p_idx)) if p_idx is not None else None
@@ -357,34 +452,54 @@ def validate_mapping_contract(
             if prec.get("low_dpi_unmeasurable") or prec.get("occluded_region"):
                 violations.append(
                     f"{prefix}E_PDF_RASTER_QUARANTINED: Page {p_idx} is quarantined "
-                    "(low-DPI/blurry or occluded scan); defer this page or supply a clean high-resolution scan."
+                    f"(low-DPI/blurry or occluded scan); omit view '{v.get('view_id')}' from active_view_ids / plans[] or supply a clean high-resolution scan."
                 )
-            pcal = prec.get("calibration") or {}
+            # Prefer viewport-level calibration_evidence on multi-viewport pages, falling back to page-level calibration
+            v_cal = v.get("calibration_evidence") or {}
+            pcal = v_cal if (len(views) > 1 and v_cal.get("verification_method")) else (prec.get("calibration") or {})
             v_method = str(pcal.get("verification_method") or "UNVERIFIED")
             ver_s = pcal.get("verified_scale_to_m")
 
             if bool(pcal.get("has_scale_mismatch", False)):
                 if manual_scale is None and not ack_mismatch and (not scale_ev_ref or scale_ev_ref not in verified_scale_refs):
+                    ver_s_str = f"{float(ver_s):.6f}" if isinstance(ver_s, (int, float)) else "unknown"
                     violations.append(
                         f"{prefix}E_PDF_UNVERIFIED_SCALE: Page {p_idx} has PDF_SCALE_MISMATCH "
-                        f"(stated {pcal.get('stated_scale_text')}, measured ~1:{pcal.get('verified_scale_den')}). "
+                        f"(stated {pcal.get('stated_scale_text')}, measured ~1:{pcal.get('verified_scale_den')}, verified unit_scale_to_m={ver_s_str}). "
                         "Confirm true unit_scale_to_m with acknowledge_scale_mismatch=true, scale_evidence_ref, or calibration_anchors."
                     )
-                if approval_mode == "DELEGATED_BEST_PRACTICES" and isinstance(ver_s, (int, float)) and ver_s > 0 and eff_scale:
-                    target_s = manual_scale or float(ver_s)
-                    if abs(eff_scale - target_s) / target_s > 0.03:
-                        violations.append(
-                            f"{prefix}E_PDF_UNVERIFIED_SCALE: Delegated PDF scale {eff_scale} deviates >3% from verified scale {target_s:.6f}."
-                        )
             elif (
                 v_method == "UNVERIFIED"
                 and manual_scale is None
                 and (approval_mode == "DELEGATED_BEST_PRACTICES" or not ack_unverified)
             ):
-                violations.append(
-                    f"{prefix}E_PDF_UNVERIFIED_SCALE: Page {p_idx} has no verified scale calibration; "
-                    "provide two-point calibration_anchors or explicit engineer acknowledge_unverified_scale=true."
+                if approval_mode == "DELEGATED_BEST_PRACTICES":
+                    violations.append(
+                        f"{prefix}E_PDF_UNVERIFIED_SCALE: Page {p_idx} has no verified scale calibration; "
+                        "DELEGATED_BEST_PRACTICES requires two-point calibration_anchors (plus matching unit_scale_to_m) "
+                        "or switching to approval.mode='STRICT_EITL' with acknowledge_unverified_scale=true."
+                    )
+                else:
+                    violations.append(
+                        f"{prefix}E_PDF_UNVERIFIED_SCALE: Page {p_idx} has no verified scale calibration; "
+                        "provide two-point calibration_anchors or explicit engineer acknowledge_unverified_scale=true."
+                    )
+
+            # Enforce <= 3% scale deviation in DELEGATED_BEST_PRACTICES whenever ANY verified scale exists (even if stated_scale is blank!)
+            if approval_mode == "DELEGATED_BEST_PRACTICES" and eff_scale:
+                view_ver_s = v.get("verified_scale_to_m")
+                ref_ver_s = (
+                    float(view_ver_s)
+                    if isinstance(view_ver_s, (int, float)) and not isinstance(view_ver_s, bool) and float(view_ver_s) > 0
+                    else (float(ver_s) if isinstance(ver_s, (int, float)) and not isinstance(ver_s, bool) and float(ver_s) > 0 else None)
                 )
+                target_s = manual_scale or ref_ver_s
+                target_src = "calibration_anchors" if manual_scale is not None else "inspection verified_scale_to_m"
+                if target_s is not None and abs(eff_scale - target_s) / target_s > 0.03:
+                    violations.append(
+                        f"{prefix}E_PDF_UNVERIFIED_SCALE: Delegated PDF scale {eff_scale} deviates >3% from {target_src} ({target_s:.6f}). "
+                        f"Update unit_scale_to_m to {target_s:.6f}, provide revised calibration_anchors, or use approval.mode='STRICT_EITL'."
+                    )
 
     raw_plans = mapping.get("plans")
     top_dispositions = mapping.get("dispositions")
@@ -478,9 +593,10 @@ def validate_mapping_contract(
 
         unaccounted = sorted(inspected_layers - accounted_layers)
         if unaccounted:
+            tail = f" ... (+{len(unaccounted) - 50} more)" if len(unaccounted) > 50 else ""
             violations.append(
                 f"{len(unaccounted)} layers/classes lack explicit disposition (MAPPED / EXCLUDED / DEFERRED): "
-                f"{unaccounted[:10]}"
+                f"{unaccounted[:50]}{tail}"
             )
         plans_count = len(raw_plans)
     else:
@@ -500,9 +616,10 @@ def validate_mapping_contract(
             dispositions = top_dispositions
             unaccounted = sorted(inspected_layers - set(dispositions.keys()))
             if unaccounted:
+                tail = f" ... (+{len(unaccounted) - 50} more)" if len(unaccounted) > 50 else ""
                 violations.append(
                     f"{len(unaccounted)} layers/classes lack explicit disposition (MAPPED / EXCLUDED / DEFERRED): "
-                    f"{unaccounted[:10]}"
+                    f"{unaccounted[:50]}{tail}"
                 )
             _validate_dispositions_block(
                 dispositions,
@@ -528,6 +645,10 @@ def validate_mapping_contract(
             err_code = "E_PDF_RASTER_QUARANTINED"
         elif any("E_PDF_UNVERIFIED_SCALE" in v for v in violations):
             err_code = "E_PDF_UNVERIFIED_SCALE"
+        elif any("E_PDF_UNPAIRED_WALL_CONTAMINATION" in v for v in violations):
+            err_code = "E_PDF_UNPAIRED_WALL_CONTAMINATION"
+        elif any("E_PDF_AMBIGUOUS_SHEET_ROLE" in v for v in violations):
+            err_code = "E_PDF_AMBIGUOUS_SHEET_ROLE"
         else:
             err_code = "E_EITL_GATE_LOCKED"
         raise EITLGateError(
@@ -632,7 +753,7 @@ def _calculate_dxf(
     proof_mode: VisualProofMode,
     license_info: LicenseInfo | None = None,
 ) -> QTOResult:
-    items, block_refs, _ = adapter.extract_entities()
+    items, block_refs, texts = adapter.extract_entities()
     is_pdf = adapter.__class__.__name__ == "PDFAdapter"
     base_disps: dict[str, dict[str, Any]] = mapping.get("dispositions") or {}
     snap_gap_tol_m = float(mapping.get("snap_gap_tolerance_m", 0.0) or 0.0)
@@ -732,6 +853,14 @@ def _calculate_dxf(
                 )
             )
 
+    def _fmt_cal_label(raw_lbl: str, real_m: float) -> str:
+        clean = str(raw_lbl or "").strip()
+        if not clean:
+            return f"CAL REF: {real_m:.2f} m"
+        if f"{real_m:.2f}" in clean or f"{real_m:g} m" in clean.lower():
+            return f"CAL REF: {clean}"
+        return f"CAL REF: {clean} ({real_m:.2f} m)"
+
     def _collect_scope_anchors(scope_cfg: dict[str, Any], crop_poly: Polygon | None) -> list[dict[str, Any]]:
         if not is_pdf:
             return []
@@ -739,9 +868,11 @@ def _calculate_dxf(
         if isinstance(raw_manual, list) and raw_manual:
             _, manual_ancs, _ = resolve_manual_calibration_anchors(raw_manual)
             return [
-                {"p1_mm": a.p1_mm, "p2_mm": a.p2_mm, "label": f"CAL REF: {a.label} ({a.real_length_m:.2f} m)"}
+                {"p1_mm": a.p1_mm, "p2_mm": a.p2_mm, "label": _fmt_cal_label(a.label, a.real_length_m)}
                 for a in manual_ancs
             ]
+        # Buffer crop slightly (35 mm paper) so perimeter dimension chains just outside a plan crop still render as CAL REF!
+        anchor_crop = crop_poly.buffer(35.0) if crop_poly is not None else None
         out_ancs: list[dict[str, Any]] = []
         for prec in pdf_pages_meta:
             cal = prec.get("calibration") or {}
@@ -750,13 +881,13 @@ def _calculate_dxf(
                 p2 = a.get("p2_mm")
                 if not (isinstance(p1, list) and len(p1) == 2 and isinstance(p2, list) and len(p2) == 2):
                     continue
-                if crop_poly is not None and not crop_poly.intersects(Point((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)):
+                if anchor_crop is not None and not anchor_crop.intersects(Point((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5)):
                     continue
                 out_ancs.append(
                     {
                         "p1_mm": p1,
                         "p2_mm": p2,
-                        "label": f"CAL REF: {a.get('label', '')} ({float(a.get('real_length_m', 0)):.2f} m)",
+                        "label": _fmt_cal_label(str(a.get("label", "")), float(a.get("real_length_m", 0))),
                     }
                 )
         return out_ancs[:4]
@@ -772,10 +903,39 @@ def _calculate_dxf(
         scope_anchors: list[dict[str, Any]] | None = None,
     ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int]:
         collinear_tol_raw = max(1e-4, 0.001 / scope_unit_scale)
-        filtered_items = [
-            it for it in items
-            if crop_poly is None or (it.geom is not None and crop_poly.intersects(it.geom))
-        ]
+        # True geometric clipping on region_bbox / view_id crop_poly (prevents boundary-straddling elements from leaking!)
+        filtered_items: list[ExtractedGeomItem] = []
+        for it in items:
+            if crop_poly is None:
+                filtered_items.append(it)
+            elif it.geom is not None and crop_poly.intersects(it.geom):
+                if crop_poly.contains(it.geom):
+                    filtered_items.append(it)
+                else:
+                    try:
+                        g_clip = it.geom.intersection(crop_poly)
+                        if g_clip is not None and not g_clip.is_empty:
+                            c_area = float(getattr(g_clip, "area", 0.0) or 0.0)
+                            c_len = float(getattr(g_clip, "length", 0.0) or 0.0)
+                            if (it.geom_kind in ("closed_poly", "hatch") and c_area > 1e-6) or (
+                                it.geom_kind not in ("closed_poly", "hatch") and c_len > 1e-6
+                            ):
+                                filtered_items.append(
+                                    ExtractedGeomItem(
+                                        handle=it.handle,
+                                        root_handle=it.root_handle,
+                                        layer=it.layer,
+                                        dxftype=it.dxftype,
+                                        geom_kind=it.geom_kind,
+                                        geom=g_clip,
+                                        raw_length=c_len,
+                                        raw_area=c_area,
+                                        is_closed=it.is_closed,
+                                        open_gap_raw=it.open_gap_raw,
+                                    )
+                                )
+                    except Exception:
+                        filtered_items.append(it)
         filtered_brefs = [
             br for br in block_refs
             if crop_poly is None or (br.geom is not None and crop_poly.intersects(br.geom))
@@ -798,6 +958,32 @@ def _calculate_dxf(
                 h_m = float(ocfg.get("height_m", 0.0))
                 if w_m > 0 and h_m > 0:
                     scheduled_openings.append((br.geom, bname, w_m, h_m, br.handle))
+
+        # On PDF drawings, openings are marked via PDF_TEXT/PDF_OCR_TEXT tags near walls (not CAD INSERT blocks).
+        # Exclude texts sitting inside schedule table bboxes to prevent double-counting the schedule legend itself!
+        if is_pdf and opening_schedule:
+            sched_boxes = [
+                box(*[float(c) for c in s["bbox"]])
+                for s in (inspection_dict.get("intelligence", {}).get("schedules") or [])
+                if isinstance(s, dict) and isinstance(s.get("bbox"), list) and len(s["bbox"]) == 4
+            ]
+            open_lookup_ci = {str(k).strip().upper(): (str(k), v) for k, v in opening_schedule.items()}
+            for t in texts:
+                if not t.is_readable:
+                    continue
+                tok = t.text.strip().upper()
+                if tok not in open_lookup_ci:
+                    continue
+                t_pt = Point(float(t.x), float(t.y))
+                if crop_poly is not None and not crop_poly.intersects(t_pt):
+                    continue
+                if any(sb.contains(t_pt) for sb in sched_boxes):
+                    continue
+                orig_k, ocfg = open_lookup_ci[tok]
+                w_m = float(ocfg.get("width_m", 0.0))
+                h_m = float(ocfg.get("height_m", 0.0))
+                if w_m > 0 and h_m > 0:
+                    scheduled_openings.append((t_pt, orig_k, w_m, h_m, t.handle))
 
         quarantined: list[DefectItem] = []
         ledger_rows: list[QTOEntityRow] = []
@@ -835,6 +1021,37 @@ def _calculate_dxf(
 
             l_items = items_by_layer.get(lname, [])
             l_brefs = brefs_by_layer.get(lname, [])
+            border_skipped = 0
+            # On flattened PDF STYLE_* layers, automatically filter outer sheet-border/titleblock frame strokes
+            # unless explicitly opted-in via include_sheet_border=true (prevents +200% border inflation!)
+            if is_pdf and lname.startswith("STYLE_") and not bool(cfg.get("include_sheet_border", False)) and pdf_pages_meta:
+                kept_items: list[ExtractedGeomItem] = []
+                for it in l_items:
+                    if it.geom is None or it.geom.is_empty:
+                        continue
+                    ib = it.geom.bounds
+                    icx = (ib[0] + ib[2]) * 0.5
+                    is_border = False
+                    for pm in pdf_pages_meta:
+                        px0 = float(pm.get("x_offset_mm", 0.0))
+                        pw = float(pm.get("paper_width_mm", 0.0))
+                        ph = float(pm.get("paper_height_mm", 0.0))
+                        if pw <= 0 or ph <= 0 or not (px0 - 2.0 <= icx <= px0 + pw + 2.0):
+                            continue
+                        bw_i, bh_i = ib[2] - ib[0], ib[3] - ib[1]
+                        if it.geom_kind == "closed_poly" and it.raw_area >= 0.60 * pw * ph:
+                            is_border = True
+                        elif it.geom.geom_type == "LineString" and len(it.geom.coords) == 2:
+                            near_tb = (ib[1] <= ph * 0.14 or ib[3] >= ph * 0.88)
+                            near_lr = ((ib[0] - px0) <= pw * 0.12 or (ib[2] - px0) >= pw * 0.88)
+                            if (bw_i >= 0.78 * pw and bh_i <= 1.0 and near_tb) or (bh_i >= 0.78 * ph and bw_i <= 1.0 and near_lr):
+                                is_border = True
+                        break
+                    if is_border:
+                        border_skipped += 1
+                    else:
+                        kept_items.append(it)
+                l_items = kept_items
             group_rows: list[QTOEntityRow] = []
             unit_str = "m"
 
@@ -886,6 +1103,44 @@ def _calculate_dxf(
                             decision_source=dec_source,
                             bbox_m=_bbox_m(br.geom, scope_unit_scale),
                             notes=f"Dynamic/Block: {bname}",
+                        )
+                    )
+                    row_seq += 1
+
+            elif mode == "entity_count":
+                unit_str = "No."
+                count_targets = list(l_items) + list(l_brefs)
+                for it in count_targets:
+                    if it.geom is None or it.geom.is_empty:
+                        continue
+                    raw_b = list(it.geom.bounds)
+                    measured_geoms_by_group[group_key].append(it.geom)
+                    group_rows.append(
+                        QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=group_key,
+                            group_title=group_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=locate_on_grid(grid_sys, raw_b),
+                            room_ref=_find_room(it.geom),
+                            layer_or_class=lname,
+                            entity_handle_or_id=it.root_handle,
+                            entity_type=it.dxftype,
+                            measurement_mode=mode,
+                            count=1.0,
+                            length_m=0.0,
+                            width_or_thk_m=0.0,
+                            height_m=0.0,
+                            gross_qty=1.0,
+                            deduction_qty=0.0,
+                            net_qty=1.0,
+                            unit=unit_str,
+                            dimension_source=dim_source,
+                            decision_source=dec_source,
+                            bbox_m=_bbox_m(it.geom, scope_unit_scale),
+                            notes=f"Entity count ({it.dxftype})",
                         )
                     )
                     row_seq += 1
@@ -980,30 +1235,41 @@ def _calculate_dxf(
                             row_seq += 1
 
                 elif mode in ("paired_centerline_length", "vertical_wall_area"):
-                    min_thk_m = float(cfg.get("min_wall_thickness_m", 0.07))
-                    max_thk_m = float(cfg.get("max_wall_thickness_m", 0.50))
+                    min_thk_m = float(cfg.get("min_wall_thickness_m", 0.06))
+                    max_thk_m = float(cfg.get("max_wall_thickness_m", 0.85))
                     use_pairing = bool(cfg.get("double_line_wall", True))
-                    base_segs = ov.merged_segments if dedup_overlaps else [
-                        LineString(it.geom.coords) for it in line_candidates if isinstance(it.geom, LineString)
-                    ]
-                    wall_geoms = list(base_segs) if base_segs else [it.geom for it in line_candidates if it.geom is not None]
-                    measured_geoms_by_group[group_key].extend(wall_geoms)
+                    paired_only = bool(cfg.get("paired_only", False))
 
+                    paired_cl_m = 0.0
+                    unpaired_cl_m = 0.0
                     if use_pairing:
-                        pw = compute_paired_wall_centerlines(
-                            base_segs,
+                        pw, _ov_topo, base_segs = compute_paired_wall_centerlines_from_items(
+                            line_candidates,
                             min_thickness_raw=min_thk_m / scope_unit_scale,
                             max_thickness_raw=max_thk_m / scope_unit_scale,
+                            collinear_tol=collinear_tol_raw,
+                            dedup_overlaps=dedup_overlaps,
                         )
-                        eff_len_m = round(pw.centerline_length * scope_unit_scale, 4)
+                        wall_geoms = list(base_segs) if base_segs else [it.geom for it in line_candidates if it.geom is not None]
+                        paired_cl_m = round(pw.paired_segments_length * scope_unit_scale, 4)
+                        unpaired_cl_m = round(pw.unpaired_segments_length * scope_unit_scale, 4)
+                        eff_len_m = paired_cl_m if paired_only else round(pw.centerline_length * scope_unit_scale, 4)
+                        if paired_only and pw.paired_geoms:
+                            wall_geoms = list(pw.paired_geoms)
                         thk_m = (
                             round(pw.detected_thicknesses[0] * scope_unit_scale, 3)
                             if pw.detected_thicknesses
                             else round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
                         )
                     else:
+                        base_segs = ov.merged_segments if dedup_overlaps else [
+                            LineString(it.geom.coords) for it in line_candidates if isinstance(it.geom, LineString)
+                        ]
+                        wall_geoms = list(base_segs) if base_segs else [it.geom for it in line_candidates if it.geom is not None]
                         eff_len_m = round(sum(s.length for s in base_segs) * scope_unit_scale, 4)
                         thk_m = round(float(cfg.get("thickness_m", 0.0) or 0.0), 3)
+
+                    measured_geoms_by_group[group_key].extend(wall_geoms)
 
                     if mode == "paired_centerline_length":
                         unit_str = "m"
@@ -1035,7 +1301,7 @@ def _calculate_dxf(
                                 room_ref="",
                                 layer_or_class=lname,
                                 entity_handle_or_id=sample_handles or lname,
-                                entity_type="PAIRED_WALL_CENTERLINE",
+                                entity_type="PAIRED_WALL_CENTERLINE" if use_pairing else "SINGLE_LINE_LENGTH",
                                 measurement_mode=mode,
                                 count=1.0,
                                 length_m=eff_len_m,
@@ -1048,7 +1314,20 @@ def _calculate_dxf(
                                 dimension_source=dim_source,
                                 decision_source=dec_source,
                                 bbox_m=[round(v * scope_unit_scale, 4) for v in agg_raw_b],
-                                notes=f"Paired wall faces ({len(line_candidates)} segments)",
+                                notes=(
+                                    f"Paired CL={paired_cl_m:.2f} m"
+                                    + (
+                                        f" (unpaired {unpaired_cl_m:.2f} m excluded)"
+                                        if paired_only and unpaired_cl_m > 0.01
+                                        else (f", Unpaired={unpaired_cl_m:.2f} m" if unpaired_cl_m > 0.01 else "")
+                                    )
+                                    + (f"; {border_skipped} sheet-border strokes filtered" if border_skipped else "")
+                                    if use_pairing
+                                    else (
+                                        f"Single-line elements ({len(line_candidates)} segments)"
+                                        + (f"; {border_skipped} sheet-border strokes filtered" if border_skipped else "")
+                                    )
+                                ),
                             )
                         )
                         row_seq += 1
@@ -1173,15 +1452,37 @@ def _calculate_dxf(
                         non_dup_hatches = [h for h in hatches if h.root_handle not in dup_hatch_handles]
                         target_area_items.extend(non_dup_hatches)
 
-                for it in target_area_items:
+                # Conservation-of-Area Overlapping Polygon Decomposition (default ON; opt-out via deduplicate_polygon_overlaps=false)
+                dedup_poly_ov = bool(cfg.get("deduplicate_polygon_overlaps", mapping.get("deduplicate_polygon_overlaps", True)))
+                if dedup_poly_ov and len(target_area_items) >= 2:
+                    decomposed = decompose_overlapping_polygons(target_area_items, precedence=str(cfg.get("overlap_precedence", "compact_first")))
+                else:
+                    decomposed = [(it, it.geom, None, 0.0, []) for it in target_area_items]
+
+                total_poly_overlap_m2 = 0.0
+                overlap_peer_handles: list[str] = []
+                for it, net_geom, ded_geom, ded_area_raw, peers in decomposed:
                     area_m2 = round(it.raw_area * (scope_unit_scale ** 2), 4)
+                    ded_area_m2 = round(ded_area_raw * (scope_unit_scale ** 2), 4)
                     perim_m = round(it.raw_length * scope_unit_scale, 4)
                     if area_m2 <= 1e-6:
                         continue
-                    if it.geom is not None:
+                    if net_geom is not None and not net_geom.is_empty:
+                        measured_geoms_by_group[group_key].append(net_geom)
+                    elif it.geom is not None:
                         measured_geoms_by_group[group_key].append(it.geom)
+                    if ded_geom is not None and ded_area_m2 > 1e-6:
+                        deducted_geoms_by_group[group_key].append(ded_geom)
+                        total_poly_overlap_m2 += ded_area_m2
+                        overlap_peer_handles.append(it.root_handle)
                     gross_q = round(area_m2 * h_m, 4) if is_vol else area_m2
+                    ded_q = round(ded_area_m2 * h_m, 4) if is_vol else ded_area_m2
+                    net_q = max(0.0, round(gross_q - ded_q, 4))
                     raw_b = list(it.geom.bounds) if it.geom else [0.0] * 4
+                    base_note = f"Area={area_m2:.3f} m2, Perim={perim_m:.2f} m" if is_vol else f"Perim={perim_m:.2f} m"
+                    if ded_area_m2 > 1e-5:
+                        peer_str = ",".join(f"#{p}" for p in peers[:3])
+                        base_note += f"; Overlap deducted={ded_area_m2:.3f} m2" + (f" vs {peer_str}" if peer_str else "")
                     group_rows.append(
                         QTOEntityRow(
                             row_id=f"R{row_seq:04d}",
@@ -1201,16 +1502,37 @@ def _calculate_dxf(
                             width_or_thk_m=round(area_m2, 4) if is_vol else 0.0,
                             height_m=h_m,
                             gross_qty=gross_q,
-                            deduction_qty=0.0,
-                            net_qty=gross_q,
+                            deduction_qty=ded_q,
+                            net_qty=net_q,
                             unit=unit_str,
                             dimension_source=dim_source,
                             decision_source=dec_source,
                             bbox_m=_bbox_m(it.geom, scope_unit_scale),
-                            notes=f"Area={area_m2:.3f} m2, Perim={perim_m:.2f} m" if is_vol else f"Perim={perim_m:.2f} m",
+                            notes=base_note,
                         )
                     )
                     row_seq += 1
+                if total_poly_overlap_m2 > 1e-4:
+                    quarantined.append(
+                        DefectItem(
+                            code="OVERLAPPING_POLYGONS_DEDUCTED",
+                            severity="MEDIUM",
+                            category="DUPLICATE_GEOMETRY",
+                            message=(
+                                f"Layer '{lname}' had {total_poly_overlap_m2:.3f} m2 of overlapping closed polygon joints "
+                                f"across {len(overlap_peer_handles)} entities; automatically deducted so net sum equals exact geometric union."
+                            ),
+                            layer_or_class=lname,
+                            entity_ids=overlap_peer_handles[:20],
+                            metrics={"overlap_deducted_m2": round(total_poly_overlap_m2, 4)},
+                        )
+                    )
+            else:
+                raise EITLGateError(
+                    "E_EITL_GATE_LOCKED",
+                    f"Unsupported measurement_mode '{mode}' on layer '{lname}'. Valid CAD/PDF modes: {sorted(VALID_CAD_MEASUREMENT_MODES)}.",
+                    [f"Unsupported measurement_mode '{mode}' on layer '{lname}'."],
+                )
 
             if group_rows:
                 ledger_rows.extend(group_rows)
@@ -1258,6 +1580,7 @@ def _calculate_dxf(
         plan_sections: list[QTOPlanSection] = []
         all_excluded: set[str] = set(excluded_layers)
         all_deferred: set[str] = set(deferred_layers)
+        all_mapped_any: set[str] = set()
         use_subdirs = len(raw_plans) >= 2
         row_seq = 1
 
@@ -1271,8 +1594,10 @@ def _calculate_dxf(
             p_disps_raw = p_cfg.get("dispositions") or {}
             eff_disps = {**base_disps, **p_disps_raw}
 
+            p_mapped = {k for k, v in eff_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED"}
             p_excl = sorted(k for k, v in eff_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
             p_def = sorted(k for k, v in eff_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "DEFERRED")
+            all_mapped_any.update(p_mapped)
             all_excluded.update(p_excl)
             all_deferred.update(p_def)
 
@@ -1325,8 +1650,8 @@ def _calculate_dxf(
             groups=all_groups,
             ledger_rows=all_rows,
             quarantined_defects=all_quarantined,
-            excluded_layers=sorted(all_excluded),
-            deferred_layers=sorted(all_deferred),
+            excluded_layers=sorted(all_excluded - all_mapped_any),
+            deferred_layers=sorted(all_deferred - all_mapped_any),
             audit_metadata={
                 "snap_gap_tolerance_m": snap_gap_tol_m,
                 "deduplicate_collinear_overlaps": dedup_overlaps,
