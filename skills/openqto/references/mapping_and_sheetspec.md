@@ -17,6 +17,8 @@
   "active_view_ids": ["MODEL_MAIN"],
   "snap_gap_tolerance_m": 0.005,
   "deduplicate_collinear_overlaps": true,
+  "deduplicate_polygon_overlaps": true,
+  "overlap_precedence": "compact_first",
   "approval": {
     "status": "APPROVED",
     "mode": "STRICT_EITL",
@@ -74,6 +76,8 @@ When a CAD drawing contains multiple floor plans or views in Model Space (detect
   "visual_proof_mode": "embedded_summary",
   "snap_gap_tolerance_m": 0.005,
   "deduplicate_collinear_overlaps": true,
+  "deduplicate_polygon_overlaps": true,
+  "overlap_precedence": "compact_first",
   "approval": {
     "status": "APPROVED",
     "mode": "DELEGATED_BEST_PRACTICES",
@@ -135,8 +139,9 @@ PDF drawings use upright paper millimeters (`paper_mm`) as their internal coordi
 
 - **Per-Plan Mixed Scales**: Inside `plans[]`, each plan/viewport may specify its own `unit_scale_to_m` (for example, `0.050` for a `1:50` foundation sheet and `0.100` for a `1:100` floor plan in the same packet or same page).
 - **Multi-PDF Packets (`PDF_PACKET`)**: Pass multiple PDFs together to `inspect`, `validate`, and `calculate` (for example, architectural floor plans plus a separate door/window schedule PDF).
-- **Scale Mismatch Acknowledgment**: When `inspect` flags `PDF_SCALE_MISMATCH` (such as an A1 `1:100` sheet reduced to A3 = true `1:200`), set `unit_scale_to_m` to the verified scale and include `"acknowledge_scale_mismatch": true` (or `"scale_evidence_ref"` from `inspection.intelligence.pdf_calibration.verified_evidence_refs`).
-- **Manual Two-Point Engineer Calibration (`calibration_anchors`)**: For uncalibrated scans or vector PDFs lacking a scale bar or readable dimensions, add `calibration_anchors` at top-level or inside a `plans[]` entry after the engineer confirms one known bay/wall length:
+- **Scale Mismatch Acknowledgment**: When `inspect` flags `PDF_SCALE_MISMATCH` (such as an A1 `1:100` sheet reduced to A3 = true `1:200`), set `unit_scale_to_m` to the verified scale (from `inspection.intelligence.pdf_calibration.pages[].verified_scale_to_m`) and include `"acknowledge_scale_mismatch": true` (or `"scale_evidence_ref"` from `verified_evidence_refs`).
+- **Unverified Scale Rule (`E_PDF_UNVERIFIED_SCALE`)**: When a PDF has no verified scale, NEVER invent one. Under `DELEGATED_BEST_PRACTICES`, you MUST calibrate using `calibration_anchors` (from a known dimension) or stop and ask the engineer. `"acknowledge_unverified_scale": true` is permitted ONLY under `approval.mode = "STRICT_EITL"` after explicit engineer confirmation.
+- **Manual Two-Point Engineer Calibration (`calibration_anchors`)**: For uncalibrated scans or vector PDFs lacking a scale bar or readable dimensions, add `calibration_anchors` at top-level or inside a `plans[]` entry after the engineer confirms one known bay/wall length. Coordinates `[x_mm, y_mm]` use **bottom-left origin upright `paper_mm`** (on page 2+ of a multi-page PDF, add the page's `x_offset_mm` from `inspection.intelligence.pdf_calibration.pages[]`). Always keep `unit_scale_to_m` synchronized with the implied scale `real_length_m / hypot(dx_mm, dy_mm)`:
 
 ```json
 "calibration_anchors": [
@@ -149,7 +154,37 @@ PDF drawings use upright paper millimeters (`paper_mm`) as their internal coordi
 ]
 ```
 
-- **Hard Quarantine & NTS Locks**: Views marked `is_nts: true` (`E_PDF_NTS_BLOCKED`) and low-DPI/occluded scans (`E_PDF_RASTER_QUARANTINED`) cannot be mapped for scaled geometric takeoffs; mark them `EXCLUDED` or `DEFERRED`.
+- **Hard Quarantine & NTS Locks (`E_PDF_NTS_BLOCKED` / `E_PDF_RASTER_QUARANTINED`)**: Views marked `is_nts: true` or `sheet_role: "QUARANTINED_SCAN"` cannot be mapped for scaled geometric takeoffs. On multi-page PDFs, **omit their `view_id` from `active_view_ids` or `plans[]`** (do not try to place `view_id` inside `dispositions`); on a single-page quarantined/NTS PDF, mark all layers `DEFERRED` or `EXCLUDED`.
+- **Single-Page Multi-Plan Cropping (`view_id` or `region_bbox`)**: When multiple floor plans share one sheet, OpenQTO automatically exposes spatial plan clusters (`PDF_P01_CL1`, `PDF_P01_CL2`). You may also pass an explicit `"region_bbox": [min_x, min_y, max_x, max_y]` (in the same `paper_mm` frame as `inspection.views[].bbox`) inside `plans[]`; OpenQTO strictly clips lines and polygons at the crop boundary.
+- **Overlapping Polygon Conservation (`deduplicate_polygon_overlaps`)**: Enabled (`true`) by default. When closed polygons on the same layer overlap (such as structural beams crossing columns on `S OUTLINE`), OpenQTO deducts the overlap from the larger/elongated element (`overlap_precedence: "compact_first"`) so every entity keeps its own row while `sum(net_qty) == Area(Union)` exactly, and renders deducted joints in orange on proof PNGs.
+- **Per-Layer Anti-Inflation & Visual Confirmation Flags (Place Inside `dispositions["<LAYER>"]`, NOT Top-Level)**:
+  - **Sheet-Border Auto-Filter**: Flattened `STYLE_*` layers automatically filter outer page-margin border strokes during calculation (set `"include_sheet_border": true` inside `dispositions["<LAYER>"]` only if you genuinely need the full sheet border).
+  - **Unpaired Wall Contamination Guard (`E_PDF_UNPAIRED_WALL_CONTAMINATION`)**: If a wall layer mapped with `paired_centerline_length` or `vertical_wall_area` (`double_line_wall: true`) has `> 35%` unpaired segments (`parallel_pair_ratio < 0.65`), `validate` locks until you visually inspect via `disambiguate` and set `"paired_only": true` inside `dispositions["<LAYER>"]` (strictly measure paired double-line walls, ignoring hatch/door swings/dimensions), crop cleanly via `region_bbox`, or explicitly set `"allow_unpaired_wall_segments": true` inside `dispositions["<LAYER>"]`.
+  - **Ambiguous Sheet Role Extrusion Guard (`E_PDF_AMBIGUOUS_SHEET_ROLE`)**: If a PDF view lacks explicit title/layer proof of being a floor plan (`role_confidence: "AMBIGUOUS"`), `validate` blocks vertical extrusion (`vertical_wall_area` / `volume_extruded`) until you visually verify the sheet and set `"confirmed_view_type": "PLAN"` at top-level or inside `plans[]`.
+- **Verified Height Evidence (`DELEGATED_BEST_PRACTICES`)**: Any `height_m` used in `vertical_wall_area` or `volume_extruded` under `DELEGATED_BEST_PRACTICES` MUST include `"dimension_evidence_ref"` using one of four exact prefixes: `LEVEL_DELTA:<from>-><to>`, `SCHEDULE:<schedule_id>`, `CALLOUT:<exact_text>`, or `USER_EXPLICIT_PROMPT`. If no vertical height exists in the drawing, use horizontal `paired_centerline_length` (`m`) or `closed_polygon_area` (`m2`).
+
+## 2C. Canonical `measurement_mode` Reference (Strictly Validated)
+
+Every `MAPPED` layer or IFC class MUST use one of the exact canonical `measurement_mode` strings below (unknown mode strings are strictly blocked by `validate`):
+
+- **CAD & PDF (`DWG` / `DXF` / `PDF` / `PDF_PACKET`):**
+  - `raw_length` - Sum of linear lengths (`m`) for single-line beams, pipes, conduits, or `PDF_RASTER_WALLS` centerlines.
+  - `paired_centerline_length` - Paired double-line wall centerline length (`m`); set `"double_line_wall": false` for single-line framing with opening deductions.
+  - `vertical_wall_area` - Wall centerline length multiplied by verified `height_m` (`m2`), with POMI/NRM2 opening deductions from `opening_schedule` (supports both CAD `INSERT` blocks and PDF opening tags).
+  - `closed_polygon_area` - Net horizontal area (`m2`) of closed polygons (footings, rooms, slabs, columns, `PDF_RASTER_ROOMS`, `PDF_RASTER_FOOTPRINT`).
+  - `hatch_area` - Net area (`m2`) of filled hatches / `PDF_FILL` regions.
+  - `volume_extruded` - Closed polygon or hatch area multiplied by verified `height_m` (`m3`) for columns, footings, or slabs with confirmed thickness.
+  - `block_count` - Count (`No.`) of CAD `INSERT` blocks (doors, fixtures, equipment). **CAD (`DWG`/`DXF`) ONLY** - blocked on PDFs; use `entity_count` for PDF discrete symbols/columns.
+  - `entity_count` - Count (`No.`) of discrete vector/fill/symbol entities on a layer (e.g., filled steel column symbols `STYLE_BLACK_FILLED` on flattened PDFs).
+
+Quick PDF Layer -> Mode Guide:
+- Double-line vector walls (`A-WALL`, `STYLE_BLACK_LW0.25mm_SOLID`) -> `paired_centerline_length` (with `"double_line_wall": true`, and `"paired_only": true` if `parallel_pair_ratio < 0.65`) or `vertical_wall_area` (with verified `height_m`).
+- Single-line centerlines / MEP ducts / `PDF_RASTER_WALLS` -> `raw_length`.
+- Closed structural/room outlines (`S OUTLINE`, `PDF_RASTER_ROOMS`, `PDF_RASTER_FOOTPRINT`) -> `closed_polygon_area` (or `volume_extruded` with verified `height_m`).
+- Solid fills / hatches (`STYLE_*_FILLED`, `HATCH`) -> `hatch_area` (for slabs/finishes) or `entity_count` (for discrete column/fixture symbols).
+- Outlined text (`PDF_OUTLINED_TEXT`), dims, grids, titleblocks -> `EXCLUDED`.
+- **BIM (`IFC`):**
+  - `ifc_net_volume` (`m3`), `ifc_net_area` (`m2`), `ifc_length` (`m`), `ifc_count` (`No.`).
 
 ## 3. AI-Authored `sheet_spec.json` (`DynamicSheetSpec`)
 

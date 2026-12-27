@@ -25,8 +25,7 @@ from .. import __version__
 from .._geom_compat import Point, STRtree, box
 from ..geometry_ops import (
     ExtractedGeomItem,
-    analyze_and_deduplicate_lines,
-    compute_paired_wall_centerlines,
+    compute_paired_wall_centerlines_from_items,
     detect_hatch_boundary_duplicates,
 )
 from ..intelligence import (
@@ -64,8 +63,10 @@ from .dxf_adapter import _stats_summary, classify_layer_role_hint
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 PDF_ANNOTATION_LAYER_RE = re.compile(
-    r"(?:border|frame|title|dim|dims|grid|axis|axes|text|anno|note|sched|scalebar|legend|hatch|"
-    r"furn|furniture|entourage|ceco\.net|dwgmodels|viewport|محاور|أبعاد|نصوص|جدول)",
+    r"(?:border|frame|title|ttlb|dim|dims|grid|axis|axes|text|anno|note|sched|scalebar|legend|hatch|"
+    r"furn|furniture|entourage|ceco\.net|dwgmodels|viewport|pdf_outlined_text|"
+    r"bemaßung|bemassung|plankopf|bildrahmen|schrift|schraffur|schnittlinie|systemlinie|"
+    r"محاور|أبعاد|نصوص|جدول)",
     re.IGNORECASE,
 )
 
@@ -79,6 +80,8 @@ def _classify_pdf_layer_role(
 ) -> LayerRoleHint:
     if source_kind == "PDF_RASTER_CLASS":
         return "CANDIDATE_TAKEOFF"
+    if name == "PDF_OUTLINED_TEXT":
+        return "CANDIDATE_ANNOTATION"
     if source_kind == "PDF_OCG_LAYER":
         if PDF_ANNOTATION_LAYER_RE.search(name):
             return "CANDIDATE_ANNOTATION"
@@ -234,7 +237,18 @@ class PDFAdapter(BaseQTOAdapter):
                         page_scheds.append(vs)
                 all_schedules.extend(page_scheds)
 
-                # Calibrate page scale (title-block vs dim pairs & graphic scale bar)
+                # Calibrate page scale (title-block vs dim pairs & graphic scale bar — strictly excluding schedule/table bboxes!)
+                sched_exclude_local: list[tuple[float, float, float, float]] = []
+                for ps in page_scheds:
+                    if isinstance(ps.bbox, list) and len(ps.bbox) == 4:
+                        sched_exclude_local.append(
+                            (
+                                float(ps.bbox[0]) - x_off,
+                                float(ps.bbox[1]),
+                                float(ps.bbox[2]) - x_off,
+                                float(ps.bbox[3]),
+                            )
+                        )
                 cal = calibrate_pdf_page_scale(
                     global_page_idx,
                     page_items,
@@ -242,10 +256,24 @@ class PDFAdapter(BaseQTOAdapter):
                     x_offset_mm=x_off,
                     extra_anchors=rast.scale_anchors,
                     is_raster=(rast.page_mode == "SCANNED_RASTER"),
+                    exclude_bboxes_local=sched_exclude_local,
                 )
                 page_cals.append(cal)
 
                 # Emit PDF-specific defects
+                if vd.truncated_count > 0:
+                    all_defects.append(
+                        DefectItem(
+                            code="PDF_VECTOR_TRUNCATED",
+                            severity="HIGH",
+                            category="GEOMETRY",
+                            message=(
+                                f"Page {global_page_idx} ({src_path.name}) exceeded the per-page vector budget and "
+                                f"truncated {vd.truncated_count} primitive(s); quantities on this page may be incomplete."
+                            ),
+                            metrics={"page_index": global_page_idx, "truncated_count": vd.truncated_count},
+                        )
+                    )
                 if len(vec_spans) == 0 and vd.micro_glyph_stroke_count >= 12 and rast.page_mode in ("TRUE_VECTOR", "HYBRID_VECTOR_RASTER"):
                     all_defects.append(
                         DefectItem(
@@ -364,17 +392,24 @@ class PDFAdapter(BaseQTOAdapter):
                     doc_title = str((reader.metadata or {}).get("/Title") or "").strip()
                     if doc_title and doc_title.lower() not in ("layout1", "layout2", "model", "untitled", "sheet"):
                         page_txt_strings.append(doc_title)
+                page_layer_counts: dict[str, int] = defaultdict(int)
+                for it in page_items:
+                    page_layer_counts[it.layer] += 1
                 vtype, sheet_role, ev_texts, is_nts = classify_pdf_sheet_role(
                     page_txt_strings,
                     vector_item_count=len(vd.items),
                     schedules_count=len(page_scheds),
                     has_raster_plan=(rast.page_mode == "SCANNED_RASTER" and len(rast.raster_items) > 0),
+                    layer_entity_counts=dict(page_layer_counts),
                 )
                 if cal.is_nts:
                     is_nts = True
                     if cal.verification_method in ("NTS", "UNVERIFIED") and sheet_role == "PLAN":
                         sheet_role = "DETAIL_OR_NTS"
                         vtype = "DETAIL"
+                if rast.page_mode == "SCANNED_RASTER" and (rast.low_dpi_unmeasurable or rast.occluded_region):
+                    vtype = "UNKNOWN"
+                    sheet_role = "QUARANTINED_SCAN"
 
                 # Check for distinct non-overlapping same-page clip viewports (Upgrade #2!)
                 distinct_vps: list[tuple[float, float, float, float]] = []
@@ -383,48 +418,216 @@ class PDFAdapter(BaseQTOAdapter):
                     if all(cand.intersection(box(*ex)).area / max(1e-6, min(cand.area, box(*ex).area)) < 0.25 for ex in distinct_vps):
                         distinct_vps.append(cvp.bbox_mm)
 
-                if len(distinct_vps) >= 2:
-                    for vi, vbb in enumerate(sorted(distinct_vps, key=lambda b: (b[0], -b[1])), start=1):
+                # If < 2 explicit PDF clip viewports, run TRIZ Single-Page Spatial Plan Clustering
+                # (auto-detects 2+ distinct floor plans on one A1 sheet like Ground + First Floor without fragmenting single plans!)
+                spatial_clusters_local: list[tuple[float, float, float, float]] = []
+                if len(distinct_vps) < 2 and rast.page_mode != "SCANNED_RASTER" and len(page_items) >= 80 and sheet_role == "PLAN":
+                    pw_mm, ph_mm = vd.paper_width_mm, vd.paper_height_mm
+                    p_area = max(1.0, pw_mm * ph_mm)
+                    sched_boxes_s = [box(*sb) for sb in sched_exclude_local]
+                    # Stage 1: Strip outer sheet borders, schedules, and huge page-spanning lines
+                    drawable_boxes: list[tuple[float, float, float, float]] = []
+                    for it in page_items:
+                        if it.geom is None or it.geom.is_empty or it.layer == "PDF_OUTLINED_TEXT":
+                            continue
+                        b = it.geom.bounds
+                        lx0, ly0, lx1, ly1 = b[0] - x_off, b[1], b[2] - x_off, b[3]
+                        bw, bh = lx1 - lx0, ly1 - ly0
+                        # Skip outer sheet border / titleblock strip touching outer 14% right/bottom edge
+                        if bw >= 0.65 * pw_mm or bh >= 0.65 * ph_mm:
+                            continue
+                        if lx0 > pw_mm * 0.80 or ly1 < ph_mm * 0.12:
+                            continue
+                        if sched_boxes_s and any(sb.contains(Point((lx0 + lx1) * 0.5, (ly0 + ly1) * 0.5)) for sb in sched_boxes_s):
+                            continue
+                        drawable_boxes.append((lx0, ly0, lx1, ly1))
+                    if len(drawable_boxes) >= 80:
+                        # Stage 2: Fast spatial grid connected components with small dilation radius (2.2% of min sheet dim)
+                        g_dil = max(6.0, 0.022 * min(pw_mm, ph_mm))
+                        cell_sz = g_dil * 1.5
+                        grid_cells: dict[tuple[int, int], list[int]] = defaultdict(list)
+                        for idx_b, (bx0, by0, bx1, by1) in enumerate(drawable_boxes):
+                            gx0 = int((bx0 - g_dil) // cell_sz)
+                            gx1 = int((bx1 + g_dil) // cell_sz)
+                            gy0 = int((by0 - g_dil) // cell_sz)
+                            gy1 = int((by1 + g_dil) // cell_sz)
+                            if (gx1 - gx0 + 1) * (gy1 - gy0 + 1) <= 120:
+                                for gx in range(gx0, gx1 + 1):
+                                    for gy in range(gy0, gy1 + 1):
+                                        grid_cells[(gx, gy)].append(idx_b)
+                        par_c = list(range(len(drawable_boxes)))
+
+                        def _cfind(x: int, _p: list[int] = par_c) -> int:
+                            while _p[x] != x:
+                                _p[x] = _p[_p[x]]
+                                x = _p[x]
+                            return x
+
+                        for cell_list in grid_cells.values():
+                            if len(cell_list) < 2:
+                                continue
+                            r0 = _cfind(cell_list[0])
+                            for nxt_i in cell_list[1:]:
+                                rn = _cfind(nxt_i)
+                                if rn != r0:
+                                    par_c[rn] = r0
+
+                        comp_pts: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+                        for idx_b, bb in enumerate(drawable_boxes):
+                            comp_pts[_cfind(idx_b)].append(bb)
+
+                        macro_cands: list[tuple[tuple[float, float, float, float], int]] = []
+                        for blist in comp_pts.values():
+                            if len(blist) < 40:
+                                continue
+                            cb = (
+                                min(x[0] for x in blist),
+                                min(x[1] for x in blist),
+                                max(x[2] for x in blist),
+                                max(x[3] for x in blist),
+                            )
+                            c_area = (cb[2] - cb[0]) * (cb[3] - cb[1])
+                            if c_area >= 0.05 * p_area:
+                                macro_cands.append((cb, len(blist)))
+
+                        # Stage 3: Coordinate-Frame Independence Gate (require >= 2 non-overlapping macro plans
+                        # separated by a true whitespace gutter >= 3% of sheet AND each carrying independent dims or plan captions!)
+                        if 2 <= len(macro_cands) <= 6:
+                            macro_cands.sort(key=lambda t: (t[0][0], -t[0][1]))
+                            sep_ok = True
+                            min_gutter = max(10.0, 0.03 * min(pw_mm, ph_mm))
+                            for a_i in range(len(macro_cands)):
+                                ax0, ay0, ax1, ay1 = macro_cands[a_i][0]
+                                for b_i in range(a_i + 1, len(macro_cands)):
+                                    bx0, by0, bx1, by1 = macro_cands[b_i][0]
+                                    dx_g = max(0.0, bx0 - ax1, ax0 - bx1)
+                                    dy_g = max(0.0, by0 - ay1, ay0 - by1)
+                                    if max(dx_g, dy_g) < min_gutter:
+                                        sep_ok = False
+                                        break
+                                if not sep_ok:
+                                    break
+                            if sep_ok:
+                                # Independence proof: at least 2 clusters each have >= 2 matched dim anchors OR a distinct plan/view caption!
+                                plan_cap_re = re.compile(
+                                    r"\b(FLOOR|LEVEL|PLAN|BASEMENT|ROOF|GROUND|FIRST|SECOND|THIRD|FOUNDATION|SECTION|ELEVATION|SCALE|1\s*:\s*\d+)\b|(?:دور|مسقط|مقياس|أساسات)",
+                                    re.IGNORECASE,
+                                )
+                                indep_cnt = 0
+                                seen_captions: set[str] = set()
+                                for (cx0, cy0, cx1, cy1), _cnt in macro_cands:
+                                    c_ancs = [
+                                        a for a in cal.anchors
+                                        if len(a.p1_mm) == 2 and len(a.p2_mm) == 2
+                                        and (
+                                            (cx0 - 25.0) <= ((a.p1_mm[0] + a.p2_mm[0]) * 0.5) <= (cx1 + 25.0)
+                                            or (cx0 - 25.0) <= ((a.p1_mm[0] + a.p2_mm[0]) * 0.5 - x_off) <= (cx1 + 25.0)
+                                        )
+                                        and (cy0 - 25.0) <= ((a.p1_mm[1] + a.p2_mm[1]) * 0.5) <= (cy1 + 25.0)
+                                    ]
+                                    if len(c_ancs) >= 2:
+                                        indep_cnt += 1
+                                        continue
+                                    # Check for distinct plan/level caption inside or just below the cluster
+                                    c_caps = [
+                                        sp.text.strip().upper()
+                                        for sp in combined_spans
+                                        if sp.is_readable
+                                        and (cx0 - 15.0) <= ((sp.x0_mm + sp.x1_mm) * 0.5) <= (cx1 + 15.0)
+                                        and (cy0 - 35.0) <= ((sp.y0_mm + sp.y1_mm) * 0.5) <= (cy1 + 15.0)
+                                        and plan_cap_re.search(sp.text)
+                                    ]
+                                    new_caps = [c for c in c_caps if c not in seen_captions]
+                                    if new_caps:
+                                        seen_captions.update(new_caps)
+                                        indep_cnt += 1
+                                if indep_cnt >= 2:
+                                    # Pad each cluster slightly (+12 mm) to capture perimeter dims/tags cleanly
+                                    spatial_clusters_local = [
+                                        (max(0.0, cb[0] - 12.0), max(0.0, cb[1] - 12.0), min(pw_mm, cb[2] + 12.0), min(ph_mm, cb[3] + 12.0))
+                                        for cb, _ in macro_cands
+                                    ]
+
+                active_sub_vps = distinct_vps if len(distinct_vps) >= 2 else spatial_clusters_local
+                sub_vp_tag = "VP" if len(distinct_vps) >= 2 else "CL"
+                sub_vp_src = "pdf_viewport" if len(distinct_vps) >= 2 else "pdf_spatial_plan_cluster"
+
+                if len(active_sub_vps) >= 2:
+                    sched_boxes_local = [box(*sb) for sb in sched_exclude_local]
+                    for vi, vbb in enumerate(sorted(active_sub_vps, key=lambda b: (b[0], -b[1])), start=1):
                         vx0, vy0, vx1, vy1 = vbb
+                        v_box_local = box(vx0, vy0, vx1, vy1)
                         v_box_shifted = box(vx0 + x_off, vy0, vx1 + x_off, vy1)
                         # Grab texts inside or immediately below/above viewport caption area
                         cap_box = box(vx0 - 10, vy0 - 25, vx1 + 10, vy1 + 15)
                         v_spans = [sp for sp in combined_spans if cap_box.contains(Point(sp.cx_mm, sp.cy_mm))]
                         v_items = [it for it in page_items if it.geom is not None and v_box_shifted.intersects(it.geom)]
+                        # Language-independent table-coverage check: if viewport is >= 45% covered by a reconstructed schedule, it IS a schedule!
+                        sched_cov = 0.0
+                        if sched_boxes_local and v_box_local.area > 1e-3:
+                            for sbl in sched_boxes_local:
+                                if v_box_local.intersects(sbl):
+                                    sched_cov += v_box_local.intersection(sbl).area
+                            sched_cov = min(1.0, sched_cov / v_box_local.area)
                         v_cal = calibrate_pdf_page_scale(
                             global_page_idx,
                             v_items,
                             v_spans,
                             x_offset_mm=x_off,
                             is_raster=(rast.page_mode == "SCANNED_RASTER"),
+                            exclude_bboxes_local=sched_exclude_local,
                         )
-                        vt_sub, sr_sub, ev_sub, nts_sub = classify_pdf_sheet_role(
-                            [s.text for s in v_spans if s.is_readable],
-                            vector_item_count=len(v_items),
-                            schedules_count=0,
-                            has_raster_plan=False,
-                        )
+                        vp_layer_counts: dict[str, int] = defaultdict(int)
+                        for vit in v_items:
+                            vp_layer_counts[vit.layer] += 1
+                        if sched_cov >= 0.45:
+                            vt_sub, sr_sub, ev_sub, nts_sub = "SCHEDULE", "SCHEDULE_TABLE_SHEET", [f"Table coverage {sched_cov * 100:.0f}%"], v_cal.is_nts
+                        else:
+                            vt_sub, sr_sub, ev_sub, nts_sub = classify_pdf_sheet_role(
+                                [s.text for s in v_spans if s.is_readable],
+                                vector_item_count=len(v_items),
+                                schedules_count=0,
+                                has_raster_plan=False,
+                                layer_entity_counts=dict(vp_layer_counts),
+                            )
                         nts_sub = nts_sub or v_cal.is_nts
+                        # Strict per-viewport calibration isolation: NEVER inherit a mismatched/poisoned page-level scale
+                        # from another viewport! If viewport has no own anchors, inherit ONLY clean stated_scale_to_m.
+                        vp_verified_scale = v_cal.verified_scale_to_m
+                        if vp_verified_scale is None and not cal.has_scale_mismatch:
+                            vp_verified_scale = cal.stated_scale_to_m or cal.verified_scale_to_m
+                        vp_cal_dict = v_cal.to_dict()
+                        vp_has_ocg = any(not k.startswith(("STYLE_", "PDF_")) for k in vp_layer_counts)
+                        vp_cal_dict["role_confidence"] = (
+                            "HIGH" if (ev_sub or sr_sub != "PLAN" or (vp_has_ocg and len(vp_layer_counts) >= 3)) else "AMBIGUOUS"
+                        )
                         all_views.append(
                             ViewCluster(
-                                view_id=f"PDF_P{global_page_idx:02d}_VP{vi}",
+                                view_id=f"PDF_P{global_page_idx:02d}_{sub_vp_tag}{vi}",
                                 view_type=vt_sub,
-                                title=ev_sub[0] if ev_sub else f"{src_path.stem} Page {local_p} Viewport {vi}",
+                                title=ev_sub[0] if ev_sub else f"{src_path.stem} Page {local_p} {sub_vp_tag}{vi}",
                                 bbox=[round(vx0 + x_off, 3), round(vy0, 3), round(vx1 + x_off, 3), round(vy1, 3)],
                                 entity_count=len(v_items),
-                                detected_from="pdf_viewport",
+                                detected_from=sub_vp_src,
                                 evidence_texts=ev_sub,
                                 page_index=global_page_idx,
                                 source_file=src_path.name,
                                 sheet_role=sr_sub,
                                 stated_scale=v_cal.stated_scale_text or cal.stated_scale_text,
-                                verified_scale_to_m=v_cal.verified_scale_to_m or cal.verified_scale_to_m,
+                                verified_scale_to_m=vp_verified_scale,
                                 is_nts=nts_sub,
-                                calibration_evidence=v_cal.to_dict(),
+                                calibration_evidence=vp_cal_dict,
                             )
                         )
                 else:
-                    # Single main view for this page (plus check if page combines Schedule + NTS Detail inset!)
+                    # Single main view for this page
+                    main_cal_dict = cal.to_dict()
+                    page_has_ocg = any(not k.startswith(("STYLE_", "PDF_")) for k in page_layer_counts)
+                    main_cal_dict["role_confidence"] = (
+                        "HIGH"
+                        if (ev_texts or sheet_role != "PLAN" or rast.page_mode == "SCANNED_RASTER" or (page_has_ocg and len(page_layer_counts) >= 3))
+                        else "AMBIGUOUS"
+                    )
                     main_view = ViewCluster(
                         view_id=f"PDF_P{global_page_idx:02d}",
                         view_type=vtype,
@@ -439,7 +642,7 @@ class PDFAdapter(BaseQTOAdapter):
                         stated_scale=cal.stated_scale_text,
                         verified_scale_to_m=cal.verified_scale_to_m,
                         is_nts=is_nts,
-                        calibration_evidence=cal.to_dict(),
+                        calibration_evidence=main_cal_dict,
                     )
                     all_views.append(main_view)
 
@@ -586,10 +789,35 @@ class PDFAdapter(BaseQTOAdapter):
                 )
             )
 
-        # Shared drawing intelligence across unified PDF coordinates
+        # Shared drawing intelligence across unified PDF coordinates (per-page grid extraction avoids cross-page bleed!)
         spot_levels, level_deltas = extract_spot_levels(texts, views)
-        grids = extract_grid_axes(items, texts, extents)
-        rooms = extract_rooms(items, texts, extents)
+        if len(self._page_records) >= 2:
+            from ..models import GridAxisSystem
+
+            v_axes_all: list[dict[str, Any]] = []
+            h_axes_all: list[dict[str, Any]] = []
+            for pr in self._page_records:
+                px0 = float(pr.get("x_offset_mm", 0.0))
+                px1 = px0 + float(pr.get("paper_width_mm", 0.0))
+                py1 = float(pr.get("paper_height_mm", 0.0))
+                p_items_g = [
+                    it for it in items
+                    if it.geom is not None and not it.geom.is_empty and px0 - 1.0 <= it.geom.bounds[0] and it.geom.bounds[2] <= px1 + 1.0
+                ]
+                p_texts_g = [t for t in texts if px0 - 1.0 <= t.x <= px1 + 1.0]
+                pg = extract_grid_axes(p_items_g, p_texts_g, [px0, 0.0, px1, py1])
+                for a in pg.vertical_axes:
+                    v_axes_all.append({**a, "page_x_range": [round(px0, 3), round(px1, 3)]})
+                for a in pg.horizontal_axes:
+                    h_axes_all.append({**a, "page_x_range": [round(px0, 3), round(px1, 3)]})
+            grids = GridAxisSystem(vertical_axes=v_axes_all, horizontal_axes=h_axes_all)
+        else:
+            grids = extract_grid_axes(items, texts, extents)
+        max_page_area_mm2 = max(
+            (float(pr.get("paper_width_mm", 0.0)) * float(pr.get("paper_height_mm", 0.0)) for pr in self._page_records),
+            default=0.0,
+        )
+        rooms = extract_rooms(items, texts, extents, max_single_page_area=max_page_area_mm2 or None)
         inline_callouts: list[dict[str, Any]] = []
         for t in texts:
             if t.is_readable and INLINE_CALLOUT_RE.search(t.text):
@@ -602,8 +830,16 @@ class PDFAdapter(BaseQTOAdapter):
                     }
                 )
 
-        # Determine representative unit_scale_to_m for inspection wall-thickness heuristics
-        plan_scales = [
+        # Determine representative unit_scale_to_m: prefer independently verified PLAN views over STATED_ONLY views
+        verified_plan_scales = [
+            v.verified_scale_to_m
+            for v in views
+            if v.view_type == "PLAN"
+            and v.verified_scale_to_m is not None
+            and v.verified_scale_to_m > 0
+            and str((v.calibration_evidence or {}).get("verification_method", "")) in ("DIM_PAIR_VERIFIED", "SCALE_BAR_VERIFIED")
+        ]
+        plan_scales = verified_plan_scales or [
             v.verified_scale_to_m
             for v in views
             if v.view_type == "PLAN" and v.verified_scale_to_m is not None and v.verified_scale_to_m > 0
@@ -638,35 +874,54 @@ class PDFAdapter(BaseQTOAdapter):
 
             pair_ratio = 0.0
             wall_thks: list[float] = []
-            if 0 < len(lines_and_curves) <= 4000:
-                ov = analyze_and_deduplicate_lines(lines_and_curves, collinear_tol=collinear_tol_mm)
-                if ov.overlap_excess_length > collinear_tol_mm * 5 and ov.overlapping_handles:
-                    defects.append(
-                        DefectItem(
-                            code="OVERLAPPING_COLLINEAR_SEGMENTS",
-                            severity="HIGH",
-                            category="DUPLICATE_GEOMETRY",
-                            message=(
-                                f"PDF layer '{lname}' contains overlapping collinear strokes inflating raw length by "
-                                f"{ov.overlap_excess_length:.2f} paper mm ({len(ov.overlapping_handles)} entities)."
-                            ),
-                            layer_or_class=lname,
-                            entity_ids=ov.overlapping_handles[:30],
-                            metrics={
-                                "raw_length_mm": round(ov.raw_total_length, 3),
-                                "deduplicated_length_mm": round(ov.deduplicated_length, 3),
-                                "excess_length_mm": round(ov.overlap_excess_length, 3),
-                            },
+            if lines_and_curves:
+                if len(lines_and_curves) <= 4000:
+                    pw_l, ov, _ = compute_paired_wall_centerlines_from_items(
+                        lines_and_curves,
+                        min_thickness_raw=0.06 / max(rep_scale, 1e-4),
+                        max_thickness_raw=0.85 / max(rep_scale, 1e-4),
+                        collinear_tol=collinear_tol_mm,
+                    )
+                    if ov.overlap_excess_length > collinear_tol_mm * 5 and ov.overlapping_handles:
+                        defects.append(
+                            DefectItem(
+                                code="OVERLAPPING_COLLINEAR_SEGMENTS",
+                                severity="HIGH",
+                                category="DUPLICATE_GEOMETRY",
+                                message=(
+                                    f"PDF layer '{lname}' contains overlapping collinear strokes inflating raw length by "
+                                    f"{ov.overlap_excess_length:.2f} paper mm ({len(ov.overlapping_handles)} entities)."
+                                ),
+                                layer_or_class=lname,
+                                entity_ids=ov.overlapping_handles[:30],
+                                metrics={
+                                    "raw_length_mm": round(ov.raw_total_length, 3),
+                                    "deduplicated_length_mm": round(ov.deduplicated_length, 3),
+                                    "excess_length_mm": round(ov.overlap_excess_length, 3),
+                                },
+                            )
                         )
+                    pair_ratio = pw_l.pair_ratio
+                    wall_thks = pw_l.detected_thicknesses
+                else:
+                    # High-entity wall layers (>4000 strokes): take a spatially-coherent 2000-stroke central window
+                    with_pos = [
+                        (float(it.geom.centroid.x), float(it.geom.centroid.y), it)
+                        for it in lines_and_curves
+                        if it.geom is not None and not it.geom.is_empty
+                    ]
+                    with_pos.sort(key=lambda t: (t[0], t[1]))
+                    mid_i = len(with_pos) // 2
+                    lo_i = max(0, mid_i - 1000)
+                    sample_items = [t[2] for t in with_pos[lo_i : lo_i + 2000]]
+                    pw_s, _ov_s, _ = compute_paired_wall_centerlines_from_items(
+                        sample_items,
+                        min_thickness_raw=0.06 / max(rep_scale, 1e-4),
+                        max_thickness_raw=0.85 / max(rep_scale, 1e-4),
+                        collinear_tol=collinear_tol_mm,
                     )
-                if len(ov.merged_segments) <= 2000:
-                    pw = compute_paired_wall_centerlines(
-                        ov.merged_segments,
-                        min_thickness_raw=0.07 / max(rep_scale, 1e-4),
-                        max_thickness_raw=0.55 / max(rep_scale, 1e-4),
-                    )
-                    pair_ratio = pw.pair_ratio
-                    wall_thks = pw.detected_thicknesses
+                    pair_ratio = pw_s.pair_ratio
+                    wall_thks = pw_s.detected_thicknesses
 
             if hatches and closed_polys and len(hatches) <= 500 and len(closed_polys) <= 500:
                 dups = detect_hatch_boundary_duplicates(hatches, closed_polys)

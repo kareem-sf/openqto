@@ -62,7 +62,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_disambiguate(args: argparse.Namespace) -> int:
-    adapter = create_adapter([args.file], cache_dir=Path(args.cache_dir) if args.cache_dir else None)
+    adapter = create_adapter(args.files, cache_dir=Path(args.cache_dir) if args.cache_dir else None)
     if adapter.__class__.__name__ not in ("DXFAdapter", "PDFAdapter"):
         print(json.dumps({"status": "ERROR", "message": "Layer visual disambiguation applies to DWG, DXF, and PDF files."}))
         return 1
@@ -78,7 +78,8 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
 def _cmd_validate(args: argparse.Namespace) -> int:
     insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
-    src_paths = [Path(p) for p in args.files] if args.files else None
+    merged_files = list(args.pos_files or []) + list(args.files or [])
+    src_paths = [Path(p) for p in merged_files] if merged_files else None
     try:
         res = validate_mapping_contract(insp, mapping, actual_source_paths=src_paths)
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -219,13 +220,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_insp.set_defaults(func=_cmd_inspect)
 
     p_dis = sub.add_parser("disambiguate", help="Render high-contrast overview + zoom PNGs for ambiguous CAD/PDF layer(s)")
-    p_dis.add_argument("file", help="Path to .dwg, .dxf, or .pdf file")
+    p_dis.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, or .pdf file(s)")
     p_dis.add_argument("-l", "--layer", action="append", required=True, help="Target layer or PDF style cluster name (repeatable)")
     p_dis.add_argument("-d", "--out-dir", required=True, help="Output directory for PNG renders")
     p_dis.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
     p_dis.set_defaults(func=_cmd_disambiguate)
 
     p_val = sub.add_parser("validate", help="Validate mapping.json against the Hard Engine Lock Gate")
+    p_val.add_argument("pos_files", nargs="*", help="Optional positional live source file(s) to verify SHA-256")
     p_val.add_argument("--inspection", required=True, help="Path to inspection.json")
     p_val.add_argument("--mapping", required=True, help="Path to mapping.json")
     p_val.add_argument("--files", nargs="*", help="Optional live source file(s) to verify SHA-256")

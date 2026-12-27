@@ -125,17 +125,73 @@ def _decode_dxf_escapes(text: str) -> tuple[str, bool]:
     return out, changed
 
 
+ARABIC_BASE_LETTER_RE = re.compile(r"[\u0621-\u063A\u0641-\u064A]")
+ARABIC_HAMZA_CARRIER_RE = re.compile(r"[\u0622-\u0626]")
+ARABIC_TASHKEEL_RE = re.compile(r"[\u064B-\u065F\u0670]")
+CYRILLIC_LETTER_RE = re.compile(r"[\u0410-\u044F\u0401\u0451]")
+LATIN_EXT_ACCENT_RE = re.compile(r"[\u00C0-\u00FF]")
+
+
 def _try_cp1256_mojibake_recovery(text: str) -> tuple[str, bool]:
-    """Recovers UTF-8/Latin-1 misdecoded Windows-1256 Arabic strings deterministically."""
+    """Recovers Latin-1 misdecoded single-byte Windows-1256 (Arabic) or Windows-1251 (Cyrillic) deterministically.
+
+    Uses script-purity scoring (zero hardcoded wordlists) so CP1251 Russian/Cyrillic text is NEVER corrupted into
+    Arabic mojibake, and valid UTF-8 European accented text is left untouched.
+    """
     if not MOJIBAKE_LATIN1_RE.search(text):
+        return text, False
+    # Never touch strings that already contain valid Unicode non-Latin scripts (Arabic/Cyrillic/CJK/Greek)
+    if ARABIC_CHAR_RE.search(text) or CYRILLIC_LETTER_RE.search(text):
         return text, False
     try:
         raw_bytes = text.encode("latin-1")
-        recovered = raw_bytes.decode("cp1256")
-        if ARABIC_CHAR_RE.search(recovered):
-            return recovered, True
+    except UnicodeError:
+        return text, False
+
+    high_bytes = [b for b in raw_bytes if b >= 0x80]
+    if len(high_bytes) < 2:
+        return text, False
+    n_high = float(len(high_bytes))
+
+    # Score candidate CP1256 (Arabic) vs CP1251 (Cyrillic) by pure target-script letter ratio and zero stray Latin/tashkeel
+    cp1256_str = ""
+    cp1256_score = 0.0
+    try:
+        cand_ar = raw_bytes.decode("cp1256")
+        ar_base = len(ARABIC_BASE_LETTER_RE.findall(cand_ar))
+        ar_hamza = len(ARABIC_HAMZA_CARRIER_RE.findall(cand_ar))
+        ar_tashkeel = len(ARABIC_TASHKEEL_RE.findall(cand_ar))
+        ar_latin_leftover = len(LATIN_EXT_ACCENT_RE.findall(cand_ar))
+        if ar_base >= 2 and (ar_tashkeel + ar_latin_leftover) <= max(1, int(n_high * 0.10)):
+            cp1256_score = (ar_base - 2.0 * (ar_tashkeel + ar_latin_leftover)) / n_high
+            # Orthographic tie-breaker: uppercase CP1251 bytes 0xC2..0xC6 map to rare Arabic hamza forms (آ أ ؤ إ ئ);
+            # an unnaturally dense cluster of hamza-carriers (>= 2 and >= 35% of letters) indicates uppercase Cyrillic.
+            if ar_hamza >= 2 and (ar_hamza / max(ar_base, 1)) >= 0.35:
+                cp1256_score -= 0.25 * (ar_hamza / n_high)
+            cp1256_str = cand_ar
     except UnicodeError:
         pass
+
+    cp1251_str = ""
+    cp1251_score = 0.0
+    try:
+        cand_ru = raw_bytes.decode("cp1251")
+        ru_letters = len(CYRILLIC_LETTER_RE.findall(cand_ru))
+        ru_latin_leftover = len(LATIN_EXT_ACCENT_RE.findall(cand_ru))
+        if ru_letters >= 2 and ru_latin_leftover == 0 and (ru_letters / n_high) >= 0.85:
+            # Guard against valid Western European words (e.g. "Bemaßung", "façade") which rarely have 3+ consecutive
+            # high bytes; require >= 3 Cyrillic letters or >= 50% of total alpha chars to be high-byte.
+            alpha_total = sum(1 for c in text if c.isalpha())
+            if ru_letters >= 3 and (n_high / max(alpha_total, 1)) >= 0.65:
+                cp1251_score = ru_letters / n_high
+                cp1251_str = cand_ru
+    except UnicodeError:
+        pass
+
+    if cp1251_score > cp1256_score and cp1251_score >= 0.85:
+        return cp1251_str, True
+    if cp1256_score >= 0.80 and cp1256_str:
+        return cp1256_str, True
     return text, False
 
 
@@ -212,7 +268,7 @@ def normalize_pdf_text(raw_text: str) -> DecodedCADText:
 
     s, cp_used = _try_cp1256_mojibake_recovery(s)
     if cp_used:
-        method = "pdf_cp1256_recovered"
+        method = "pdf_cp1256_recovered" if ARABIC_CHAR_RE.search(s) else "pdf_cp1251_recovered"
 
     s, rev_used = _fix_reversed_arabic_if_needed(s)
     if rev_used:

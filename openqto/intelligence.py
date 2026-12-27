@@ -10,8 +10,8 @@ from typing import Any
 
 import ezdxf
 
-from ._geom_compat import Point, Polygon, box
-from .arabic_text import decode_cad_text
+from ._geom_compat import Point, Polygon, STRtree, box
+from .arabic_text import decode_cad_text, normalize_arabic_indic_digits
 from .geometry_ops import ExtractedGeomItem
 from .models import (
     DimensionSanityItem,
@@ -36,7 +36,8 @@ INSUNITS_MAP: dict[int, tuple[str, float | None]] = {
 
 LEVEL_PATTERNS = [
     re.compile(
-        r"\b(FFL|SFL|SSL|TOS|BOS|TOC|BOC|TOP|BOP|IL|CL|GL|NGL|F\.F\.L|S\.S\.L|م\.ت|منسوب)\s*[:=]?\s*\(?([+-±]?\s*\d+(?:\.\d+)?)\)?",
+        r"\b(FFL|SFL|SSL|TOS|BOS|TOC|BOC|TOP|BOP|IL|CL|GL|NGL|F\.F\.L|S\.S\.L|م\.ت|منسوب)"
+        r"(?:\s*[:=]\s*|\s+)\(?([+\-±]?\s*\d+\.\d+|\+\s*\d+|±\s*\d+)\)?",
         re.IGNORECASE,
     ),
     re.compile(r"(?:^|\s)([+-]|±|\+-|-\+)\s*(\d+\.\d{2,3})(?:\s|$|m|م)"),
@@ -173,63 +174,117 @@ def extract_all_texts(doc: ezdxf.document.Drawing) -> tuple[list[DecodedTextEnti
     return results, dict(stats)
 
 
+DATUM_ELEVATION_PHRASE_RE = re.compile(
+    r"\b(?:finish(?:ed)?\s+surface|surface|floor|spot|datum|invert|grade|ground|slab|top\s+of|bottom\s+of|roof|ceiling|sill|head|base)\s+elevations?\b|"
+    r"\belevation\s+(?:relative\s+to|datum|mark|tag|callout|above|below)\b",
+    re.IGNORECASE,
+)
+CODE_SECTION_CITATION_RE = re.compile(
+    r"\b(?:per\s+[a-z0-9\-]+\s+)?sections?\s+\d+(?:\.\d+)+(?:\.[a-z0-9]+)*\b|"
+    r"\bplans?\s*(?:,\s*elevations?\s*)?(?:and|&)\s+sections?\b|"
+    r"\b(?:see|refer\s+to|per)\s+(?:building\s+|code\s+)?sections?\b",
+    re.IGNORECASE,
+)
+# Numbered BIM/Revit storey-level datum bubbles (e.g. "01. Ground Floor", "02. First Floor", "L1 - Ground Floor")
+# appear on BOTH elevations/sections AND plans; strip them before plan-title matching so elevation sheets aren't hijacked!
+LEVEL_DATUM_MARKER_RE = re.compile(
+    r"^\s*(?:level|lvl|l)?\s*0?\d{1,2}\s*[\.\-\:\)]\s*(?:ground|first|second|third|fourth|typical|upper|lower|mezzanine|basement)\s+floor\b",
+    re.IGNORECASE,
+)
+EXPLICIT_PLAN_TITLE_RE = re.compile(
+    r"(?:\b(?:floor|building|roof|site|level|ceiling|architectural|structural|demolition|enlarged|foundation|framing|layout|distribution|"
+    r"hvac|mep|mechanical|electrical|plumbing|lighting|piping|drainage|fire(?:\s+protection)?|sprinkler)\s+plans?\b|"
+    r"grundriss|plantegning|pianta|(?:ال)?مسقط\s+(?:ال)?[أا]فقي|بلان|mặt\s+bằng)",
+    re.IGNORECASE,
+)
+
+
 def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]]:
     """Classifies a view region into PLAN, ELEVATION, SECTION, DETAIL, or SCHEDULE from title labels."""
-    joined = "\n".join(texts)
+    # Strip floor/datum elevation phrases and dotted building-code section citations (e.g. "SECTION 703.6", "CBC SECTION 907.2.10.3")
+    cleaned_texts = [CODE_SECTION_CITATION_RE.sub(" ", DATUM_ELEVATION_PHRASE_RE.sub(" ", t)) for t in texts]
+    joined = "\n".join(cleaned_texts)
     evidence: list[str] = []
 
-    elev_re = re.compile(r"(?:\b(elevation|facade|front\s+view|rear\s+view)\b|(?:ال)?واجه[ةه])", re.IGNORECASE)
-    sec_re = re.compile(r"(?:\b(section[ \t]+[a-z0-9\-]+|cross[ \t\-]?section|longitudinal[ \t]+section)\b|قطاع[ \t]+(?:نمطي|رأسي|راسي|عرضي|طولي|في|أ|ب|[A-Za-z0-9]))", re.IGNORECASE)
+    elev_re = re.compile(
+        r"(?:\b(elevation|elevations|facade|façade|front\s+view|rear\s+view|ansicht|fassade|alzado|fachada|elewacja|pohled)\b"
+        r"|(?:ال)?واجه[ةه]|mặt\s+đứng)",
+        re.IGNORECASE,
+    )
+    sec_re = re.compile(
+        r"(?:\b(section[ \t]+[a-z0-9\-]+|cross[ \t\-]?section|longitudinal[ \t]+section|sections?|"
+        r"schnitt(?:e)?(?:\s+[a-z0-9\-]+)?|querschnitt|coupe(?:\s+[a-z0-9\-]+)?|corte(?:s)?(?:\s+[a-z0-9\-]+)?|"
+        r"sección|przekrój|řez(?:\s+[a-z0-9\-]+)?)\b"
+        r"|قطاع[ \t]+(?:نمطي|رأسي|راسي|عرضي|طولي|في|أ|ب|[A-Za-z0-9])|mặt\s+cắt)",
+        re.IGNORECASE,
+    )
     plan_re = re.compile(
-        r"(?:\b(floor\s+plan|ground\s+floor|first\s+floor|typical\s+floor|foundation\s+plan|framing\s+plan|layout\s+plan|distribution\s+plan|working\s+drawing)\b"
-        r"|(?:ال)?مسقط\s+(?:ال)?[أا]فقي|بلان|لوح[ةه]\s+(?:ال)?[أا]ساسات|^(?:ال)?[أا]ساسات$|تسليح\s+(?:ال)?دور)",
+        r"(?:\b((?:floor|building|roof|site|level|ceiling|architectural|structural|demolition|enlarged|foundation|framing|layout|distribution|"
+        r"hvac|mep|mechanical|electrical|plumbing|lighting|piping|drainage|fire(?:\s+protection)?|sprinkler)\s+plans?|"
+        r"ground\s+floor|first\s+floor|typical\s+floor|working\s+drawing|grundriss|plantegning|pianta)\b"
+        r"|(?:ال)?مسقط\s+(?:ال)?[أا]فقي|بلان|لوح[ةه]\s+(?:ال)?[أا]ساسات|^(?:ال)?[أا]ساسات$|تسليح\s+(?:ال)?دور|mặt\s+bằng)",
         re.IGNORECASE | re.MULTILINE,
     )
     sched_re = re.compile(
-        r"(?:\b(schedule\s+of|door\s+schedule|window\s+schedule|finish\s+schedule)\b"
+        r"(?:\b(schedule\s+of|door\s+schedule|window\s+schedule|finish\s+schedule|column\s+schedule|beam\s+schedule|"
+        r"footing\s+schedule|door\s+and\s+window\s+schedule)\b"
+        r"|danh\s+mục\s+bản\s+vẽ|thống\s+kê\s+vật\s+liệu|bảng\s+khối\s+lượng|bảng\s+thống\s+kê"
         r"|(?:ج?دول)\s*(?:نماذج|القواعد|الاعمد[ةه]|الأعمد[ةه]|السملات|الكمرات|ال:مرات|الأبواب|الابواب|الشبابيك|التشطيبات))",
         re.IGNORECASE,
     )
-    det_re = re.compile(r"(?:\b(detail\s+[0-9a-z]+|typical\s+detail)\b|تفصيل[ةه]|تفاصيل)", re.IGNORECASE)
+    det_re = re.compile(
+        r"(?:\b(detail\s+[0-9a-z]+|typical\s+details?|connection\s+details?|enlarged\s+detail)\b"
+        r"|chi\s+tiết|تفصيل[ةه]|تفاصيل)",
+        re.IGNORECASE,
+    )
 
     plan_ev: list[str] = []
+    explicit_plan_ev: list[str] = []
     sec_ev: list[str] = []
     elev_ev: list[str] = []
     det_ev: list[str] = []
     sched_ev: list[str] = []
 
-    for line in texts:
+    for orig_line, line in zip(texts, cleaned_texts, strict=True):
         s = line.strip()
-        if not s or len(s) > 120:
+        orig_s = orig_line.strip()
+        if not s or len(orig_s) > 120:
             continue
         matched = False
-        if plan_re.search(s):
-            plan_ev.append(s)
+        s_for_plan = LEVEL_DATUM_MARKER_RE.sub("", s).strip()
+        if s_for_plan and plan_re.search(s_for_plan):
+            plan_ev.append(orig_s)
+            if EXPLICIT_PLAN_TITLE_RE.search(s_for_plan):
+                explicit_plan_ev.append(orig_s)
             matched = True
         if elev_re.search(s):
-            elev_ev.append(s)
+            elev_ev.append(orig_s)
             matched = True
         if sec_re.search(s):
-            sec_ev.append(s)
+            sec_ev.append(orig_s)
             matched = True
         if det_re.search(s):
-            det_ev.append(s)
+            det_ev.append(orig_s)
             matched = True
         if sched_re.search(s):
-            sched_ev.append(s)
+            sched_ev.append(orig_s)
             matched = True
         if matched:
-            evidence.append(s)
+            evidence.append(orig_s)
 
-    has_plan = bool(plan_ev or plan_re.search(joined))
+    joined_for_plan = "\n".join(LEVEL_DATUM_MARKER_RE.sub("", t) for t in cleaned_texts)
+    has_plan = bool(plan_ev or plan_re.search(joined_for_plan))
+    has_explicit_plan = bool(explicit_plan_ev or EXPLICIT_PLAN_TITLE_RE.search(joined_for_plan))
     has_elev = bool(elev_ev or elev_re.search(joined))
     has_sec = bool(sec_ev or sec_re.search(joined))
     has_sched = bool(sched_ev or sched_re.search(joined))
     has_det = bool(det_ev or det_re.search(joined))
 
-    if has_elev and not has_plan:
+    if has_sched and not has_plan and len(sched_ev) >= max(1, len(elev_ev) + len(sec_ev)):
+        return "SCHEDULE", (sched_ev + evidence)[:5]
+    if has_elev and (not has_plan or (not has_explicit_plan and len(elev_ev) >= 2)):
         return "ELEVATION", (elev_ev + evidence)[:5]
-    if has_sec and not has_plan:
+    if has_sec and (not has_plan or (not has_explicit_plan and len(sec_ev) >= 2)):
         return "SECTION", (sec_ev + evidence)[:5]
     if has_plan:
         return "PLAN", (plan_ev + evidence)[:5]
@@ -681,20 +736,76 @@ def reconstruct_cad_schedules(
     return schedules
 
 
-def extract_grid_axes(items: list[ExtractedGeomItem], texts: list[DecodedTextEntity], extents_bbox: list[float]) -> GridAxisSystem:
-    """Detects structural grid axes (vertical X-axes labeled A,B,C or 1,2,3 and horizontal Y-axes)."""
-    total_w = max(1e-6, extents_bbox[2] - extents_bbox[0])
-    total_h = max(1e-6, extents_bbox[3] - extents_bbox[1])
+def _grid_token_family_and_ord(raw_lbl: str) -> tuple[str, int] | None:
+    """Classifies a compact multilingual grid axis label into (script_family, ordinal) with zero stopwords."""
+    lbl = normalize_arabic_indic_digits(raw_lbl).strip()
+    if not lbl or len(lbl) > 4:
+        return None
+    if re.match(r"^\d{1,2}$", lbl):
+        return ("NUM", int(lbl))
+    if re.match(r"^[A-Z]$", lbl):
+        return ("LAT1", ord(lbl) - ord("A"))
+    if re.match(r"^[A-Z]\d$", lbl):
+        return (f"LAT1N_{lbl[0]}", int(lbl[1]))
+    if re.match(r"^\d{1,2}[A-Z]$", lbl):
+        return ("NUM", int(lbl[:-1]))
+    if re.match(r"^[A-Z]{2}$", lbl):
+        return (f"LAT2_{lbl[0]}", ord(lbl[1]) - ord("A"))
+    if re.match(r"^[\u0621-\u064A]$", lbl):
+        return ("AR1", ord(lbl))
+    if re.match(r"^[\u0410-\u042F\u0401]$", lbl):
+        return ("CYR1", ord(lbl))
+    return None
 
-    grid_texts = [
-        t for t in texts
-        if t.is_readable and GRID_LABEL_RE.match(t.text.strip())
-    ]
+
+def extract_grid_axes(items: list[ExtractedGeomItem], texts: list[DecodedTextEntity], extents_bbox: list[float]) -> GridAxisSystem:
+    """Detects structural grid axes via TRIZ Collective Lattice Proof (bubbles + collinear ordinal families).
+
+    Eliminates false positives on 'SF', 'DN', 'UP', 'WC', and sheet-border zone letters ('A-F', '1-8') with zero stopwords.
+    """
+    ex0, ey0, ex1, ey1 = extents_bbox[0], extents_bbox[1], extents_bbox[2], extents_bbox[3]
+    total_w = max(1e-6, ex1 - ex0)
+    total_h = max(1e-6, ey1 - ey0)
+
+    # Exclude sheet-border margin zone strip (outer 3.2% of page extents) where ANSI/ISO zone letters A-F / 1-8 live
+    margin_x = total_w * 0.032
+    margin_y = total_h * 0.032
+
+    grid_texts: list[tuple[DecodedTextEntity, str, int]] = []
+    for t in texts:
+        if not t.is_readable:
+            continue
+        if (t.x < ex0 + margin_x or t.x > ex1 - margin_x) or (t.y < ey0 + margin_y or t.y > ey1 - margin_y):
+            continue
+        fo = _grid_token_family_and_ord(t.text)
+        if fo is not None:
+            grid_texts.append((t, fo[0], fo[1]))
     if len(grid_texts) < 2:
         return GridAxisSystem()
 
-    vert_axes: dict[str, float] = {}
-    horiz_axes: dict[str, float] = {}
+    med_h = sorted(max(t.height, 1e-3) for t, _, _ in grid_texts)[len(grid_texts) // 2]
+
+    # Pre-index small circular/compact grid bubbles (compactness 4*pi*A/P^2 >= 0.60)
+    bubble_polys: list[Polygon] = []
+    for it in items:
+        if it.geom_kind == "closed_poly" and isinstance(it.geom, Polygon) and it.raw_area > 1e-6:
+            bx0, by0, bx1, by1 = it.geom.bounds
+            bw, bh = bx1 - bx0, by1 - by0
+            if 0.65 <= (bw / max(bh, 1e-6)) <= 1.55 and (med_h * 1.1) <= max(bw, bh) <= max(med_h * 6.5, total_w * 0.04):
+                per = max(float(it.geom.length), 1e-6)
+                if (4.0 * math.pi * float(it.geom.area)) / (per * per) >= 0.60:
+                    bubble_polys.append(it.geom)
+    bubble_tree = STRtree(bubble_polys) if bubble_polys else None
+
+    def _has_bubble(gt: DecodedTextEntity) -> bool:
+        if bubble_tree is None:
+            return False
+        pt = Point(gt.x, gt.y)
+        return any(bubble_polys[int(bi)].contains(pt) for bi in bubble_tree.query(pt))
+
+    # Collect raw vertical and horizontal axis candidates: (label, axis_coord, baseline_coord, family, ordinal, has_bubble, dist_score)
+    v_cands: list[tuple[str, float, float, str, int, bool, float]] = []
+    h_cands: list[tuple[str, float, float, str, int, bool, float]] = []
 
     for it in items:
         if it.geom is None or it.geom.geom_type != "LineString":
@@ -706,32 +817,88 @@ def extract_grid_axes(items: list[ExtractedGeomItem], texts: list[DecodedTextEnt
         dx, dy = abs(x2 - x1), abs(y2 - y1)
         is_grid_layer = any(k in it.layer.lower() for k in ("grid", "axis", "axes", "محاور", "محور"))
 
-        # Long vertical axis line
-        if dx <= max(1e-3, dy * 0.01) and (dy >= 0.35 * total_h or (is_grid_layer and dy >= 0.15 * total_h)):
+        if dx <= max(1e-3, dy * 0.01) and (dy >= 0.30 * total_h or (is_grid_layer and dy >= 0.14 * total_h)):
             x_mid = (x1 + x2) * 0.5
-            # Find nearest short grid label near either endpoint
-            best_lbl = None
-            best_d = max(total_h * 0.08, 1e-3)
-            for gt in grid_texts:
+            max_end_d = max(med_h * 4.5, total_h * 0.045)
+            max_trans = max(med_h * 1.8, total_w * 0.016)
+            best_hit: tuple[float, str, float, str, int, bool] | None = None
+            for gt, fam, ord_k in grid_texts:
+                if abs(gt.x - x_mid) > max_trans:
+                    continue
                 d_end = min(math.hypot(gt.x - x1, gt.y - y1), math.hypot(gt.x - x2, gt.y - y2))
-                if d_end <= best_d and abs(gt.x - x_mid) <= best_d * 0.6:
-                    best_d = d_end
-                    best_lbl = gt.text.strip()
-            if best_lbl:
-                vert_axes[best_lbl] = round(x_mid, 4)
+                if d_end <= max_end_d and (best_hit is None or d_end < best_hit[0]):
+                    best_hit = (d_end, gt.text.strip(), gt.y, fam, ord_k, _has_bubble(gt))
+            if best_hit is not None:
+                v_cands.append((best_hit[1], round(x_mid, 4), best_hit[2], best_hit[3], best_hit[4], best_hit[5], best_hit[0]))
 
-        # Long horizontal axis line
-        elif dy <= max(1e-3, dx * 0.01) and (dx >= 0.35 * total_w or (is_grid_layer and dx >= 0.15 * total_w)):
+        elif dy <= max(1e-3, dx * 0.01) and (dx >= 0.30 * total_w or (is_grid_layer and dx >= 0.14 * total_w)):
             y_mid = (y1 + y2) * 0.5
-            best_lbl = None
-            best_d = max(total_w * 0.08, 1e-3)
-            for gt in grid_texts:
+            max_end_d = max(med_h * 4.5, total_w * 0.045)
+            max_trans = max(med_h * 1.8, total_h * 0.016)
+            best_hit = None
+            for gt, fam, ord_k in grid_texts:
+                if abs(gt.y - y_mid) > max_trans:
+                    continue
                 d_end = min(math.hypot(gt.x - x1, gt.y - y1), math.hypot(gt.x - x2, gt.y - y2))
-                if d_end <= best_d and abs(gt.y - y_mid) <= best_d * 0.6:
-                    best_d = d_end
-                    best_lbl = gt.text.strip()
-            if best_lbl:
-                horiz_axes[best_lbl] = round(y_mid, 4)
+                if d_end <= max_end_d and (best_hit is None or d_end < best_hit[0]):
+                    best_hit = (d_end, gt.text.strip(), gt.x, fam, ord_k, _has_bubble(gt))
+            if best_hit is not None:
+                h_cands.append((best_hit[1], round(y_mid, 4), best_hit[2], best_hit[3], best_hit[4], best_hit[5], best_hit[0]))
+
+    def _filter_collective_lattice(
+        cands: list[tuple[str, float, float, str, int, bool, float]],
+        span_perp: float,
+    ) -> dict[str, float]:
+        if not cands:
+            return {}
+        # Deduplicate by label keeping best (has_bubble desc, dist asc)
+        by_lbl: dict[str, tuple[str, float, float, str, int, bool, float]] = {}
+        for c_item in cands:
+            prev = by_lbl.get(c_item[0])
+            if prev is None or (c_item[5] and not prev[5]) or (c_item[5] == prev[5] and c_item[6] < prev[6]):
+                by_lbl[c_item[0]] = c_item
+        uniq = list(by_lbl.values())
+
+        # Group by shared script family + collinear baseline band
+        base_tol = max(med_h * 3.0, span_perp * 0.035)
+        accepted: dict[str, float] = {}
+        by_fam: dict[str, list[tuple[str, float, float, str, int, bool, float]]] = defaultdict(list)
+        for u in uniq:
+            by_fam[u[3]].append(u)
+
+        for fam, grp in by_fam.items():
+            # Single-axis candidate accepted ONLY if physically enclosed in a grid bubble
+            if len(grp) == 1:
+                if grp[0][5]:
+                    accepted[grp[0][0]] = grp[0][1]
+                continue
+            # Cluster by collinear baseline coordinate
+            grp.sort(key=lambda u: u[2])
+            clusters: list[list[tuple[str, float, float, str, int, bool, float]]] = [[grp[0]]]
+            for u in grp[1:]:
+                if abs(u[2] - clusters[-1][0][2]) <= base_tol:
+                    clusters[-1].append(u)
+                else:
+                    clusters.append([u])
+            for cl in clusters:
+                if len(cl) == 1:
+                    if cl[0][5]:
+                        accepted[cl[0][0]] = cl[0][1]
+                    continue
+                cl.sort(key=lambda u: u[1])
+                ords = [u[4] for u in cl]
+                all_bubbled = all(u[5] for u in cl)
+                # For 2-letter Latin tokens (e.g. SF, DN vs AA, AB), require bubble OR monotonic step <= 2
+                steps = [ords[k + 1] - ords[k] for k in range(len(ords) - 1)]
+                inc_ok = all(1 <= st <= 4 for st in steps)
+                dec_ok = all(-4 <= st <= -1 for st in steps)
+                if all_bubbled or inc_ok or dec_ok or (not fam.startswith("LAT2_") and len(cl) >= 3 and sum(1 for st in steps if abs(st) <= 4) >= len(steps) - 1):
+                    for u in cl:
+                        accepted[u[0]] = u[1]
+        return accepted
+
+    vert_axes = _filter_collective_lattice(v_cands, total_h)
+    horiz_axes = _filter_collective_lattice(h_cands, total_w)
 
     v_list = [{"label": k, "x": v} for k, v in sorted(vert_axes.items(), key=lambda kv: kv[1])]
     h_list = [{"label": k, "y": v} for k, v in sorted(horiz_axes.items(), key=lambda kv: kv[1])]
@@ -744,6 +911,16 @@ def locate_on_grid(grid: GridAxisSystem, bbox: list[float]) -> str:
         return ""
     cx = (bbox[0] + bbox[2]) * 0.5
     cy = (bbox[1] + bbox[3]) * 0.5
+
+    # On multi-page PDFs, axes may carry optional page_x_range=[x0, x1] so distant pages never bleed into grid_ref!
+    v_axes = [
+        a for a in grid.vertical_axes
+        if "page_x_range" not in a or (float(a["page_x_range"][0]) - 5.0 <= cx <= float(a["page_x_range"][1]) + 5.0)
+    ]
+    h_axes = [
+        a for a in grid.horizontal_axes
+        if "page_x_range" not in a or (float(a["page_x_range"][0]) - 5.0 <= cx <= float(a["page_x_range"][1]) + 5.0)
+    ]
 
     def _span(axes: list[dict[str, Any]], key: str, val: float) -> str:
         if not axes:
@@ -766,16 +943,28 @@ def locate_on_grid(grid: GridAxisSystem, bbox: list[float]) -> str:
                 return f"{labels[i]}-{labels[i+1]}"
         return ""
 
-    vx = _span(grid.vertical_axes, "x", cx)
-    hy = _span(grid.horizontal_axes, "y", cy)
+    vx = _span(v_axes, "x", cx)
+    hy = _span(h_axes, "y", cy)
     if vx and hy:
         return f"{vx} / {hy}"
     return vx or hy
 
 
-def extract_rooms(items: list[ExtractedGeomItem], texts: list[DecodedTextEntity], extents_bbox: list[float]) -> list[RoomZoneItem]:
+BORDER_ROOM_LAYER_RE = re.compile(
+    r"(?:ttlb|title|border|frame|banda|plankopf|bildrahmen|detail|detl|sched|viewport)",
+    re.IGNORECASE,
+)
+
+
+def extract_rooms(
+    items: list[ExtractedGeomItem],
+    texts: list[DecodedTextEntity],
+    extents_bbox: list[float],
+    max_single_page_area: float | None = None,
+) -> list[RoomZoneItem]:
     """Associates room/space labels with enclosing closed polygons for spatial containment tagging."""
     canvas_area = max(1e-6, (extents_bbox[2] - extents_bbox[0]) * (extents_bbox[3] - extents_bbox[1]))
+    ref_area = min(canvas_area, max_single_page_area) if (max_single_page_area and max_single_page_area > 1e-6) else canvas_area
     room_texts = [
         t
         for t in texts
@@ -796,23 +985,29 @@ def extract_rooms(items: list[ExtractedGeomItem], texts: list[DecodedTextEntity]
         it for it in items
         if it.geom_kind == "closed_poly"
         and isinstance(it.geom, Polygon)
-        and 1e-4 * canvas_area <= it.raw_area <= 0.45 * canvas_area
+        and not BORDER_ROOM_LAYER_RE.search(it.layer or "")
+        and 1e-4 * ref_area <= it.raw_area <= 0.45 * ref_area
     ]
     cand_polys.sort(key=lambda p: p.raw_area)  # Smallest enclosing room polygon wins
+    poly_tree = STRtree([cp.geom for cp in cand_polys]) if cand_polys else None
 
     rooms: list[RoomZoneItem] = []
-    used_handles: set[str] = set()
+    used_poly_idxs: set[int] = set()
     for idx, rt in enumerate(room_texts, start=1):
+        if poly_tree is None:
+            break
         pt = Point(rt.x, rt.y)
-        matched: ExtractedGeomItem | None = None
-        for cp in cand_polys:
-            if cp.root_handle in used_handles:
+        matched_i: int | None = None
+        cand_hits = sorted(int(ci) for ci in poly_tree.query(pt))
+        for ci in cand_hits:
+            if ci in used_poly_idxs:
                 continue
-            if cp.geom.contains(pt):
-                matched = cp
+            if cand_polys[ci].geom.contains(pt):
+                matched_i = ci
                 break
-        if matched is not None:
-            used_handles.add(matched.root_handle)
+        if matched_i is not None:
+            used_poly_idxs.add(matched_i)
+            matched = cand_polys[matched_i]
             c = matched.geom.centroid
             rooms.append(
                 RoomZoneItem(

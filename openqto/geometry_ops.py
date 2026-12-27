@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import Any
 
 import ezdxf
 from ezdxf import path as ezpath
@@ -578,6 +579,7 @@ class PairedWallResult:
     unpaired_segments_length: float
     detected_thicknesses: list[float]
     pair_ratio: float
+    paired_geoms: list[LineString] = field(default_factory=list)
 
 
 def compute_paired_wall_centerlines(
@@ -672,13 +674,374 @@ def compute_paired_wall_centerlines(
                 continue
             unpaired_run += rem
 
+    paired_geoms = [segments[idx] for idx, slen in enumerate(seg_lengths) if consumed[idx] > 1e-5 and slen > 1e-6]
+
     return PairedWallResult(
         centerline_length=centerline_acc + unpaired_run,
         paired_segments_length=centerline_acc,
         unpaired_segments_length=unpaired_run,
         detected_thicknesses=sorted({round(t, 3) for t in thicknesses})[:8],
         pair_ratio=round(min(1.0, paired_both_faces / total_raw_len), 4),
+        paired_geoms=paired_geoms,
     )
+
+
+def isoperimetric_ribbon_ratio(poly: Polygon) -> float:
+    """Scale-invariant ribbon discriminant rho_iso = 16*A / P^2 (Circle=1.273, Square=1.0, Wall ribbon<=0.82)."""
+    if poly is None or poly.is_empty:
+        return 0.0
+    perim = float(poly.length)
+    area = float(poly.area)
+    if perim <= 1e-9 or area <= 1e-12:
+        return 0.0
+    return (16.0 * area) / (perim * perim)
+
+
+def assemble_compound_polygon(rings: list[Polygon], *, even_odd: bool = False) -> list[Polygon]:
+    """Resolves multi-subpath filled shapes (outer shells + interior cutouts/holes) into valid Polygons.
+
+    Prevents stairwell/shaft/hollow-wall cutouts from being added as positive area (+2*A_hole bug).
+    """
+    valid: list[Polygon] = []
+    for p in rings:
+        if p is None or p.is_empty:
+            continue
+        if not p.is_valid:
+            p = p.buffer(0)
+        if p.geom_type == "Polygon" and p.area > 1e-9:
+            valid.append(p)
+        elif p.geom_type == "MultiPolygon":
+            valid.extend(sub for sub in p.geoms if sub.area > 1e-9)
+    if not valid:
+        return []
+    if len(valid) == 1:
+        return valid
+
+    valid.sort(key=lambda p: p.area, reverse=True)
+    if even_odd:
+        acc: Any = valid[0]
+        for nxt in valid[1:]:
+            try:
+                acc = acc.symmetric_difference(nxt)
+            except Exception:
+                continue
+        if acc is None or acc.is_empty:
+            return []
+        if acc.geom_type == "Polygon":
+            return [acc] if acc.area > 1e-9 else []
+        if acc.geom_type == "MultiPolygon":
+            return [sub for sub in acc.geoms if sub.area > 1e-9]
+        if acc.geom_type == "GeometryCollection":
+            return [sub for sub in acc.geoms if sub.geom_type == "Polygon" and sub.area > 1e-9]
+        return []
+
+    # Non-zero / containment-parity hole subtraction (outer rings minus contained inner cutouts, supporting islands)
+    depths: list[int] = [0] * len(valid)
+    for i in range(len(valid)):
+        pt = valid[i].representative_point()
+        d = 0
+        for j in range(i):
+            if valid[j].area > valid[i].area * 1.01 and valid[j].contains(pt):
+                d += 1
+        depths[i] = d
+
+    acc_nz: Any = None
+    for i, poly in enumerate(valid):
+        try:
+            if depths[i] % 2 == 0:
+                acc_nz = poly if acc_nz is None else acc_nz.union(poly)
+            elif acc_nz is not None:
+                acc_nz = acc_nz.difference(poly)
+        except Exception:
+            continue
+    if acc_nz is None or acc_nz.is_empty:
+        return []
+    if acc_nz.geom_type == "Polygon":
+        return [acc_nz] if acc_nz.area > 1e-9 else []
+    if acc_nz.geom_type == "MultiPolygon":
+        return [sub for sub in acc_nz.geoms if sub.area > 1e-9]
+    if acc_nz.geom_type == "GeometryCollection":
+        return [sub for sub in acc_nz.geoms if sub.geom_type == "Polygon" and sub.area > 1e-9]
+    return []
+
+
+def decompose_overlapping_polygons(
+    items: list[ExtractedGeomItem],
+    *,
+    precedence: str = "compact_first",
+) -> list[tuple[ExtractedGeomItem, Any, Any | None, float, list[str]]]:
+    """Conservation-of-area decomposition for overlapping closed polygons (e.g. beam-column intersections).
+
+    Preserves 1 auditable row per polygon while ensuring sum(net_area) == Area(Union(all_polygons)) exactly.
+    Returns list of (item, net_geom, deducted_geom_or_None, deducted_area_raw, peer_handles) in original order.
+    """
+    n = len(items)
+    if n == 0:
+        return []
+
+    clean_polys: list[Any] = []
+    for it in items:
+        g = it.geom
+        if g is None or g.is_empty:
+            clean_polys.append(None)
+            continue
+        if not g.is_valid:
+            try:
+                g = g.buffer(0)
+            except Exception:
+                pass
+        clean_polys.append(g if (g is not None and not g.is_empty and g.area > 1e-9) else None)
+
+    valid_idxs = [i for i, g in enumerate(clean_polys) if g is not None]
+    if len(valid_idxs) <= 1:
+        return [(it, clean_polys[i] or it.geom, None, 0.0, []) for i, it in enumerate(items)]
+
+    # Build connected components of strictly overlapping polygons via STRtree
+    tree = STRtree([clean_polys[i] for i in valid_idxs])
+    parent = {i: i for i in valid_idxs}
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _union_id(a: int, b: int) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for _pos_i, orig_i in enumerate(valid_idxs):
+        pi = clean_polys[orig_i]
+        for cand_pos in tree.query(pi):
+            orig_j = valid_idxs[int(cand_pos)]
+            if orig_j <= orig_i:
+                continue
+            pj = clean_polys[orig_j]
+            try:
+                inter = pi.intersection(pj)
+                if not inter.is_empty and inter.area > 1e-6 * min(pi.area, pj.area):
+                    _union_id(orig_i, orig_j)
+            except Exception:
+                continue
+
+    comps: dict[int, list[int]] = defaultdict(list)
+    for orig_i in valid_idxs:
+        comps[_find(orig_i)].append(orig_i)
+
+    results: dict[int, tuple[ExtractedGeomItem, Any, Any | None, float, list[str]]] = {}
+    for i, it in enumerate(items):
+        if clean_polys[i] is None:
+            results[i] = (it, it.geom, None, 0.0, [])
+
+    for comp in comps.values():
+        if len(comp) == 1:
+            idx = comp[0]
+            results[idx] = (items[idx], clean_polys[idx], None, 0.0, [])
+            continue
+
+        # MOM structural precedence: compact elements (columns rho_iso >= 0.70) first, beams/slabs second
+        def _sort_key(idx: int) -> tuple[Any, ...]:
+            pg = clean_polys[idx]
+            if precedence == "largest_first":
+                return (-pg.area, items[idx].root_handle)
+            if precedence == "smallest_first":
+                return (pg.area, items[idx].root_handle)
+            rho = isoperimetric_ribbon_ratio(pg) if pg.geom_type == "Polygon" else 0.0
+            return (0 if rho >= 0.70 else 1, pg.area, items[idx].root_handle)
+
+        ordered = sorted(comp, key=_sort_key)
+        claimed: Any = None
+        claimed_entries: list[tuple[Any, str]] = []
+        for idx in ordered:
+            pg = clean_polys[idx]
+            if claimed is None:
+                results[idx] = (items[idx], pg, None, 0.0, [])
+                claimed = pg
+                claimed_entries.append((pg, items[idx].root_handle))
+                continue
+            try:
+                ded_geom = pg.intersection(claimed)
+                ded_area = float(ded_geom.area) if (ded_geom is not None and not ded_geom.is_empty) else 0.0
+                if ded_area > 1e-7:
+                    net_geom = pg.difference(claimed)
+                    peers = [
+                        h for prev_g, h in claimed_entries
+                        if prev_g.intersects(pg) and prev_g.intersection(pg).area > 1e-7
+                    ][:4]
+                    results[idx] = (items[idx], net_geom, ded_geom, ded_area, peers)
+                else:
+                    results[idx] = (items[idx], pg, None, 0.0, [])
+                claimed = claimed.union(pg)
+                claimed_entries.append((pg, items[idx].root_handle))
+            except Exception:
+                results[idx] = (items[idx], pg, None, 0.0, [])
+
+    return [results[i] for i in range(n)]
+
+
+def compute_paired_wall_centerlines_from_items(
+    items: list[ExtractedGeomItem],
+    min_thickness_raw: float,
+    max_thickness_raw: float,
+    *,
+    collinear_tol: float = 1e-3,
+    dedup_overlaps: bool = True,
+) -> tuple[PairedWallResult, OverlapAnalysis, list[LineString]]:
+    """Topology-preserving wall pairing that excludes compact columns & nested diffusers while pairing curved walls.
+
+    Applies TRIZ Isoperimetric Ribbon Discriminant (rho_iso = 16*A/P^2 >= 0.85 => compact closed loop, not a wall),
+    concentric compact nesting exclusion (MEP square diffusers), and smooth curved-arc concentric pairing.
+    """
+    if not items:
+        empty_ov = OverlapAnalysis(0.0, 0.0, 0.0, [], [])
+        return PairedWallResult(0.0, 0.0, 0.0, [], 0.0, []), empty_ov, []
+
+    # Step 1: Identify compact closed loops (circular porch columns, square columns, MEP diffuser boxes)
+    compact_polys: list[tuple[int, Polygon, float]] = []
+    compact_ids: set[int] = set()
+    for idx, it in enumerate(items):
+        if it.geom is None or it.geom.is_empty:
+            continue
+        poly_cand: Polygon | None = None
+        if isinstance(it.geom, Polygon):
+            poly_cand = it.geom
+        elif isinstance(it.geom, LineString) and len(it.geom.coords) >= 4:
+            c0, c1 = it.geom.coords[0], it.geom.coords[-1]
+            if math.hypot(c1[0] - c0[0], c1[1] - c0[1]) <= max(collinear_tol * 5.0, min_thickness_raw * 0.25):
+                try:
+                    p_try = Polygon(it.geom.coords)
+                    if not p_try.is_valid:
+                        p_try = p_try.buffer(0)
+                    if isinstance(p_try, Polygon) and p_try.area > 1e-9:
+                        poly_cand = p_try
+                except Exception:
+                    poly_cand = None
+        if poly_cand is not None and poly_cand.area > 1e-9:
+            rho = isoperimetric_ribbon_ratio(poly_cand)
+            bx0, by0, bx1, by1 = poly_cand.bounds
+            max_span = max(bx1 - bx0, by1 - by0)
+            # Compact closed shape (circle rho=1.27, square rho=1.0, 1.5:1 column rho=0.96) sized like a column/fixture
+            if rho >= 0.85 and max_span <= max_thickness_raw * 3.0:
+                compact_ids.add(idx)
+                compact_polys.append((idx, poly_cand, max_span))
+
+    # Concentric compact nesting guard: also exclude slightly larger outer frames wrapping a compact inner loop
+    # (e.g., nested square MEP diffusers where concentric nest depth >= 2 with isolated fixture gap ratio > 0.12)
+    if len(compact_polys) >= 2:
+        c_tree = STRtree([p for _, p, _ in compact_polys])
+        for pos_a, (idx_a, pa, span_a) in enumerate(compact_polys):
+            ca = pa.centroid
+            for pos_b in c_tree.query(pa):
+                pos_bi = int(pos_b)
+                if pos_bi == pos_a:
+                    continue
+                idx_b, pb, span_b = compact_polys[pos_bi]
+                if (
+                    pb.area > pa.area * 1.05
+                    and pb.contains(ca)
+                    and pa.centroid.distance(pb.centroid) <= 0.15 * math.sqrt(pb.area)
+                ):
+                        t_gap = 0.5 * (span_b - span_a)
+                        if t_gap / max(math.sqrt(pb.area), 1e-6) > 0.12:
+                            compact_ids.add(idx_a)
+                            compact_ids.add(idx_b)
+
+    # Separate smooth curved multi-vertex open wall arcs from straight/linear wall candidates
+    straight_items: list[ExtractedGeomItem] = []
+    curved_chains: list[LineString] = []
+    for idx, it in enumerate(items):
+        if idx in compact_ids or it.geom is None or it.geom.is_empty:
+            continue
+        if isinstance(it.geom, LineString) and len(it.geom.coords) >= 5:
+            coords = list(it.geom.coords)
+            # Check if smooth curved arc (consecutive turning angles between 1 deg and 25 deg)
+            turns: list[float] = []
+            sharp = False
+            for k in range(1, len(coords) - 1):
+                v1x, v1y = coords[k][0] - coords[k - 1][0], coords[k][1] - coords[k - 1][1]
+                v2x, v2y = coords[k + 1][0] - coords[k][0], coords[k + 1][1] - coords[k][1]
+                l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+                if l1 > 1e-6 and l2 > 1e-6:
+                    cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+                    ang = math.degrees(math.acos(cos_a))
+                    if ang > 28.0:
+                        sharp = True
+                        break
+                    turns.append(ang)
+            if not sharp and turns and sum(turns) >= 15.0:
+                curved_chains.append(it.geom)
+                continue
+        straight_items.append(it)
+
+    ov = analyze_and_deduplicate_lines(straight_items, collinear_tol=collinear_tol)
+    base_segs = ov.merged_segments if dedup_overlaps else [
+        LineString(it.geom.coords) for it in straight_items if isinstance(it.geom, LineString)
+    ]
+    pw_straight = compute_paired_wall_centerlines(
+        base_segs,
+        min_thickness_raw=min_thickness_raw,
+        max_thickness_raw=max_thickness_raw,
+    )
+
+    # Step 2: Pair concentric curved wall chains via normal-distance & length-ratio coherence
+    curved_paired_len = 0.0
+    curved_unpaired_len = 0.0
+    curved_thks: list[float] = []
+    curved_paired_geoms: list[LineString] = []
+    if curved_chains:
+        used_c: set[int] = set()
+        c_tree = STRtree(curved_chains)
+        for i, ci in enumerate(curved_chains):
+            if i in used_c or ci.length <= min_thickness_raw:
+                continue
+            mid_i = ci.interpolate(0.5, normalized=True)
+            best_j = -1
+            best_d = 1e18
+            for cand_j in c_tree.query(ci.buffer(max_thickness_raw * 1.15)):
+                j = int(cand_j)
+                if j <= i or j in used_c:
+                    continue
+                cj = curved_chains[j]
+                if cj.length <= min_thickness_raw:
+                    continue
+                # Sample 5 points along ci and measure distance to cj (constant offset = concentric curved wall!)
+                dists = [ci.interpolate(f, normalized=True).distance(cj) for f in (0.15, 0.32, 0.5, 0.68, 0.85)]
+                med_d = sorted(dists)[2]
+                if min_thickness_raw <= med_d <= max_thickness_raw:
+                    spread = (max(dists) - min(dists)) / max(med_d, 1e-6)
+                    if spread <= 0.18 and mid_i.distance(cj) <= max_thickness_raw * 1.1 and med_d < best_d:
+                        best_d = med_d
+                        best_j = j
+            if best_j != -1:
+                cj = curved_chains[best_j]
+                used_c.add(i)
+                used_c.add(best_j)
+                # Analytically exact curved centerline length: 0.5 * (L_inner + L_outer) = R_mid * delta_phi
+                curved_paired_len += 0.5 * (ci.length + cj.length)
+                curved_thks.append(round(best_d, 3))
+                curved_paired_geoms.extend([ci, cj])
+        for i, ci in enumerate(curved_chains):
+            if i not in used_c:
+                curved_unpaired_len += ci.length
+
+    total_paired = pw_straight.paired_segments_length + curved_paired_len
+    total_unpaired = pw_straight.unpaired_segments_length + curved_unpaired_len
+    total_raw_faces = sum(s.length for s in base_segs) + sum(c.length for c in curved_chains)
+    paired_faces_sum = (pw_straight.paired_segments_length * 2.0) + (curved_paired_len * 2.0)
+    combined_ratio = round(min(1.0, paired_faces_sum / max(total_raw_faces, 1e-9)), 4) if total_raw_faces > 1e-9 else 0.0
+    combined_thks = sorted(set(pw_straight.detected_thicknesses + curved_thks))[:8]
+    combined_paired_geoms = list(pw_straight.paired_geoms) + curved_paired_geoms
+
+    combined_pw = PairedWallResult(
+        centerline_length=total_paired + total_unpaired,
+        paired_segments_length=total_paired,
+        unpaired_segments_length=total_unpaired,
+        detected_thicknesses=combined_thks,
+        pair_ratio=combined_ratio,
+        paired_geoms=combined_paired_geoms,
+    )
+    return combined_pw, ov, base_segs + curved_chains
 
 
 def detect_hatch_boundary_duplicates(

@@ -165,6 +165,9 @@ def render_pdf_page_rgb(
                 best_img = pil.convert("RGB")
                 best_area = pil.width * pil.height
         if best_img is not None:
+            rot = int(page.get("/Rotate", 0) or 0) % 360
+            if rot:
+                best_img = best_img.rotate(-rot, expand=True)
             return np.asarray(best_img, dtype=np.uint8)
     except Exception:
         pass
@@ -305,7 +308,7 @@ def deskew_rgb_image(rgb: np.ndarray, skew_deg: float) -> np.ndarray:
     if abs(skew_deg) < 0.25:
         return rgb
     h, w = rgb.shape[:2]
-    bg_val = tuple(int(v) for v in np.median(rgb.reshape(-1, 3), axis=0))
+    bg_val = tuple(int(v) for v in np.median(rgb[::8, ::8].reshape(-1, 3), axis=0))
     if HAS_OPENCV and _cv2 is not None:
         mat = _cv2.getRotationMatrix2D((w * 0.5, h * 0.5), skew_deg, 1.0)
         return _cv2.warpAffine(
@@ -321,7 +324,7 @@ def _preprocess_blueprint_image(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray
     Returns (deskewed_rgb, binary_ink_255, skew_deg_applied, is_cyanotype, had_stamp, sharpness_laplacian).
     """
     h, w = rgb.shape[:2]
-    med_rgb = np.median(rgb.reshape(-1, 3), axis=0)
+    med_rgb = np.median(rgb[::8, ::8].reshape(-1, 3), axis=0)
     is_cyanotype = bool(med_rgb[2] > med_rgb[0] + 25.0 and med_rgb.mean() < 165.0)
     had_stamp = False
 
@@ -332,15 +335,14 @@ def _preprocess_blueprint_image(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray
         gray = np.clip((gray - np.percentile(gray, 2)) * (255.0 / max(1.0, np.percentile(gray, 98) - np.percentile(gray, 2))), 0, 255).astype(np.uint8)
         work_rgb = np.stack([gray, gray, gray], axis=2)
     elif HAS_OPENCV and _cv2 is not None:
-        # Suppress translucent colored review stamps (red/magenta/green) over paper while preserving dark CAD wall ink!
+        # Suppress vivid & translucent colored review stamps (red/magenta/green) over paper while preserving dark CAD ink!
+        # Use HSV Value (val >= 145 & sat > 75) so vivid stamps like RGB(220, 60, 60) are erased to paper, NOT black walls!
         hsv = _cv2.cvtColor(work_rgb, _cv2.COLOR_RGB2HSV)
         sat = hsv[:, :, 1]
         val = hsv[:, :, 2]
         min_ch = work_rgb.min(axis=2)
-        lum = work_rgb.mean(axis=2)
-        # Paper-overlaid stamp pixels stay bright (val>=145, min_ch>=100, lum>=130); dark CAD ink under stamp stays dark!
-        stamp_on_paper = (sat > 75) & (val >= 145) & (min_ch >= 100) & (lum >= 130)
-        stamp_on_ink = (sat > 75) & ~stamp_on_paper & ((min_ch < 115) | (lum < 140))
+        stamp_on_paper = (sat > 75) & (val >= 145)
+        stamp_on_ink = (sat > 75) & (val < 135)
         stamp_frac = float(stamp_on_paper.mean())
         if 0.002 <= stamp_frac <= 0.25:
             had_stamp = True
@@ -1011,7 +1013,7 @@ def analyze_pdf_page_raster_and_hybrid(
     )
 
     if page_mode == "TRUE_VECTOR":
-        # On dense (>120k ops) outlined-text AutoCAD sheets with zero PDF text objects, run fast low-DPI title-block strip OCR
+        # 1) Dense (>120k ops) outlined-text AutoCAD sheets with zero PDF text objects: fast title-block strip OCR
         if (
             len(vector_text_spans) == 0
             and vec_data.micro_glyph_stroke_count >= 12
@@ -1036,9 +1038,7 @@ def analyze_pdf_page_raster_and_hybrid(
                     ]
                     for crop_rect, reg_mm in strips:
                         bm = pg.render(scale=scale_tb, crop=crop_rect)
-                        strip_rgb = np.asarray(bm.to_numpy())
-                        if strip_rgb.ndim == 3 and strip_rgb.shape[2] == 4:
-                            strip_rgb = strip_rgb[:, :, :3]
+                        strip_rgb = np.asarray(bm.to_pil().convert("RGB"), dtype=np.uint8)
                         raw_tb, eng_tb = _run_ocr_raw(strip_rgb)
                         if eng_tb:
                             analysis.ocr_engine_used = eng_tb
@@ -1058,6 +1058,46 @@ def analyze_pdf_page_raster_and_hybrid(
                     doc.close()
             except Exception:
                 pass
+        # 2) Mixed TrueType titleblock + SHX outlined CAD dimensions (e.g. MEP/AutoCAD plots where titleblock
+        #    has PDF text ops but dimension strings are stroked vectors): run OCR if >= 25 micro-glyph strokes exist
+        #    and existing PDF text spans contain < 4 dimension numbers!
+        elif (
+            vec_data.micro_glyph_stroke_count >= 25
+            and vec_data.raw_path_op_count <= 60_000
+            and HAS_PYPDFIUM2
+            and _pdfium is not None
+        ):
+            from .pdf_scale import parse_dimension_string_to_m
+
+            existing_dims = sum(
+                1 for sp in vector_text_spans if sp.is_readable and parse_dimension_string_to_m(sp.text)[0] is not None
+            )
+            if existing_dims < 4:
+                try:
+                    rgb_ov = render_pdf_page_rgb(pdf_path, reader, vec_data.page_index, dpi=180)
+                    if rgb_ov is not None:
+                        raw_ov, eng_ov = _run_ocr_raw(rgb_ov)
+                        if eng_ov:
+                            analysis.ocr_engine_used = eng_ov
+                        if raw_ov:
+                            sh, sw = rgb_ov.shape[:2]
+                            cand_spans = _ocr_to_spans(
+                                raw_ov,
+                                img_w=sw,
+                                img_h=sh,
+                                region_bbox_mm=(0.0, 0.0, vec_data.paper_width_mm, vec_data.paper_height_mm),
+                                page_index_1based=vec_data.page_index,
+                                source_tag=f"ocr_outlined_shx_{eng_ov}",
+                            )
+                            # Keep ONLY OCR spans that do not duplicate an existing vector text span
+                            for csp in cand_spans:
+                                if not any(
+                                    abs(csp.cx_mm - vsp.cx_mm) <= 6.0 and abs(csp.cy_mm - vsp.cy_mm) <= 5.0
+                                    for vsp in vector_text_spans
+                                ):
+                                    analysis.ocr_spans.append(csp)
+                except Exception:
+                    pass
         return analysis
 
     if page_mode == "TEXT_OR_SPEC_NON_DRAWING":
@@ -1125,17 +1165,21 @@ def analyze_pdf_page_raster_and_hybrid(
         analysis.tolerance_pct = 100.0
         return analysis
 
-    # Quarantine Pre-Check 1: Occluded dark scanner lid / blackout region
-    is_occ, occ_ratio = _detect_occluded_border_band(rgb)
-    analysis.occluded_region = is_occ
-    analysis.occluded_area_ratio = occ_ratio
-
-    # Preprocess (cyanotype invert, colored stamp suppression, deskew, binarization)
+    # Preprocess FIRST (cyanotype invert, colored stamp suppression, deskew, binarization) so dark-navy cyanotypes
+    # are NEVER falsely quarantined as occluded dark scanner bands!
     deskewed_rgb, binary, skew_deg, is_cyan, had_stamp, sharp_var = _preprocess_blueprint_image(rgb)
     analysis.skew_deg_corrected = skew_deg
     analysis.is_cyanotype = is_cyan
     analysis.had_colored_stamp = had_stamp
     analysis.sharpness_score = sharp_var
+
+    # Quarantine Pre-Check 1: Occluded dark scanner lid / blackout region (skip on inverted cyanotypes)
+    if is_cyan:
+        is_occ, occ_ratio = False, 0.0
+    else:
+        is_occ, occ_ratio = _detect_occluded_border_band(rgb)
+    analysis.occluded_region = is_occ
+    analysis.occluded_area_ratio = occ_ratio
 
     # Quarantine Pre-Check 2: Low DPI (< 100 DPI) or heavily blurred scan
     # Compute sharpness on ink-transition regions (edges) so clean white backgrounds don't dilute Laplacian variance

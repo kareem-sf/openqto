@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,15 +38,20 @@ IMPERIAL_ENG_SCALE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Dimension strings
+# Dimension strings (full-string anchored to prevent prose captions/elevations from matching)
 DIM_IMPERIAL_RE = re.compile(
-    r"(?<![A-Za-z0-9])(\d{1,4})\s*'\s*-?\s*(\d{1,2})(?:\s+(\d{1,2})\s*/\s*(\d{1,2})|(?:\.(\d+)))?\s*\"",
+    r"^\s*(\d{1,4})\s*'\s*-?\s*(\d{1,2})(?:\s+(\d{1,2})\s*/\s*(\d{1,2})|(?:\.(\d+)))?\s*\"\s*$",
 )
 DIM_METRIC_UNIT_RE = re.compile(
-    r"(?<![A-Za-z0-9])(\d+(?:[.,]\d+)?)\s*(mm|cm|m|مم|سم|م)(?![A-Za-z0-9])",
+    r"^\s*(\d+(?:[.,]\d{1,3})?)\s*(mm|cm|m|مم|سم|م)\s*$",
     re.IGNORECASE,
 )
 DIM_BARE_NUM_RE = re.compile(r"^\s*(\d+(?:\.\d{1,3})?)\s*$")
+DIM_PROSE_REJECT_RE = re.compile(
+    r"(?:\b(?:scale|ffl|tos|ssl|bos|sfl|toc|boc|el\.?|elev|level|page|sheet|paper|papier|druck|inv|fig|table|no\.?|nr\.?)\b|"
+    r"[+±]|(?:^|\s)-\s*\d|^\s*[.,]|^\s*0\d|\d\s*[xX×]\s*\d)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -76,6 +82,7 @@ class PDFScaleCalibrationResult:
     mismatch_diagnosis: str = ""
     anisotropic_drift_pct: float = 0.0
     residual_pct: float = 0.0
+    calibration_confidence: str = "UNVERIFIED"  # HIGH, MEDIUM, LOW, UNVERIFIED, NTS
     anchors: list[ScaleAnchorEvidence] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -87,6 +94,7 @@ class PDFScaleCalibrationResult:
             "verified_scale_to_m": round(self.verified_scale_to_m, 6) if self.verified_scale_to_m else None,
             "verified_scale_den": round(self.verified_scale_den, 3) if self.verified_scale_den else None,
             "verification_method": self.verification_method,
+            "calibration_confidence": self.calibration_confidence,
             "is_nts": self.is_nts,
             "has_scale_mismatch": self.has_scale_mismatch,
             "mismatch_ratio": round(self.mismatch_ratio, 4) if self.mismatch_ratio else None,
@@ -110,6 +118,12 @@ class PDFScaleCalibrationResult:
         }
 
 
+SLOPE_OR_MIX_RATIO_RE = re.compile(
+    r"\b(?:slope|fall|grade|gradient|pitch|ramp|batter|camber|mix|mortar|concrete|ratio)\b",
+    re.IGNORECASE,
+)
+
+
 def parse_scale_expression(text: str) -> tuple[str, float | None, bool]:
     """Parses metric/imperial architectural/engineering scales or NTS from text.
 
@@ -118,6 +132,8 @@ def parse_scale_expression(text: str) -> tuple[str, float | None, bool]:
     norm = normalize_arabic_indic_digits(text or "")
     if NTS_RE.search(norm):
         return "NTS", None, True
+    if SLOPE_OR_MIX_RATIO_RE.search(norm):
+        return "", None, False
 
     m_imp = IMPERIAL_ARCH_SCALE_RE.search(norm)
     if m_imp:
@@ -155,14 +171,19 @@ def parse_scale_expression(text: str) -> tuple[str, float | None, bool]:
 
 
 def parse_dimension_string_to_m(text: str) -> tuple[float | None, str]:
-    """Parses a metric or imperial dimension annotation into meters plus unit hint ('imperial', 'metric', 'bare')."""
+    """Parses a clean metric or imperial dimension annotation into meters plus unit hint ('imperial', 'metric', 'bare')."""
     s = normalize_arabic_indic_digits((text or "").strip())
-    if not s or len(s) > 32:
+    if not s or len(s) > 22:
         return None, ""
-    if any(tok in s.lower() for tok in ("scale", "ffl", "tos", "ssl", "bos", "level", "page", "sheet")):
+    if DIM_PROSE_REJECT_RE.search(s):
+        return None, ""
+    # Strip optional surrounding parentheses like "(12.00 m)"
+    if s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    if not s or len(s.split()) > 3:
         return None, ""
 
-    m_imp = DIM_IMPERIAL_RE.search(s)
+    m_imp = DIM_IMPERIAL_RE.match(s)
     if m_imp:
         ft = float(m_imp.group(1))
         inch = float(m_imp.group(2))
@@ -174,7 +195,7 @@ def parse_dimension_string_to_m(text: str) -> tuple[float | None, str]:
         if 0.05 <= val_m <= 500.0:
             return round(val_m, 5), "imperial"
 
-    m_met = DIM_METRIC_UNIT_RE.search(s)
+    m_met = DIM_METRIC_UNIT_RE.match(s)
     if m_met:
         num = float(m_met.group(1).replace(",", "."))
         unit = m_met.group(2).lower()
@@ -267,38 +288,57 @@ def detect_vector_scale_bar(
         if bar_len_mm < 8.0:
             continue
 
-        # Look for '0' label near left end and positive numeric label near right end
-        has_zero = False
-        right_val_m: float | None = None
-        right_lbl = ""
+        # Look for '0' label (actual zero-tick X!) and closest numeric label near right end + unit tokens in bar neighborhood
+        zero_x_mm: float | None = None
+        best_zero_dist = 1e9
+        bar_has_imperial_ft = False
+        right_cands: list[tuple[float, float, str]] = []  # (dist_to_bx1, val_m, lbl)
+        for sp in spans:
+            if not sp.is_readable:
+                continue
+            if (abs(sp.cy_mm - by1) <= 10.0 or abs(sp.cy_mm - by0) <= 10.0) and (bx0 - 12.0) <= sp.cx_mm <= (bx1 + 18.0):
+                low_t = normalize_arabic_indic_digits(sp.text).strip().lower()
+                if re.search(r"\b(?:ft|feet|foot)\b|'", low_t):
+                    bar_has_imperial_ft = True
         for sp in spans:
             if not sp.is_readable:
                 continue
             if abs(sp.cy_mm - by1) <= 8.0 or abs(sp.cy_mm - by0) <= 8.0:
-                if abs(sp.cx_mm - bx0) <= 6.0 and normalize_arabic_indic_digits(sp.text).strip() in ("0", "0.0", "0m", "0 m"):
-                    has_zero = True
-                if abs(sp.cx_mm - bx1) <= 10.0:
-                    val_m, _ = parse_dimension_string_to_m(sp.text)
-                    if val_m is None:
-                        m_num = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(?:m|م)?\s*$", normalize_arabic_indic_digits(sp.text), re.IGNORECASE)
+                tok_clean = normalize_arabic_indic_digits(sp.text).strip()
+                # Allow zero-tick anywhere in left 45% of bar (supports left-extension bars like "1 0 1 2 5 m")
+                if (bx0 - 6.0) <= sp.cx_mm <= (bx0 + bar_len_mm * 0.45) and tok_clean in ("0", "0.0", "0m", "0 m", "0'", "0 ft"):
+                    d0 = abs(sp.cx_mm - bx0)
+                    if d0 < best_zero_dist:
+                        best_zero_dist = d0
+                        zero_x_mm = max(bx0, sp.cx_mm) if d0 > 2.5 else bx0
+                d_right = abs(sp.cx_mm - bx1)
+                if d_right <= 10.0:
+                    val_m, u_hint = parse_dimension_string_to_m(sp.text)
+                    if val_m is None or u_hint.startswith("bare"):
+                        m_num = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(?:m|م|ft|feet|')?\s*$", tok_clean, re.IGNORECASE)
                         if m_num:
-                            val_m = float(m_num.group(1))
+                            raw_n = float(m_num.group(1))
+                            is_ft = bar_has_imperial_ft or ("ft" in tok_clean.lower()) or ("'" in tok_clean) or ("feet" in tok_clean.lower())
+                            val_m = raw_n * FT_TO_M if is_ft else raw_n
                     if val_m is not None and 0.5 <= val_m <= 500.0:
-                        right_val_m = val_m
-                        right_lbl = sp.text.strip()
-        if has_zero and right_val_m is not None:
-            anchors.append(
-                ScaleAnchorEvidence(
-                    source="SCALE_BAR",
-                    axis="X",
-                    label=f"Scale Bar 0-{right_lbl}",
-                    real_length_m=right_val_m,
-                    paper_length_mm=bar_len_mm,
-                    implied_scale_to_m=right_val_m / bar_len_mm,
-                    p1_mm=[bx0 + x_offset_mm, (by0 + by1) * 0.5],
-                    p2_mm=[bx1 + x_offset_mm, (by0 + by1) * 0.5],
+                        right_cands.append((d_right, val_m, sp.text.strip()))
+        if zero_x_mm is not None and right_cands:
+            right_cands.sort(key=lambda t: t[0])
+            _, right_val_m, right_lbl = right_cands[0]
+            eff_bar_mm = bx1 - zero_x_mm
+            if eff_bar_mm >= 6.0:
+                anchors.append(
+                    ScaleAnchorEvidence(
+                        source="SCALE_BAR",
+                        axis="X",
+                        label=f"Scale Bar 0-{right_lbl}",
+                        real_length_m=right_val_m,
+                        paper_length_mm=eff_bar_mm,
+                        implied_scale_to_m=right_val_m / eff_bar_mm,
+                        p1_mm=[zero_x_mm + x_offset_mm, (by0 + by1) * 0.5],
+                        p2_mm=[bx1 + x_offset_mm, (by0 + by1) * 0.5],
+                    )
                 )
-            )
     return anchors
 
 
@@ -307,10 +347,48 @@ def match_dimension_anchors(
     spans: list[PDFTextSpan],
     *,
     x_offset_mm: float = 0.0,
+    exclude_bboxes_local: list[tuple[float, float, float, float]] | None = None,
+    stated_scale_to_m: float | None = None,
 ) -> list[ScaleAnchorEvidence]:
-    """Matches horizontal & vertical dimension annotations to their parallel dimension line segments."""
-    h_segs: list[tuple[float, float, float]] = []  # (y, x0, x1)
-    v_segs: list[tuple[float, float, float]] = []  # (x, y0, y1)
+    """Matches horizontal & vertical dimension annotations to their parallel dimension line segments.
+
+    Architectural zero-hardcode safeguards:
+    1. Excludes text spans inside reconstructed schedule/table bounding boxes.
+    2. Excludes stacked identical-span table-row/column divider grids (>= 3 parallel lines at 1..15 mm pitch).
+    3. Rejects bare unitless integers sitting inside multi-line alphabetic room/space label blocks.
+    4. Requires bare unitless integers to sit on CAD dimension-line geometry (ticks/extensions/chains or stated scale match).
+    5. Snaps symmetrically gapped dimension lines outward to their flanking perpendicular ticks/gridlines.
+    6. Enforces 1 segment = at most 1 anchor.
+    """
+    excl = exclude_bboxes_local or []
+
+    def _in_excluded(cx: float, cy: float) -> bool:
+        return any(bx0 - 1.0 <= cx <= bx1 + 1.0 and by0 - 1.0 <= cy <= by1 + 1.0 for bx0, by0, bx1, by1 in excl)
+
+    # Pre-collect alphabetic label spans (2+ letters, excluding short unit tokens) to detect stacked room/space tags
+    alpha_unit_tokens = {"m", "mm", "cm", "ft", "in", "sq", "sf", "sqm", "typ", "min", "max", "cl", "eq"}
+    alpha_spans: list[tuple[float, float, float, float, float]] = []  # (x0, x1, cx, cy, h)
+    for sp in spans:
+        if not sp.is_readable:
+            continue
+        t_clean = sp.text.strip()
+        letters = re.findall(r"[A-Za-z\u0400-\u04FF\u0600-\u06FF]+", t_clean)
+        if any(len(w) >= 2 and w.lower() not in alpha_unit_tokens for w in letters):
+            alpha_spans.append((sp.x0_mm, sp.x1_mm, sp.cx_mm, sp.cy_mm, max(sp.height_mm, 2.0)))
+
+    def _is_stacked_room_label(sp: PDFTextSpan) -> bool:
+        h = max(sp.height_mm, 2.5)
+        max_dy = max(8.0, h * 3.5)
+        for ax0, ax1, _ax, ay, ah in alpha_spans:
+            # Horizontal bbox overlap/alignment (catches wide left-aligned room titles like "NAVY USMC P&R RF" above "1580")
+            if (ax0 - 6.0) <= sp.x1_mm and (ax1 + 6.0) >= sp.x0_mm and 0.5 <= abs(ay - sp.cy_mm) <= max(max_dy, ah * 3.5):
+                return True
+        return False
+
+    h_segs: list[tuple[float, float, float]] = []  # (y, x0, x1) >= 10 mm
+    v_segs: list[tuple[float, float, float]] = []  # (x, y0, y1) >= 10 mm
+    all_h_lines: list[tuple[float, float, float]] = []  # includes short ticks/extensions >= 1.2 mm
+    all_v_lines: list[tuple[float, float, float]] = []
     for it in items:
         if it.geom is None or it.geom.geom_type != "LineString":
             continue
@@ -319,17 +397,154 @@ def match_dimension_anchors(
             continue
         (x1, y1), (x2, y2) = coords[0], coords[1]
         dx, dy = abs(x2 - x1), abs(y2 - y1)
-        if dy <= max(0.25, dx * 0.01) and dx >= 10.0:
-            h_segs.append(((y1 + y2) * 0.5, min(x1, x2), max(x1, x2)))
-        elif dx <= max(0.25, dy * 0.01) and dy >= 10.0:
-            v_segs.append(((x1 + x2) * 0.5, min(y1, y2), max(y1, y2)))
+        if dy <= max(0.25, dx * 0.01):
+            if dx >= 1.2:
+                all_h_lines.append(((y1 + y2) * 0.5, min(x1, x2), max(x1, x2)))
+            if dx >= 10.0:
+                h_segs.append(((y1 + y2) * 0.5, min(x1, x2), max(x1, x2)))
+        elif dx <= max(0.25, dy * 0.01):
+            if dy >= 1.2:
+                all_v_lines.append(((x1 + x2) * 0.5, min(y1, y2), max(y1, y2)))
+            if dy >= 10.0:
+                v_segs.append(((x1 + x2) * 0.5, min(y1, y2), max(y1, y2)))
 
-    anchors: list[ScaleAnchorEvidence] = []
+    # Pure-geometric table-grid divider rejection (zero language hardcodes):
+    # A table/schedule grid always produces >= 3 identical-span parallel divider lines stacked at row/column pitch (1..15 mm).
+    # Real CAD dimension lines never stack 3+ identical-span segments <= 15 mm apart.
+    def _filter_table_stacks(segs: list[tuple[float, float, float]]) -> list[tuple[float, float, float]]:
+        groups: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for idx, (_coord, s0, s1) in enumerate(segs):
+            groups[(round(s0 / 1.5), round(s1 / 1.5))].append(idx)
+        drop_idx: set[int] = set()
+        for idxs in groups.values():
+            if len(idxs) < 3:
+                continue
+            ordered = sorted(idxs, key=lambda i: segs[i][0])
+            # Collapse near-duplicate strokes (< 0.8 mm apart) into distinct row/col levels
+            levels: list[tuple[float, list[int]]] = []
+            for i in ordered:
+                c = segs[i][0]
+                if levels and abs(c - levels[-1][0]) < 0.8:
+                    levels[-1][1].append(i)
+                else:
+                    levels.append((c, [i]))
+            if len(levels) < 3:
+                continue
+            # Find runs of >= 3 distinct levels spaced by <= 15.0 mm (typical table row height 3-12 mm)
+            run: list[int] = [0]
+            for k in range(1, len(levels)):
+                if levels[k][0] - levels[k - 1][0] <= 15.0:
+                    run.append(k)
+                else:
+                    if len(run) >= 3:
+                        for rk in run:
+                            drop_idx.update(levels[rk][1])
+                    run = [k]
+            if len(run) >= 3:
+                for rk in run:
+                    drop_idx.update(levels[rk][1])
+        return [s for i, s in enumerate(segs) if i not in drop_idx]
+
+    h_segs = _filter_table_stacks(h_segs)
+    v_segs = _filter_table_stacks(v_segs)
+
+    def _has_collinear_chain(coord: float, s0: float, s1: float, same_axis_segs: list[tuple[float, float, float]]) -> bool:
+        for oc, os0, os1 in same_axis_segs:
+            if abs(oc - coord) <= 0.6 and not (abs(os0 - s0) < 0.5 and abs(os1 - s1) < 0.5):
+                gap_r = os0 - s1
+                gap_l = s0 - os1
+                if (-1.0 <= gap_r <= 12.0) or (-1.0 <= gap_l <= 12.0):
+                    return True
+        return False
+
+    def _snap_gapped_and_check_terminators(
+        coord: float,
+        s0: float,
+        s1: float,
+        perp_lines: list[tuple[float, float, float]],
+    ) -> tuple[float, float, bool]:
+        """Checks for perpendicular ticks/extensions at BOTH endpoints and snaps symmetric endpoint gaps outward."""
+        near_perp_xs: list[float] = []
+        for pc, p0, p1 in perp_lines:
+            if (p0 - 12.0) <= coord <= (p1 + 12.0):
+                near_perp_xs.append(pc)
+        if not near_perp_xs:
+            return s0, s1, False
+
+        has_direct_l = any(abs(pc - s0) <= 0.8 for pc in near_perp_xs)
+        has_direct_r = any(abs(pc - s1) <= 0.8 for pc in near_perp_xs)
+        if has_direct_l and has_direct_r:
+            return s0, s1, True
+
+        # Symmetric gapped dimension stroke snap: when neither endpoint directly touches a perpendicular line,
+        # check for symmetric flanking grid/extension lines [1.5 .. 8.0 mm] that ACTUALLY CROSS the dimension axis!
+        if not has_direct_l and not has_direct_r:
+            cross_perp_xs = [pc for pc, p0, p1 in perp_lines if (p0 - 0.5) <= coord <= (p1 + 0.5)]
+            left_cands = [pc for pc in cross_perp_xs if 1.5 <= (s0 - pc) <= 8.0]
+            right_cands = [pc for pc in cross_perp_xs if 1.5 <= (pc - s1) <= 8.0]
+            if left_cands and right_cands:
+                best_l = max(left_cands)
+                best_r = min(right_cands)
+                gap_l = s0 - best_l
+                gap_r = best_r - s1
+                if abs(gap_l - gap_r) <= 0.8:
+                    return best_l, best_r, True
+        return s0, s1, (has_direct_l and has_direct_r)
+
+    # Stitch ANSI broken-around-text collinear dimension-line pairs (|--- 12'-6" ---|) so centered text bridges both halves!
+    def _stitch_broken_around_text(
+        segs: list[tuple[float, float, float]],
+        is_horiz: bool,
+    ) -> list[tuple[float, float, float]]:
+        out_s = list(segs)
+        by_coord: dict[int, list[tuple[float, float, float]]] = defaultdict(list)
+        for seg in segs:
+            by_coord[round(seg[0] * 2)].append(seg)
+        for sp in spans:
+            if not sp.is_readable:
+                continue
+            val_m, _ = parse_dimension_string_to_m(sp.text)
+            if val_m is None or val_m <= 0.1:
+                continue
+            c_target = sp.cy_mm if is_horiz else sp.cx_mm
+            t_lo = sp.x0_mm if is_horiz else sp.y0_mm
+            t_hi = sp.x1_mm if is_horiz else sp.y1_mm
+            c_tol = 2.5 if is_horiz else 5.5
+            k_span = int(c_tol * 2) + 1
+            c_key = round(c_target * 2)
+            cands: list[tuple[float, float, float]] = []
+            for ck in range(c_key - k_span, c_key + k_span + 1):
+                for seg in by_coord.get(ck, ()):
+                    if abs(seg[0] - c_target) <= c_tol:
+                        cands.append(seg)
+            if len(cands) < 2:
+                continue
+            gap_lim = 8.0 if is_horiz else 10.0
+            left_halves = [s for s in cands if s[2] <= t_lo + 2.5 and (t_lo - s[2]) <= gap_lim]
+            right_halves = [s for s in cands if s[1] >= t_hi - 2.5 and (s[1] - t_hi) <= gap_lim]
+            if left_halves and right_halves:
+                lh = max(left_halves, key=lambda s: s[2])
+                rh = min(right_halves, key=lambda s: s[1])
+                if rh[2] - lh[1] >= 12.0:
+                    out_s.append(((lh[0] + rh[0]) * 0.5, lh[1], rh[2]))
+        return out_s
+
+    h_segs = _stitch_broken_around_text(h_segs, is_horiz=True)
+    v_segs = _stitch_broken_around_text(v_segs, is_horiz=False)
+
+    # Keep only the single best-scoring text match per unique geometric segment (1 segment = at most 1 anchor!)
+    best_per_seg: dict[tuple[str, int, int, int], tuple[float, ScaleAnchorEvidence]] = {}
     for sp in spans:
         if not sp.is_readable:
             continue
+        if excl and _in_excluded(sp.cx_mm, sp.cy_mm):
+            continue
         val_m, unit_hint = parse_dimension_string_to_m(sp.text)
         if val_m is None or val_m <= 0.1:
+            continue
+        # Reject bare unitless numbers sitting inside multi-line alphabetic room/space label tags (e.g. "NAVY NCIS / 3052 / 1857")
+        is_bare = unit_hint.startswith("bare")
+        if is_bare and _is_stacked_room_label(sp):
             continue
         # Only trust bare numbers if they sit right on top of a clean isolated dimension line
         max_perp = 8.0 if unit_hint in ("imperial", "metric") else 5.0
@@ -354,41 +569,66 @@ def match_dimension_anchors(
                     if best_v is None or score < best_v[0]:
                         best_v = (score, x, y0, y1)
 
-        chosen = None
+        chosen: tuple[tuple[str, int, int, int], float, ScaleAnchorEvidence] | None = None
         if best_h is not None and (best_v is None or best_h[0] <= best_v[0]):
-            _, y, x0, x1 = best_h
-            seg_mm = x1 - x0
+            sc, y, x0, x1 = best_h
+            sx0, sx1, has_terms = _snap_gapped_and_check_terminators(y, x0, x1, all_v_lines)
+            seg_mm = sx1 - sx0
             implied = val_m / seg_mm
             if 0.005 <= implied <= 5.0:
-                chosen = ScaleAnchorEvidence(
-                    source="DIM_PAIR_H",
-                    axis="X",
-                    label=sp.text.strip(),
-                    real_length_m=val_m,
-                    paper_length_mm=seg_mm,
-                    implied_scale_to_m=implied,
-                    p1_mm=[x0 + x_offset_mm, y],
-                    p2_mm=[x1 + x_offset_mm, y],
+                if is_bare:
+                    has_chain = _has_collinear_chain(y, x0, x1, h_segs)
+                    stated_ok = stated_scale_to_m is not None and abs(implied / stated_scale_to_m - 1.0) <= 0.15
+                    if not (has_terms or has_chain or stated_ok):
+                        continue
+                seg_key = ("H", round(y * 2), round(sx0 * 2), round(sx1 * 2))
+                chosen = (
+                    seg_key,
+                    sc,
+                    ScaleAnchorEvidence(
+                        source="DIM_PAIR_H",
+                        axis="X",
+                        label=sp.text.strip(),
+                        real_length_m=val_m,
+                        paper_length_mm=seg_mm,
+                        implied_scale_to_m=implied,
+                        p1_mm=[sx0 + x_offset_mm, y],
+                        p2_mm=[sx1 + x_offset_mm, y],
+                    ),
                 )
         elif best_v is not None:
-            _, x, y0, y1 = best_v
-            seg_mm = y1 - y0
+            sc, x, y0, y1 = best_v
+            sy0, sy1, has_terms = _snap_gapped_and_check_terminators(x, y0, y1, all_h_lines)
+            seg_mm = sy1 - sy0
             implied = val_m / seg_mm
             if 0.005 <= implied <= 5.0:
-                chosen = ScaleAnchorEvidence(
-                    source="DIM_PAIR_V",
-                    axis="Y",
-                    label=sp.text.strip(),
-                    real_length_m=val_m,
-                    paper_length_mm=seg_mm,
-                    implied_scale_to_m=implied,
-                    p1_mm=[x + x_offset_mm, y0],
-                    p2_mm=[x + x_offset_mm, y1],
+                if is_bare:
+                    has_chain = _has_collinear_chain(x, y0, y1, v_segs)
+                    stated_ok = stated_scale_to_m is not None and abs(implied / stated_scale_to_m - 1.0) <= 0.15
+                    if not (has_terms or has_chain or stated_ok):
+                        continue
+                seg_key = ("V", round(x * 2), round(sy0 * 2), round(sy1 * 2))
+                chosen = (
+                    seg_key,
+                    sc,
+                    ScaleAnchorEvidence(
+                        source="DIM_PAIR_V",
+                        axis="Y",
+                        label=sp.text.strip(),
+                        real_length_m=val_m,
+                        paper_length_mm=seg_mm,
+                        implied_scale_to_m=implied,
+                        p1_mm=[x + x_offset_mm, sy0],
+                        p2_mm=[x + x_offset_mm, sy1],
+                    ),
                 )
         if chosen is not None:
-            anchors.append(chosen)
+            seg_key, sc, anc = chosen
+            prev = best_per_seg.get(seg_key)
+            if prev is None or sc < prev[0]:
+                best_per_seg[seg_key] = (sc, anc)
 
-    return anchors
+    return [anc for _, anc in best_per_seg.values()]
 
 
 def resolve_manual_calibration_anchors(raw_anchors: list[dict[str, Any]]) -> tuple[float | None, list[ScaleAnchorEvidence], list[str]]:
@@ -445,6 +685,115 @@ def resolve_manual_calibration_anchors(raw_anchors: list[dict[str, Any]]) -> tup
     return median_s, anchors, errors
 
 
+def _compensate_dimdle_overhang(anchors: list[ScaleAnchorEvidence]) -> list[ScaleAnchorEvidence]:
+    """Detects and removes constant architectural tick-mark dimension-line overhang (AutoCAD DIMDLE, typically 1-5 mm).
+
+    Uses a robust Theil-Sen median-slope / median-intercept estimator over distinct (real_m, paper_mm) spans so a
+    single outlier anchor cannot mask a systemic constant overhang (e.g. +1.5mm x 2 = +3.0mm).
+    """
+    dim_idxs = [
+        i
+        for i, a in enumerate(anchors)
+        if a.source.startswith("DIM_PAIR") and a.real_length_m > 0.1 and a.paper_length_mm > 5.0
+    ]
+    if len(dim_idxs) < 3:
+        return anchors
+
+    uniq_pts = sorted({(round(anchors[i].real_length_m, 4), round(anchors[i].paper_length_mm, 3)) for i in dim_idxs})
+    if len(uniq_pts) < 3:
+        return anchors
+
+    # Robust Theil-Sen pairwise slopes over pairs separated by >= 0.4 m
+    pair_slopes: list[float] = []
+    for a_i in range(len(uniq_pts)):
+        x1, y1 = uniq_pts[a_i]
+        for b_i in range(a_i + 1, len(uniq_pts)):
+            x2, y2 = uniq_pts[b_i]
+            if (x2 - x1) >= 0.4:
+                s = (y2 - y1) / (x2 - x1)
+                if 0.2 <= s <= 250.0:
+                    pair_slopes.append(s)
+    if len(pair_slopes) < 2:
+        return anchors
+    pair_slopes.sort()
+    slope = pair_slopes[len(pair_slopes) // 2]
+
+    intercepts = sorted(y - slope * x for x, y in uniq_pts)
+    intercept = intercepts[len(intercepts) // 2]
+    if not (0.8 <= intercept <= 6.5):
+        return anchors
+
+    # Keep tight linear inliers (within +/- 0.35 mm of paper_mm = slope * real_m + intercept)
+    inlier_pts = [(x, y) for x, y in uniq_pts if abs(y - (slope * x + intercept)) <= 0.35]
+    xs_in = [p[0] for p in inlier_pts]
+    if len(inlier_pts) < 3 or (max(xs_in) / max(min(xs_in), 1e-6)) < 1.25:
+        return anchors
+
+    # Refine slope & intercept via OLS strictly on the tight inliers
+    n = float(len(inlier_pts))
+    mx = sum(xs_in) / n
+    my = sum(p[1] for p in inlier_pts) / n
+    sxx = sum((x - mx) ** 2 for x in xs_in)
+    if sxx <= 1e-9:
+        return anchors
+    slope = sum((x - mx) * (y - my) for x, y in inlier_pts) / sxx
+    intercept = my - slope * mx
+    if slope <= 1e-4 or not (0.8 <= intercept <= 6.5):
+        return anchors
+
+    ss_tot = sum((y - my) ** 2 for _, y in inlier_pts)
+    ss_res = sum((y - (slope * x + intercept)) ** 2 for x, y in inlier_pts)
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 1e-9 else 0.0
+    if r2 < 0.998:
+        return anchors
+
+    inlier_dim_idxs = [
+        i for i in dim_idxs if abs(anchors[i].paper_length_mm - (slope * anchors[i].real_length_m + intercept)) <= 0.45
+    ]
+    if len(inlier_dim_idxs) < 3:
+        return anchors
+
+    # Verify subtracting intercept strictly reduces relative implied-scale spread across inlier DIM_PAIR anchors
+    raw_scales = [anchors[i].implied_scale_to_m for i in inlier_dim_idxs]
+    adj_scales = [
+        anchors[i].real_length_m / (anchors[i].paper_length_mm - intercept)
+        for i in inlier_dim_idxs
+        if anchors[i].paper_length_mm - intercept > 2.0
+    ]
+    if len(adj_scales) != len(inlier_dim_idxs):
+        return anchors
+    raw_spread = (max(raw_scales) - min(raw_scales)) / max(sorted(raw_scales)[len(raw_scales) // 2], 1e-9)
+    adj_spread = (max(adj_scales) - min(adj_scales)) / max(sorted(adj_scales)[len(adj_scales) // 2], 1e-9)
+    if adj_spread >= raw_spread * 0.75:
+        return anchors
+
+    out = list(anchors)
+    for i in inlier_dim_idxs:
+        a = anchors[i]
+        adj_mm = a.paper_length_mm - intercept
+        if adj_mm > 2.0:
+            half = intercept * 0.5
+            p1, p2 = list(a.p1_mm), list(a.p2_mm)
+            if len(p1) == 2 and len(p2) == 2:
+                dx, dy = p2[0] - p1[0], p2[1] - p1[1]
+                dlen = math.hypot(dx, dy)
+                if dlen > intercept + 1.0:
+                    ux, uy = dx / dlen, dy / dlen
+                    p1 = [p1[0] + ux * half, p1[1] + uy * half]
+                    p2 = [p2[0] - ux * half, p2[1] - uy * half]
+            out[i] = ScaleAnchorEvidence(
+                source=a.source,
+                axis=a.axis,
+                label=a.label,
+                real_length_m=a.real_length_m,
+                paper_length_mm=adj_mm,
+                implied_scale_to_m=a.real_length_m / adj_mm,
+                p1_mm=p1,
+                p2_mm=p2,
+            )
+    return out
+
+
 def calibrate_pdf_page_scale(
     page_index_1based: int,
     items: list[ExtractedGeomItem],
@@ -453,11 +802,13 @@ def calibrate_pdf_page_scale(
     x_offset_mm: float = 0.0,
     extra_anchors: list[ScaleAnchorEvidence] | None = None,
     is_raster: bool = False,
+    exclude_bboxes_local: list[tuple[float, float, float, float]] | None = None,
 ) -> PDFScaleCalibrationResult:
     """Fuses title-block scale text with independent dimension-pair and graphic scale-bar verification."""
     res = PDFScaleCalibrationResult(page_index=page_index_1based)
 
-    # 1. Extract stated scale from title block / captions
+    # 1. Extract stated scale from title block / captions (prioritize explicit SCALE / imperial keyword over bare 1:N)
+    stated_cands: list[tuple[int, str, float]] = []  # (priority: 0=explicit/imperial, 1=bare, lbl, den)
     for sp in spans:
         if not sp.is_readable:
             continue
@@ -466,22 +817,50 @@ def calibrate_pdf_page_scale(
             res.is_nts = True
             if not res.stated_scale_text:
                 res.stated_scale_text = "NTS"
-        elif den is not None and res.stated_scale_den is None:
-            res.stated_scale_text = lbl
-            res.stated_scale_den = den
-            res.stated_scale_to_m = den / 1000.0
+        elif den is not None:
+            norm_sp = normalize_arabic_indic_digits(sp.text).strip()
+            is_explicit = bool(
+                IMPERIAL_ARCH_SCALE_RE.search(norm_sp)
+                or IMPERIAL_ENG_SCALE_RE.search(norm_sp)
+                or METRIC_SCALE_RE.search(norm_sp)
+            )
+            stated_cands.append((0 if is_explicit else 1, lbl, den))
+    if stated_cands:
+        stated_cands.sort(key=lambda t: t[0])
+        _, best_lbl, best_den = stated_cands[0]
+        res.stated_scale_text = best_lbl
+        res.stated_scale_den = best_den
+        res.stated_scale_to_m = best_den / 1000.0
 
-    # 2. Collect independent geometric calibration anchors
+    # Hard NTS guard: never run dimension-pair scale verification on explicitly NTS sheets/tables
+    if res.is_nts and res.stated_scale_den is None:
+        res.verification_method = "NTS"
+        res.calibration_confidence = "NTS"
+        return res
+
+    # 2. Collect independent geometric calibration anchors (excluding schedule/table regions!)
     anchors: list[ScaleAnchorEvidence] = []
     if not is_raster:
         anchors.extend(detect_vector_scale_bar(items, spans, x_offset_mm=x_offset_mm))
-        anchors.extend(match_dimension_anchors(items, spans, x_offset_mm=x_offset_mm))
+        anchors.extend(
+            match_dimension_anchors(
+                items,
+                spans,
+                x_offset_mm=x_offset_mm,
+                exclude_bboxes_local=exclude_bboxes_local,
+                stated_scale_to_m=res.stated_scale_to_m,
+            )
+        )
     if extra_anchors:
         anchors.extend(extra_anchors)
 
     if res.is_nts and not anchors:
         res.verification_method = "NTS"
+        res.calibration_confidence = "NTS"
         return res
+
+    # Compensate constant architectural tick-mark dimension-line overhang (AutoCAD DIMDLE) when proven across >= 3 spans
+    anchors = _compensate_dimdle_overhang(anchors)
 
     # 3. Robust consensus clustering across anchors (prefer largest cluster within 2.5% relative tolerance)
     if anchors:
@@ -499,16 +878,39 @@ def calibrate_pdf_page_scale(
             ):
                 best_cluster = cluster
 
-        res.anchors = best_cluster
+        has_sb = any(a.source == "SCALE_BAR" for a in best_cluster)
+        # Anti-hallucination guard:
+        # 1) On scanned raster sheets without scale bar or stated scale, a single uncorroborated DIM_PAIR cannot verify.
+        if is_raster and not has_sb and len(best_cluster) < 2 and res.stated_scale_to_m is None:
+            res.verification_method = "UNVERIFIED"
+            res.calibration_confidence = "UNVERIFIED"
+            return res
+
         scales = sorted(a.implied_scale_to_m for a in best_cluster)
         verified_s = scales[len(scales) // 2]
+        # 2) Never allow a single uncorroborated DIM_PAIR anchor (without SCALE_BAR) to override an explicit
+        #    title-block scale by >15% (prevents stray text matches from corrupting a stated sheet).
+        if (
+            not has_sb
+            and len(best_cluster) < 2
+            and res.stated_scale_to_m is not None
+            and abs(res.stated_scale_to_m / max(verified_s, 1e-9) - 1.0) > 0.15
+        ):
+            res.verified_scale_to_m = res.stated_scale_to_m
+            res.verified_scale_den = res.stated_scale_den
+            res.verification_method = "STATED_ONLY"
+            res.calibration_confidence = "MEDIUM"
+            return res
+
+        # Sort anchors by lowest relative residual against verified_s (SCALE_BAR first) so proofs show cleanest CAL REFs!
+        best_cluster.sort(
+            key=lambda a: (0 if a.source == "SCALE_BAR" else 1, abs(a.implied_scale_to_m - verified_s) / max(verified_s, 1e-9))
+        )
+        res.anchors = best_cluster
         res.verified_scale_to_m = verified_s
         res.verified_scale_den = verified_s * 1000.0
         if len(scales) >= 2:
             res.residual_pct = ((scales[-1] - scales[0]) / max(verified_s, 1e-9)) * 100.0
-        has_sb = any(a.source == "SCALE_BAR" for a in best_cluster)
-        res.verification_method = "SCALE_BAR_VERIFIED" if has_sb else "DIM_PAIR_VERIFIED"
-
         # Check X vs Y anisotropy if both axes present
         xs = [a.implied_scale_to_m for a in best_cluster if a.axis == "X"]
         ys = [a.implied_scale_to_m for a in best_cluster if a.axis == "Y"]
@@ -516,6 +918,25 @@ def calibrate_pdf_page_scale(
             mx = sorted(xs)[len(xs) // 2]
             my = sorted(ys)[len(ys) // 2]
             res.anisotropic_drift_pct = (abs(mx - my) / max((mx + my) * 0.5, 1e-9)) * 100.0
+
+        res.verification_method = "SCALE_BAR_VERIFIED" if has_sb else "DIM_PAIR_VERIFIED"
+        all_bare_only = all(parse_dimension_string_to_m(a.label)[1].startswith("bare") for a in best_cluster if a.source != "SCALE_BAR")
+        if has_sb:
+            res.calibration_confidence = "HIGH"
+        elif res.stated_scale_to_m is None and all_bare_only:
+            # Without a stated title-block scale or unit suffixes, require both X & Y axes + >= 4 anchors for HIGH confidence
+            if xs and ys and len(best_cluster) >= 4 and res.residual_pct <= 2.5:
+                res.calibration_confidence = "HIGH"
+            elif len(best_cluster) >= 2:
+                res.calibration_confidence = "MEDIUM"
+            else:
+                res.calibration_confidence = "LOW"
+        elif len(best_cluster) >= 2 and res.residual_pct <= 2.5:
+            res.calibration_confidence = "HIGH"
+        elif len(best_cluster) >= 2:
+            res.calibration_confidence = "MEDIUM"
+        else:
+            res.calibration_confidence = "LOW"
 
         # Cross-check against stated title-block scale -> Catch A1->A3 & Fit-to-Page traps!
         if res.stated_scale_to_m is not None:
@@ -531,9 +952,12 @@ def calibrate_pdf_page_scale(
         res.verified_scale_to_m = res.stated_scale_to_m
         res.verified_scale_den = res.stated_scale_den
         res.verification_method = "STATED_ONLY"
+        res.calibration_confidence = "MEDIUM"
     elif res.is_nts:
         res.verification_method = "NTS"
+        res.calibration_confidence = "NTS"
     else:
         res.verification_method = "UNVERIFIED"
+        res.calibration_confidence = "UNVERIFIED"
 
     return res
