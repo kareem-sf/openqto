@@ -99,8 +99,8 @@ jobs:
         run: python benchmarks/run_eitl_behavioral_evals.py
 
   test-and-eval-macos:
-    name: Test & Zero-Assumption Gate (macos-latest, Python 3.11 & 3.12)
-    runs-on: macos-latest
+    name: Test & Zero-Assumption Gate (macos-15-intel, Python 3.11 & 3.12)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
