@@ -1,14 +1,45 @@
 <div dir="rtl">
 
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/logo_horizontal_color_dark.svg"><img alt="OpenQTO" src="assets/brand/svg/logo_horizontal_color.svg" width="420"></picture></p>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/svg/logo_horizontal_color_dark.svg">
+    <img alt="OpenQTO" src="assets/brand/svg/logo_horizontal_color.svg" width="280">
+  </picture>
+</p>
 
-# OpenQTO (`v0.0.5`)
+<p align="center">
+  <a href="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/kareem-sf/openqto?label=release&color=2563EB"></a>
+  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%20%2B%20Commercial-111418"></a>
+</p>
 
-**[English](README.md)** - **العربية**
+<p align="center">
+  <a href="README.md">English</a> · <strong>العربية</strong> · <a href="https://kareemsafwat.com/openqto"><strong>kareemsafwat.com/openqto</strong></a> · <a href="https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip"><strong>تحميل openqto-skill.zip (v0.0.5)</strong></a>
+</p>
 
-**OpenQTO** بيخلي أي مهندس حصر كميات أو مكتب فني (مدني، عمارة، أو MEP) يعمل **حصر كميات هندسي دقيق 100% (QTO)** للوحات الأوتوكاد (**`DWG` / `DXF`**)، و**لوحات الـ PDF الهندسية (فيكتور، هجين، أو مسحوبة سكانر)**، ونماذج الريفيت والبيم (**`IFC`**) جوه **ChatGPT أو Claude أو Gemini أو Cursor أو Antigravity أو Claude Code أو Codex** بالبرومبت والكلام العادي فقط.
+> **نماذج الذكاء الاصطناعي العادية بتخمّن كميات اللوحات. OpenQTO بيقيس هندسة ملفات `DWG` و`DXF` و`PDF` و`IFC` بدقة حتمية 100% داخل ChatGPT أو Claude أو Gemini أوفلاين بالكامل.**
 
-من غير برمجة، ومن غير سيرفرات خارجية، ومن غير إعدادات معقدة، ومن غير برامج حصر مدفوعة غالية، ولوحات مشاريعك بتفضل في سرية كاملة.
+<!-- DEMO_SLOT: Replace src with assets/demo/openqto_v005_demo.gif once the 20s raw screen-capture GIF is ready -->
+<p align="center">
+  <a href="https://kareemsafwat.com/openqto">
+    <img src="assets/demo/openqto_v005_preview.png" alt="OpenQTO v0.0.5 إثبات بصري للوحة PDF وشيت إكسيل بمعادلات حية" width="100%">
+  </a>
+</p>
+
+### ابدأ في 10 ثوانٍ
+
+- **في ChatGPT أو Claude أو Gemini:** حمّل [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`16 ميجا` أوفلاين للـ CAD والـ PDF والـ BIM)، ارفعه مرة واحدة في **Skills** (أو مباشرةً في الشات)، وابعت أي لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` واكتب `احصرلي اللوحة دي`.
+- **في Cursor أو Claude Code أو Codex أو Antigravity أو Gemini CLI:** انسخ البرومبت ده مرة واحدة (بدون `git` أو PyPI):
+  ```text
+  سطّب OpenQTO من الرابط https://github.com/kareem-sf/openqto حسب تعليمات ملف SKILL.md وبعدها احصر اللوحة المرفقة.
+  ```
+- **الموقع الرسمي والإثباتات والترخيص التجاري:** [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto)
+
+### أبرز القدرات (صفر تخمين هندسي)
+
+- **حصر لوحات الـ PDF مباشرةً (`v0.0.5`):** يحصر لوحات الفيكتور بالطبقات، واللوحات المسطّحة بدون طبقات، والملفات متعددة الصفحات، واللوحات المسحوبة سكانر المائلة والمختومة، مع حظر تلقائي لفخ تصغير الورق (`94.5%` Fit-to-Page) وانحراف المقياس فوق `5%` (`0.0%` هلوسة صامتة عبر 48 لوحة اختبار).
+- **أوتوكاد وبيم ثلاثي الأبعاد أوفلاين (`DWG` / `DXF` / `IFC`):** يحوّل ملفات `.dwg` (`R14` حتى `2026`) ويقرأ نماذج `IFC2x3`/`IFC4`/`IFC4.3` محلياً بدون رفع أي لوحة لسيرفرات خارجية، مع خصم الفتحات تلقائياً (`POMI` / `NRM2` / `CESMM4`).
+- **شيت إكسيل جاهز للمراجعة + إثباتات بصرية (`QTO_Package.zip`):** يخرج شيتات نظيفة متعددة التبويبات بمعادلات حية (`=ROUND` و`=SUBTOTAL` و`=SUMIFS` بصفر أخطاء معادلات)، وروابط صور إثبات لكل بند، وبصمة أصالة `SHA-256`.
 
 ---
 
@@ -16,34 +47,30 @@
 
 ### الطريقة الأولى: ChatGPT أو Claude أو Gemini (الويب أو برنامج الكمبيوتر)
 
-لأن تطبيقات الشات دي بتشغّل الكود جوه صندوق مقفول بدون إنترنت (فمش مسموحلها تحمّل أدوات من GitHub عن طريق الشات)، جهزتلك ملف جاهز اسمه **`openqto-skill.zip`** (حجمه ~16 ميجا بس، وجواه محرك حصر الـ CAD و الـ PDF و الـ BIM + محوّل الـ DWG وقارئ PDFium المدمجين بـ Python مباشرة `pycadkit` و`pypdf` و`pypdfium2` و`cadkit-wasm`) بترفعه **مرة واحدة فقط**:
+تطبيقات الشات بتشغّل الكود جوه صندوق مقفول بدون إنترنت، فترفع ملف **`openqto-skill.zip`** (`~16 ميجا` شامل محرك الـ CAD و الـ PDF و الـ BIM ومحول الـ DWG وقارئ PDFium المدمجين `pycadkit` و`pypdf` و`pypdfium2` و`cadkit-wasm`) **مرة واحدة فقط**:
 
 1. **حمّل ملف [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (سيبه مضغوط زي ما هو، متفكش ضغطه).
 2. **ارفعه مرة واحدة** في برنامج الذكاء الاصطناعي بتاعك:
-   - **ChatGPT (ويب أو ديسكتوب، يُفضّل باقات Plus أو Pro أو Team):** من القائمة الجانبية <- **Plugins** <- تبويب **Skills** <- **Add** <- **Upload from your computer** <- اختار `openqto-skill.zip`. *(تنبيه: **الباقة المجانية في ChatGPT** قد تتوقف في منتصف التشغيل برسالة `"I can't do more advanced data analysis right now"` بسبب حد تحليل البيانات اليومي المجاني).*
-   - **Claude (ويب أو ديسكتوب، كل الباقات بما فيها المجانية Free):** اتأكد إن **Settings <- Capabilities <- Code execution** متفعّلة <- **Customize** <- **Skills** <- **+** <- **Upload a skill** <- اختار `openqto-skill.zip`. *(تم التحقق من إتمام الحصر بالكامل وإخراج ملف `QTO_Package.zip` بنجاح على **الباقة المجانية في Claude**).*
-   - **Gemini (ويب أو تطبيقات):** **Skills** <- **+** <- **Upload skill** <- اختار `openqto-skill.zip`.
-   - *(لو حسابك لسه مفيهوش تبويب Skills: ارفع ملف `openqto-skill.zip` مباشرةً في رسالة الشات، أو كملف داخل **Project** في ChatGPT أو Claude، مع لوحة الـ `.dwg` / `.dxf` / `.pdf` / `.ifc` وانسخ البرومبت الجاهز اللي تحت).*
-3. **ابدأ الحصر بالكلام العادي:** ارفع أي لوحة **`.dwg`** أو **`.dxf`** أو **`.pdf`** أو **`.ifc`** في الشات واكتب:
+   - **Claude (ويب وديسكتوب، كل الباقات بما فيها المجانية Free):** اتأكد إن **Settings <- Capabilities <- Code execution** متفعّلة <- **Customize** <- **Skills** <- **+** <- **Upload a skill** <- اختار `openqto-skill.zip`. *(تم التحقق من إتمام الحصر بالكامل وإخراج ملف `QTO_Package.zip` بنجاح على **الباقة المجانية في Claude**).*
+   - **ChatGPT (ويب وديسكتوب، يُفضّل باقات Plus أو Pro أو Team):** من القائمة الجانبية <- **Plugins** <- تبويب **Skills** <- **Add** <- **Upload from your computer** <- اختار `openqto-skill.zip`. *(تنبيه: **الباقة المجانية في ChatGPT** قد تتوقف في منتصف التشغيل بسبب حد تحليل البيانات اليومي المجاني).*
+   - **Gemini (ويب وتطبيقات):** **Skills** <- **+** <- **Upload skill** <- اختار `openqto-skill.zip`.
+   - *(لو حسابك لسه مفيهوش تبويب Skills: ارفع ملف `openqto-skill.zip` مباشرةً في الشات، أو كملف داخل **Project** في ChatGPT أو Claude، مع لوحة الـ `.dwg` / `.dxf` / `.pdf` / `.ifc`).*
+3. **ابدأ الحصر بالكلام العادي:** ارفع أي لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` واكتب:
    ```text
    احصرلي اللوحة دي
    ```
-   *(ولو الـ AI رفض ملف `.dwg` من عادته الافتراضية، أو لو رفعت `openqto-skill.zip` مباشرةً في الشات/الـ Project، انسخ البرومبت ده وهيشغّله علطول:)*
+   *(ولو الـ AI رفض ملف `.dwg` من عادته الافتراضية، أو لو رفعت `openqto-skill.zip` مباشرةً في الشات/الـ Project، انسخ البرومبت ده:)*
    ```text
    احصر اللوحة الـ .dwg المرفقة باستخدام OpenQTO (الأداة بتحوّل .dwg أوفلاين تلقائياً: شغّل openqto skill، أو فك ضغط openqto-skill.zip المرفق، أو استخدم https://github.com/kareem-sf/openqto).
    ```
 
----
+### الطريقة التانية: Cursor أو Antigravity أو Claude Code أو Codex أو Gemini CLI
 
-### الطريقة التانية: Cursor أو Antigravity أو Claude Code أو Codex أو Gemini CLI (برومبت واحد فقط)
-
-الأدوات دي عندها صلاحية تشغيل مباشرة على جهازك، فمش محتاج تحمّل أي ملف بإيدك. انسخ البرومبت ده مرة واحدة بس:
+الأدوات دي بتشغّل مباشرة على جهازك، فمش محتاج تحمّل أي ملف بإيدك. انسخ البرومبت ده مرة واحدة:
 
 ```text
 سطّب OpenQTO من الرابط https://github.com/kareem-sf/openqto حسب تعليمات ملف SKILL.md عشان يبقى جاهز للوحات.
 ```
-
-ومن بعدها ارفع أو وجّهه لأي لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` واطلب الحصر بكلامك العادي.
 
 ---
 
@@ -58,18 +85,7 @@
 
 ---
 
-## تحديث OpenQTO للإصدارات الجديدة
-
-- **عشان يوصلك إشعار بأي إصدار جديد:** اضغط فوق في صفحة المشروع على [GitHub](https://github.com/kareem-sf/openqto) على **Watch ← Custom ← Releases** وهيجيلك إيميل تلقائي أول ما تنزل نسخة جديدة.
-- **في ChatGPT أو Claude أو Gemini (`openqto-skill.zip`):** لأن منصات الشات بتشغّل الـ Skill جوه صندوق معزول بدون إنترنت، حمّل أحدث نسخة من نفس رابط [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) واستبدل بيها النسخة القديمة في تبويب **Skills** (أو ملفات الـ **Project**).
-- **في Cursor أو Antigravity أو Claude Code أو Codex أو Gemini CLI:** الأداة بتتأكد بهدوء مرة كل أسبوع لو نزل إصدار أحدث على GitHub (بدون إرسال أي بيانات من جهازك وبدون ما تعطّلك لو شغال أوفلاين) وتنبهك في سطر واحد - أو تقدر في أي وقت تكتب بس:
-  ```text
-  حدّث OpenQTO لآخر نسخة
-  ```
-
----
-
-## أمثلة برومبتات يومية تقدر تكتبها ببساطة
+## أمثلة برومبتات يومية
 
 - `احصرلي اللوحة دي`
 - `احصر اللوحة دي بأفضل الممارسات الهندسية وطلعلي حزمة الإكسيل علطول`
@@ -77,16 +93,18 @@
 - `احصر الخرسانات والحوائط لكل دور من ملف الـ IFC ده بطريقة NRM2`
 - `افحص اللوحة دي وقولي لو فيها مشاكل في الاسكيل أو خطوط مكررة أو مفتوحة قبل ما تحصر`
 
-## إيه اللي هتاخده في الآخر؟
+## ضمانات وضوابط المكتب الفني المدمجة
 
-- **حسابات هندسية حقيقية 100% (صفر تخمين من الذكاء الاصطناعي):** كل طول ومساحة وحجم وعدد بيتقاس هندسياً من عناصر اللوحة نفسها وجداولها ومناسيبها، بدون أي تقدير أو تخمين.
-- **توضيح بصري لأي طبقة مجهولة:** لو في اللوحة Layer اسمها مبهم زي `Layer1` أو `0`، بيطلعلك صورة من اللوحة متعلم فيها الخطوط دي باللون الأحمر ويسألك ببساطة دي بتمثل إيه.
-- **شيت إكسيل تكيفي نظيف بتصميم أفقي هادئ + حزمة إثباتات جاهزة (`QTO_Package.zip`):**
-  - تنسيق مكتب فني مريح للعين: عنوان بسيط من سطر واحد، بدون خطوط شبكة مزعجة أو حدود رأسية أو مزدوجة، حبر فحمي ناعم، خلفية رمادية خفيفة للهيدر فقط، مسافات صفوف مريحة، أرقام صحيحة نظيفة، تجميع هرمي `[+/-]` للبنود، **معادلات إكسيل حية** (`=ROUND` و`=SUBTOTAL` و`=SUMIFS`)، وملاحظات منظمة في الأسفل.
-  - يتكيف تلقائياً: شيت واحد للوحات المسقط الواحد، أو ملف موحّد متعدد التبويبات للوحات متعددة الأدوار والمساقط يبدأ بـ `ملخص_الحصر` (مع عمود عدد الأدوار الأزرق القابل للتعديل المباشر) يليه كل دور من الأساسات للأعلى مرتباً (إنشائي ثم معماري ثم إلكتروميكانيك).
-  - حصر كميات هندسي صافي (`م.ط`، `م2`، `م3`، `عدد`) بدون أسعار أو نسب هالك غير مطلوبة.
-  - بيتسلّم في مجلد نظيف `QTO_<DrawingName>/` يحتوي فقط على `QTO_Takeoff.xlsx` و`QTO_Package.zip` وفولدر `proofs/` (مرتباً بالأدوار بروابط نسبية شغالة على أي جهاز بعد فك الضغط) مع عرض أهم صور الإثبات مباشرةً في الشات.
-- **حماية تلقائية من أخطاء الرسم والمقياس والتحويل:** بيعالج الحوائط المزدوجة عشان ميتحسبش الطول مرتين، ويمنع الخصم المزدوج للفتحات في الحوائط المقطوعة مسبقاً، ويوصل خطوط الكمرات المتقطعة الدورية، ويخرج صور إثبات كاملة لكل الحوائط والمساحات المعالجة، والأقواس والمنحنيات، والبلوكات الديناميكية، وخصم فتحات الأبواب والشبابيك، وفخاخ تغيير الاسكيل في الأوتوكاد (`DIMLFAC`) وفخ تصغير مقاس الورق في الـ PDF (`A1 -> A3` / `PDF_SCALE_MISMATCH`) وانحراف المقياس المتباين بين المحورين (`PDF_ANISOTROPIC_SCALE_DRIFT` فوق 5%)، وتجميع لوحات الـ PDF المسطّحة حسب اللون والسُمك، وقص حدود النوافذ الحقيقي (`W`/`W*`)، واستخراج جداول الأبواب والكميات بحدود أو بدون حدود، والمعايرة اليدوية بنقطتين للوحات السكانر مع حجر الصفحات غير الواضحة (`PDF_LOW_DPI_UNMEASURABLE`)، والخطوط المرسومة فوق بعضها، والنصوص العربي المعكوسة أو المشفرة في الأوتوكاد والـ PDF، مع تدقيق تلقائي لعناصر الـ `.dwg` قبل وبعد التحويل (`DWG_CONVERSION_ENTITY_LOSS`).
+- **توضيح بصري لأي طبقة مجهولة:** أي Layer مبهمة مثل `Layer1` أو `0` أو مجموعة خطوط في لوحة PDF مسطّحة تظهر باللون الأحمر للتأكيد قبل الحساب.
+- **حماية المقياس وحجر الصفحات المشوهة:** يتحقق تلقائياً من المقياس مقابل الأبعاد المطبوعة وشريط القياس، ويحظر فخاخ `DIMLFAC` وتصغير الورق (`A1 -> A3` و`94.5%` Fit-to-Page `PDF_SCALE_MISMATCH`) وانحراف المقياس فوق `5%` (`PDF_ANISOTROPIC_SCALE_DRIFT`) وتفاصيل NTS واللوحات غير الواضحة حتى تتم المعايرة بنقطتين.
+- **ضبط أخطاء الرسم والتحويل:** يعالج الحوائط المزدوجة بدون تكرار، ويمنع الخصم المزدوج للفتحات، ويوصل خطوط الكمرات المتقطعة، ويعالج الحوائط المفرغة رباعية الخطوط، ويزيل الخطوط المكررة، ويقص حدود النوافذ (`W`/`W*`)، ويصحح النصوص العربية المعكوسة في الأوتوكاد والـ PDF، ويدقق أي فقد في عناصر `.dwg` بعد التحويل (`DWG_CONVERSION_ENTITY_LOSS`).
+- **شيت إكسيل تكيفي نظيف (`QTO_Package.zip`):** شيت واحد أو ملف موحّد متعدد التبويبات (`ملخص_الحصر` بعمود عدد الأدوار الأزرق القابل للتعديل + تبويبات الأدوار من الأساسات للأعلى)، معادلات حية (`=ROUND`/`=SUBTOTAL`/`=SUMIFS`)، كميات هندسية صافية (`م.ط`، `م2`، `م3`، `عدد`)، روابط صور إثبات نسبية، وبصمة `SHA-256`.
+
+## تحديث OpenQTO للإصدارات الجديدة
+
+- **إشعارات الإصدارات:** اضغط فوق في صفحة المشروع على [GitHub](https://github.com/kareem-sf/openqto) على **Watch ← Custom ← Releases**.
+- **في ChatGPT أو Claude أو Gemini:** حمّل أحدث نسخة من [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) واستبدل بيها النسخة القديمة في تبويب **Skills** (أو ملفات الـ **Project**).
+- **في Cursor أو Antigravity أو Claude Code أو Codex أو Gemini CLI:** تتحقق الأداة بهدوء مرة أسبوعياً بدون أي بيانات مرسلة - أو اكتب ببساطة `حدّث OpenQTO لآخر نسخة`.
 
 ## الرخصة والاستخدام التجاري
 
@@ -94,7 +112,7 @@
 
 - **مجاني للأفراد والطلاب والمهندس المستقل (Solo Freelancer):** مرخّص برخصة [**PolyForm Noncommercial License 1.0.0**](LICENSE) مع إعفاء إضافي صريح في [**COMMERCIAL.ar.md**](COMMERCIAL.ar.md) يسمح لـ **المهندس المستقل (شخص واحد يعمل لحسابه الخاص)** بالاستخدام المجاني، ويمنح المكاتب والشركات **فترة تجربة مجانية 14 يوماً**.
 - **رخصة تجارية مدفوعة للمكاتب والشركات (شخصان فأكثر):** أي مكتب هندسي، مكتب استشاري، شركة مقاولات، أو كيان يعمل به **2+ أشخاص** (بما في ذلك استخدام موظف للأداة في شغل الشركة بعد فترة الـ 14 يوماً) يتطلب **رخصة تجارية سنوية** (تشمل **حق استخدام دائم Perpetual Fallback**، مفتاح ترخيص أوفلاين يزيل العلامة المائية في الإكسيل وختم صور الإثبات تماماً ويثبّت اسم شركتك في تذييل الطباعة وبيانات الملكية المدمجة، شهادة ترخيص وفاتورة، ودعم فني مباشر).
-- **الباقات وطلب عرض سعر (Quote):** راجع [**COMMERCIAL.ar.md**](COMMERCIAL.ar.md) ([English](COMMERCIAL.md)) لتفاصيل باقات **Small Office (≤5)** و**Company (≤20)** و**Enterprise (20+)** (مع تسعير محلي مخصص لمصر عبر InstaPay أو تحويل بنكي)، أو راسلني على [**kareem@kareemsafwat.com**](mailto:kareem@kareemsafwat.com) أو عبر **LinkedIn** ([kareemsafwat.com](https://kareemsafwat.com)).
+- **الباقات وطلب عرض سعر (Quote):** راجع [**COMMERCIAL.ar.md**](COMMERCIAL.ar.md) ([English](COMMERCIAL.md)) لتفاصيل باقات **Small Office (≤5)** و**Company (≤20)** و**Enterprise (20+)** (مع تسعير محلي مخصص لمصر عبر InstaPay أو تحويل بنكي)، أو راسلني على [**kareem@kareemsafwat.com**](mailto:kareem@kareemsafwat.com) أو عبر [kareemsafwat.com/openqto](https://kareemsafwat.com/openqto).
 
 راجع [NOTICE](NOTICE) و[TRADEMARKS.md](TRADEMARKS.md) لتفاصيل حقوق المكتبات والعلامة التجارية.
 
