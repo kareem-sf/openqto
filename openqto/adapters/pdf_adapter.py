@@ -49,7 +49,7 @@ from ..pdf_raster import (
     analyze_pdf_page_raster_and_hybrid,
     probe_pdf_capabilities,
 )
-from ..pdf_scale import PDFScaleCalibrationResult, calibrate_pdf_page_scale
+from ..pdf_scale import ANISOTROPIC_DRIFT_BLOCK_PCT, PDFScaleCalibrationResult, calibrate_pdf_page_scale
 from ..pdf_stream import PDFPageVectorData, parse_pdf_page_vectors
 from ..pdf_text import (
     PDFTextSpan,
@@ -350,7 +350,7 @@ class PDFAdapter(BaseQTOAdapter):
                         )
                     )
 
-                if cal.has_scale_mismatch:
+                if cal.has_scale_mismatch and cal.verified_scale_to_m is not None and cal.verified_scale_den is not None:
                     all_defects.append(
                         DefectItem(
                             code="PDF_SCALE_MISMATCH",
@@ -366,6 +366,7 @@ class PDFAdapter(BaseQTOAdapter):
                     )
 
                 if cal.anisotropic_drift_pct > 2.0:
+                    aniso_blocked = cal.anisotropic_drift_pct > ANISOTROPIC_DRIFT_BLOCK_PCT
                     all_defects.append(
                         DefectItem(
                             code="PDF_ANISOTROPIC_SCALE_DRIFT",
@@ -373,9 +374,19 @@ class PDFAdapter(BaseQTOAdapter):
                             category="SCALE",
                             message=(
                                 f"Page {global_page_idx} ({src_path.name}) exhibits {cal.anisotropic_drift_pct:.1f}% "
-                                "X-vs-Y scale distortion across orthogonal dimensions."
+                                "X-vs-Y scale distortion across orthogonal dimensions"
+                                + (
+                                    f" (exceeds {ANISOTROPIC_DRIFT_BLOCK_PCT:.1f}% safety limit; scale kept UNVERIFIED until "
+                                    "cropped to a single-scale region_bbox with calibration_anchors or confirmed under STRICT_EITL)."
+                                    if aniso_blocked
+                                    else "."
+                                )
                             ),
-                            metrics={"page_index": global_page_idx, "anisotropic_drift_pct": cal.anisotropic_drift_pct},
+                            metrics={
+                                "page_index": global_page_idx,
+                                "anisotropic_drift_pct": round(cal.anisotropic_drift_pct, 2),
+                                "blocked_auto_calibration": aniso_blocked,
+                            },
                         )
                     )
 
@@ -612,7 +623,13 @@ class PDFAdapter(BaseQTOAdapter):
                         # clean calibration into BOTH verified_scale_to_m AND calibration_evidence so validate stays consistent!
                         vp_cal_dict = v_cal.to_dict()
                         vp_verified_scale = v_cal.verified_scale_to_m
-                        if vp_verified_scale is None and not cal.has_scale_mismatch and cal.verified_scale_to_m is not None:
+                        if (
+                            vp_verified_scale is None
+                            and v_cal.anisotropic_drift_pct <= ANISOTROPIC_DRIFT_BLOCK_PCT
+                            and not cal.has_scale_mismatch
+                            and cal.anisotropic_drift_pct <= ANISOTROPIC_DRIFT_BLOCK_PCT
+                            and cal.verified_scale_to_m is not None
+                        ):
                             vp_verified_scale = cal.stated_scale_to_m or cal.verified_scale_to_m
                             vp_cal_dict["stated_scale_text"] = vp_cal_dict.get("stated_scale_text") or cal.stated_scale_text
                             vp_cal_dict["stated_scale_den"] = vp_cal_dict.get("stated_scale_den") or (round(cal.stated_scale_den, 3) if cal.stated_scale_den else None)

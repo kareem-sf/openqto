@@ -1446,6 +1446,9 @@ def test_cycle2_nts_boilerplate_anisotropy_cavity_wall_and_pipe_pairing(tmp_path
     insp_w = create_adapter([pdf_w]).inspect().to_dict()
     cal_w = insp_w["intelligence"]["pdf_calibration"]["pages"][0]["calibration"]
     assert cal_w["anisotropic_drift_pct"] >= 6.0, f"Expected >=6% anisotropic drift, got {cal_w}"
+    assert cal_w["verification_method"] == "UNVERIFIED"
+    assert cal_w["calibration_confidence"] == "UNVERIFIED"
+    assert cal_w["verified_scale_to_m"] is None
 
     # 3. 4-line 300mm cavity wall (outer brick + 100mm cavity + inner block) MUST collapse to ~10.0 m (1x, NOT 20.0 m!)
     cavity_segs = [
@@ -1786,6 +1789,121 @@ def test_cycle3_dual_rapidocr_backend_parsing(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(pdf_raster, "_get_rapidocr", lambda: _MockRapidOnnxV1())
     out_v1, eng_v1 = pdf_raster._run_ocr_raw(dummy_img)
     assert eng_v1 == "rapidocr" and len(out_v1) == 1 and out_v1[0][1] == "15000" and abs(out_v1[0][2] - 0.95) < 1e-6
+
+
+def test_anisotropic_drift_blocks_delegated_and_unconfirmed_eitl(tmp_path: Path) -> None:
+    """Severe X-vs-Y scale drift (>5%) downgrades scale to UNVERIFIED and blocks Check 8 until calibrated or confirmed."""
+    # 1. Build a sheet with +8% X-vs-Y distortion (anisotropic_drift_pct ~7.7% > 5.0% safety limit)
+    stream_w = (
+        "q 0 0 0 RG 0.5 w\n"
+        "/OC /L1 BDC\n"
+        + _line_cmd(40.0, 140.0, 148.0, 140.0)
+        + _line_cmd(40.0, 148.0, 148.0, 148.0)
+        + _line_cmd(30.0, 40.0, 30.0, 120.0)
+        + _line_cmd(22.0, 40.0, 22.0, 120.0)
+        + _text_cmd(88.0, 142.0, "10.00 m", 5.0)
+        + _text_cmd(88.0, 150.0, "10.00 m", 5.0)
+        + _text_cmd(25.0, 78.0, "8.00 m", 5.0)
+        + _text_cmd(15.0, 78.0, "8.00 m", 5.0)
+        + _text_cmd(40.0, 15.0, "FLOOR PLAN SCALE 1:100", 7.0)
+        + "EMC\n"
+        + "/OC /L2 BDC\n"
+        + _rect_cmd(50.0, 50.0, 40.0, 30.0, "S")
+        + "EMC\nQ\n"
+    )
+    pdf_w = _build_raw_pdf(
+        tmp_path / "aniso_gate.pdf",
+        [{"w_mm": 220.0, "h_mm": 180.0, "ocgs": {"L1": "A-DIMS", "L2": "A-SLAB"}, "stream": stream_w}],
+    )
+    insp = create_adapter([pdf_w]).inspect().to_dict()
+    cal = insp["intelligence"]["pdf_calibration"]["pages"][0]["calibration"]
+    assert cal["anisotropic_drift_pct"] > 5.0
+    assert cal["verification_method"] == "UNVERIFIED"
+    assert cal["calibration_confidence"] == "UNVERIFIED"
+    assert cal["verified_scale_to_m"] is None
+    aniso_defs = [d for d in insp["defects"] if d["code"] == "PDF_ANISOTROPIC_SCALE_DRIFT"]
+    assert len(aniso_defs) == 1 and aniso_defs[0]["metrics"]["blocked_auto_calibration"] is True
+
+    def _mk_mapping(mode: str, **extra: object) -> dict:
+        disps = {
+            lp["name"]: (
+                {
+                    "status": "MAPPED",
+                    "code": "03 30 00",
+                    "title": "Floor Slab",
+                    "discipline": "Structural",
+                    "measurement_mode": "closed_polygon_area",
+                }
+                if lp["name"] == "A-SLAB"
+                else {"status": "EXCLUDED"}
+            )
+            for lp in insp["layers_or_classes"]
+        }
+        m: dict = {
+            "inspection_id": insp["inspection_id"],
+            "source_sha256": insp["source_sha256"],
+            "unit_scale_to_m": 0.1,
+            "mom_standard": "POMI",
+            "approval": {
+                "status": "APPROVED",
+                "mode": mode,
+                "authorized_by": "Lead QS",
+                "confirmation_statement": "APPROVED",
+            },
+            "dispositions": disps,
+        }
+        m.update(extra)
+        return m
+
+    # (a) DELEGATED_BEST_PRACTICES without calibration_anchors MUST block (even with acknowledge_scale_mismatch=True)
+    with pytest.raises(EITLGateError) as exc_del:
+        validate_mapping_contract(insp, _mk_mapping("DELEGATED_BEST_PRACTICES", acknowledge_scale_mismatch=True), [pdf_w])
+    assert exc_del.value.code == "E_PDF_UNVERIFIED_SCALE"
+    assert any("PDF_ANISOTROPIC_SCALE_DRIFT" in v for v in exc_del.value.violations)
+
+    # (b) DELEGATED_BEST_PRACTICES WITH two-point calibration_anchors matching unit_scale_to_m MUST pass
+    anc_ok = [{"p1_mm": [30.0, 40.0], "p2_mm": [30.0, 120.0], "real_length_m": 8.0, "label": "Y-axis verified 8.00 m"}]
+    validate_mapping_contract(insp, _mk_mapping("DELEGATED_BEST_PRACTICES", calibration_anchors=anc_ok), [pdf_w])
+
+    # (c) STRICT_EITL without confirmation or anchors MUST block
+    with pytest.raises(EITLGateError) as exc_eitl:
+        validate_mapping_contract(insp, _mk_mapping("STRICT_EITL"), [pdf_w])
+    assert exc_eitl.value.code == "E_PDF_UNVERIFIED_SCALE"
+    assert any("PDF_ANISOTROPIC_SCALE_DRIFT" in v for v in exc_eitl.value.violations)
+
+    # (d) STRICT_EITL with explicit engineer confirmation MUST pass
+    validate_mapping_contract(insp, _mk_mapping("STRICT_EITL", acknowledge_scale_mismatch=True), [pdf_w])
+
+    # 2. Moderate drift (3.0%, between 2.0% warning and 5.0% safety limit) warns but remains DIM_PAIR_VERIFIED
+    stream_ok = (
+        "q 0 0 0 RG 0.5 w\n"
+        "/OC /L1 BDC\n"
+        + _line_cmd(40.0, 140.0, 143.0, 140.0)
+        + _line_cmd(40.0, 148.0, 143.0, 148.0)
+        + _line_cmd(30.0, 40.0, 30.0, 120.0)
+        + _line_cmd(22.0, 40.0, 22.0, 120.0)
+        + _text_cmd(88.0, 142.0, "10.00 m", 5.0)
+        + _text_cmd(88.0, 150.0, "10.00 m", 5.0)
+        + _text_cmd(25.0, 78.0, "8.00 m", 5.0)
+        + _text_cmd(15.0, 78.0, "8.00 m", 5.0)
+        + _text_cmd(40.0, 15.0, "FLOOR PLAN SCALE 1:100", 7.0)
+        + "EMC\n"
+        + "/OC /L2 BDC\n"
+        + _rect_cmd(50.0, 50.0, 40.0, 30.0, "S")
+        + "EMC\nQ\n"
+    )
+    pdf_ok = _build_raw_pdf(
+        tmp_path / "aniso_warn_only.pdf",
+        [{"w_mm": 220.0, "h_mm": 180.0, "ocgs": {"L1": "A-DIMS", "L2": "A-SLAB"}, "stream": stream_ok}],
+    )
+    insp_ok = create_adapter([pdf_ok]).inspect().to_dict()
+    cal_ok = insp_ok["intelligence"]["pdf_calibration"]["pages"][0]["calibration"]
+    assert 2.0 < cal_ok["anisotropic_drift_pct"] <= 5.0
+    assert cal_ok["verification_method"] == "DIM_PAIR_VERIFIED"
+    assert cal_ok["verified_scale_to_m"] is not None
+    warn_defs = [d for d in insp_ok["defects"] if d["code"] == "PDF_ANISOTROPIC_SCALE_DRIFT"]
+    assert len(warn_defs) == 1 and warn_defs[0]["metrics"]["blocked_auto_calibration"] is False
+
 
 
 
