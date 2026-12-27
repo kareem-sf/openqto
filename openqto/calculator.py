@@ -39,7 +39,7 @@ from .models import (
     VisualProofMode,
 )
 from .mom_rules import resolve_mom_rules
-from .pdf_scale import resolve_manual_calibration_anchors
+from .pdf_scale import ANISOTROPIC_DRIFT_BLOCK_PCT, resolve_manual_calibration_anchors
 from .visualizer import render_dxf_quantity_proofs, render_ifc_quantity_proofs
 
 
@@ -472,8 +472,30 @@ def validate_mapping_contract(
             pcal = v_cal if (len(views) > 1 and v_cal.get("verification_method")) else (prec.get("calibration") or {})
             v_method = str(pcal.get("verification_method") or "UNVERIFIED")
             ver_s = pcal.get("verified_scale_to_m")
+            aniso_drift = float(pcal.get("anisotropic_drift_pct") or 0.0)
 
-            if bool(pcal.get("has_scale_mismatch", False)):
+            if aniso_drift > ANISOTROPIC_DRIFT_BLOCK_PCT:
+                if manual_scale is None and (
+                    approval_mode == "DELEGATED_BEST_PRACTICES" or (not ack_mismatch and not ack_unverified)
+                ):
+                    if approval_mode == "DELEGATED_BEST_PRACTICES":
+                        violations.append(
+                            f"{prefix}E_PDF_UNVERIFIED_SCALE: Page {p_idx} has PDF_ANISOTROPIC_SCALE_DRIFT "
+                            f"({aniso_drift:.1f}% X-vs-Y scale divergence > {ANISOTROPIC_DRIFT_BLOCK_PCT:.1f}%, "
+                            "indicating scan distortion or mixed-scale views on one sheet); "
+                            "DELEGATED_BEST_PRACTICES requires cropping to a single-scale region_bbox with "
+                            "two-point calibration_anchors (plus matching unit_scale_to_m) or switching to "
+                            "approval.mode='STRICT_EITL' with explicit engineer confirmation."
+                        )
+                    else:
+                        violations.append(
+                            f"{prefix}E_PDF_UNVERIFIED_SCALE: Page {p_idx} has PDF_ANISOTROPIC_SCALE_DRIFT "
+                            f"({aniso_drift:.1f}% X-vs-Y scale divergence > {ANISOTROPIC_DRIFT_BLOCK_PCT:.1f}%, "
+                            "indicating scan distortion or mixed-scale views on one sheet); "
+                            "crop with region_bbox + two-point calibration_anchors, or provide explicit engineer "
+                            "acknowledge_scale_mismatch=true / acknowledge_unverified_scale=true."
+                        )
+            elif bool(pcal.get("has_scale_mismatch", False)):
                 if manual_scale is None and not ack_mismatch and (not scale_ev_ref or scale_ev_ref not in verified_scale_refs):
                     ver_s_str = f"{float(ver_s):.6f}" if isinstance(ver_s, (int, float)) else "unknown"
                     violations.append(

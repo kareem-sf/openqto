@@ -118,6 +118,8 @@ class PDFScaleCalibrationResult:
         }
 
 
+ANISOTROPIC_DRIFT_BLOCK_PCT = 5.0
+
 SLOPE_OR_MIX_RATIO_RE = re.compile(
     r"\b(?:slope|fall|grade|gradient|pitch|ramp|batter|camber|mix|mortar|concrete|ratio)\b",
     re.IGNORECASE,
@@ -946,6 +948,15 @@ def calibrate_pdf_page_scale(
         # Verified geometric scale anchors disprove stray NTS labels on corner details/notes!
         if has_sb or len(best_cluster) >= 2:
             res.is_nts = False
+
+        # Hard safety guard: severe X-vs-Y distortion or mixed-scale views on one unclipped sheet
+        # (> ANISOTROPIC_DRIFT_BLOCK_PCT) cannot be certified as a single uniform page scale.
+        if res.anisotropic_drift_pct > ANISOTROPIC_DRIFT_BLOCK_PCT:
+            res.verified_scale_to_m = None
+            res.verified_scale_den = None
+            res.verification_method = "UNVERIFIED"
+            res.calibration_confidence = "UNVERIFIED"
+            return res
 
         res.verification_method = "SCALE_BAR_VERIFIED" if has_sb else "DIM_PAIR_VERIFIED"
         all_bare_only = all(parse_dimension_string_to_m(a.label)[1].startswith("bare") for a in best_cluster if a.source != "SCALE_BAR")
