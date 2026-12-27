@@ -68,7 +68,7 @@ def _cmd_keygen(args: argparse.Namespace) -> int:
     except OSError:
         pass
 
-    print(f"Saved private signing key to: {out_path} (KEEP PRIVATE — NEVER COMMIT!)")
+    print(f"Saved private signing key to: {out_path} (KEEP PRIVATE - NEVER COMMIT!)")
     print("")
     print("Paste this line into openqto/licensing.py:")
     print(f'OFFICIAL_PUBLIC_KEY_B64 = "{pub_b64}"')

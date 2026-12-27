@@ -644,9 +644,35 @@ class PDFAdapter(BaseQTOAdapter):
                             "HIGH" if (ev_sub or sr_sub != "PLAN" or (vp_has_ocg and len(vp_layer_counts) >= 3)) else "AMBIGUOUS"
                         )
                         sub_views_added += 1
+                        sub_view_id = f"PDF_P{global_page_idx:02d}_{sub_vp_tag}{sub_views_added}"
+                        if v_cal.anisotropic_drift_pct > 2.0:
+                            vp_aniso_blocked = v_cal.anisotropic_drift_pct > ANISOTROPIC_DRIFT_BLOCK_PCT
+                            all_defects.append(
+                                DefectItem(
+                                    code="PDF_ANISOTROPIC_SCALE_DRIFT",
+                                    severity="HIGH",
+                                    category="SCALE",
+                                    message=(
+                                        f"View '{sub_view_id}' on Page {global_page_idx} ({src_path.name}) exhibits "
+                                        f"{v_cal.anisotropic_drift_pct:.1f}% X-vs-Y scale distortion across orthogonal dimensions"
+                                        + (
+                                            f" (exceeds {ANISOTROPIC_DRIFT_BLOCK_PCT:.1f}% safety limit; scale kept UNVERIFIED until "
+                                            "cropped to a single-scale region_bbox with calibration_anchors or confirmed under STRICT_EITL)."
+                                            if vp_aniso_blocked
+                                            else "."
+                                        )
+                                    ),
+                                    metrics={
+                                        "page_index": global_page_idx,
+                                        "view_id": sub_view_id,
+                                        "anisotropic_drift_pct": round(v_cal.anisotropic_drift_pct, 2),
+                                        "blocked_auto_calibration": vp_aniso_blocked,
+                                    },
+                                )
+                            )
                         all_views.append(
                             ViewCluster(
-                                view_id=f"PDF_P{global_page_idx:02d}_{sub_vp_tag}{sub_views_added}",
+                                view_id=sub_view_id,
                                 view_type=vt_sub,
                                 title=ev_sub[0] if ev_sub else f"{src_path.stem} Page {local_p} {sub_vp_tag}{sub_views_added}",
                                 bbox=[round(vx0 + x_off, 3), round(vy0, 3), round(vx1 + x_off, 3), round(vy1, 3)],

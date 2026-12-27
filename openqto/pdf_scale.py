@@ -498,7 +498,7 @@ def match_dimension_anchors(
         has_direct_r = any(abs(pc - s1) <= 0.8 for pc in near_perp_xs)
         return s0, s1, (has_direct_l and has_direct_r)
 
-    # Stitch ANSI broken-around-text collinear dimension-line pairs (|--- 12'-6" ---|) so centered text bridges both halves!
+    # Stitch ANSI broken-around-text collinear dimension-line pairs ([--- 12'-6" ---]) so centered text bridges both halves!
     def _stitch_broken_around_text(
         segs: list[tuple[float, float, float]],
         is_horiz: bool,
@@ -649,14 +649,20 @@ def resolve_manual_calibration_anchors(raw_anchors: list[dict[str, Any]]) -> tup
         p1 = entry.get("p1_mm")
         p2 = entry.get("p2_mm")
         real_m = entry.get("real_length_m")
+        def _valid_pt(pt: Any) -> bool:
+            return (
+                isinstance(pt, list)
+                and len(pt) == 2
+                and all(not isinstance(c, bool) and isinstance(c, (int, float)) and math.isfinite(float(c)) for c in pt)
+            )
+
         if (
-            not isinstance(p1, list)
-            or len(p1) != 2
-            or not isinstance(p2, list)
-            or len(p2) != 2
+            not _valid_pt(p1)
+            or not _valid_pt(p2)
             or isinstance(real_m, bool)
             or not isinstance(real_m, (int, float))
-            or real_m <= 0
+            or not math.isfinite(float(real_m))
+            or float(real_m) <= 0
         ):
             errors.append(f"calibration_anchors[{idx - 1}] requires valid p1_mm=[x,y], p2_mm=[x,y], and positive real_length_m.")
             continue
