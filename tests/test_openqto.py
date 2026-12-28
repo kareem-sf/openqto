@@ -630,8 +630,14 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     )
     assert "kareemsafwat.com" not in all_free_cells
     assert "Free Personal & Solo" not in all_free_cells
-    assert "Free Personal && Solo Edition" in (ws_free.oddFooter.center.text or "")
-    assert "© 2026 Kareem Safwat (kareemsafwat.com)" in (ws_free.oddFooter.center.text or "")
+    assert (
+        ws_free.oddFooter.center.text
+        == "OpenQTO · Free Personal && Solo Edition · © 2026 Kareem Safwat (kareemsafwat.com)"
+    )
+    assert (
+        free_lic.print_footer_text(rtl=True)
+        == "OpenQTO · النسخة المجانية للاستخدام الشخصي والمستقل · © 2026 Kareem Safwat (kareemsafwat.com)"
+    )
     assert wb_free["_OpenQTO_Audit"].sheet_state == "veryHidden"
 
     free_report = licensing.inspect_deliverable_provenance(free_xlsx)
@@ -644,12 +650,15 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     assert free_report["layers"]["sheets_with_background_watermark"] == 1
     assert free_report["layers"]["sheets_with_print_watermark"] == 1
     assert free_report["layers"]["core_properties"]["creator"] == "Kareem Safwat (OpenQTO)"
+    assert "Commercial office or company use requires a license" in free_report["layers"]["core_properties"]["description"]
     assert free_report["layers"]["app_properties"]["Company"] == "Kareem Safwat (kareemsafwat.com) - OpenQTO"
     assert free_report["layers"]["custom_properties"]["OpenQTO_Edition"] == "FREE_NONCOMMERCIAL_SOLO"
     assert free_report["layers"]["custom_properties"]["OpenQTO_Author"] == "Kareem Safwat"
     assert free_report["layers"]["custom_properties"]["OpenQTO_Copyright"] == "© 2026 Kareem Safwat (https://kareemsafwat.com)"
+    assert "Commercial office or company use requires a license" in free_report["layers"]["custom_properties"]["OpenQTO_License_Notice"]
     assert free_report["layers"]["audit_sheet_properties"]["OpenQTO_Author"] == "Kareem Safwat"
     assert free_report["layers"]["audit_sheet_properties"]["OpenQTO_Copyright"] == "© 2026 Kareem Safwat (https://kareemsafwat.com)"
+    assert "Commercial office or company use requires a license" in free_report["layers"]["audit_sheet_properties"]["OpenQTO_License_Notice"]
 
     # Proof PNG carries embedded Free provenance metadata
     free_png = next(free_proofs_dir.glob("*.png"))
@@ -659,6 +668,7 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     assert free_png_report["is_commercial"] is False
     assert free_png_report["layers"]["png_metadata"]["Author"] == "Kareem Safwat"
     assert "© 2026 Kareem Safwat (https://kareemsafwat.com)" in free_png_report["layers"]["png_metadata"]["Copyright"]
+    assert "Commercial office use requires a license" in free_png_report["layers"]["png_metadata"]["Copyright"]
 
     # ZIP package carries archive comment and consistent multi-layer provenance
     free_zip = package_qto_deliverable_zip(
@@ -675,6 +685,7 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     assert free_zip_report["tamper_indicators"] == []
     assert "FREE_NONCOMMERCIAL_SOLO" in free_zip_report["layers"]["zip_comment"]
     assert "Copyright: © 2026 Kareem Safwat (https://kareemsafwat.com)" in free_zip_report["layers"]["zip_comment"]
+    assert "Commercial office or company use requires a license" in free_zip_report["layers"]["zip_comment"]
 
     # Stripping docProps/custom.xml is detected via the veryHidden audit sheet
     stripped_xlsx = tmp_path / "free_stripped.xlsx"
@@ -714,8 +725,10 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     )
     assert "Licensed to:" not in all_comm_cells
     assert "Free Personal" not in all_comm_cells
-    assert "A&&B Consulting Engineers" in (ws_comm.oddFooter.center.text or "")
-    assert "© 2026 Kareem Safwat (kareemsafwat.com)" in (ws_comm.oddFooter.center.text or "")
+    assert (
+        ws_comm.oddFooter.center.text
+        == "Licensed to: A&&B Consulting Engineers (OQTO-2026-0001) · OpenQTO · © 2026 Kareem Safwat (kareemsafwat.com)"
+    )
     assert "\u2014" not in (ws_comm.oddFooter.center.text or "") and "|" not in (ws_comm.oddFooter.center.text or "")
 
     comm_report = licensing.inspect_deliverable_provenance(comm_xlsx)
@@ -749,8 +762,10 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
         license_info=active,
     )
     ws_ar = openpyxl.load_workbook(str(ar_xlsx), data_only=False).active
-    assert "مرخّص لـ: A&&B Consulting Engineers" in (ws_ar.oddFooter.center.text or "")
-    assert "© 2026 Kareem Safwat (kareemsafwat.com)" in (ws_ar.oddFooter.center.text or "")
+    assert (
+        ws_ar.oddFooter.center.text
+        == "مرخّص لـ: A&&B Consulting Engineers (OQTO-2026-0001) · OpenQTO · © 2026 Kareem Safwat (kareemsafwat.com)"
+    )
     assert "مرخّص لـ:" not in str(ws_ar.cell(row=ws_ar.max_row, column=1).value or "")
 
     # 4. Verify OPENQTO_SKILL_DIR auto-discovery (branded openqto-skill-<company>.zip workflow) & CLI commands
