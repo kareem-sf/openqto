@@ -392,8 +392,8 @@ class LicenseInfo:
         """Returns compact page footer text for Excel print / PDF export."""
         if self.status == "COMMERCIAL_ACTIVE":
             if rtl:
-                return f"مرخّص لـ: {self.licensee} ({self.license_id}) - OpenQTO · {COPYRIGHT_NOTICE_COMPACT}"
-            return f"Licensed to: {self.licensee} ({self.license_id}) - OpenQTO · {COPYRIGHT_NOTICE_COMPACT}"
+                return f"مرخّص لـ: {self.licensee} ({self.license_id}) · OpenQTO · {COPYRIGHT_NOTICE_COMPACT}"
+            return f"Licensed to: {self.licensee} ({self.license_id}) · OpenQTO · {COPYRIGHT_NOTICE_COMPACT}"
         if self.status == "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED":
             if rtl:
                 return (
@@ -405,14 +405,8 @@ class LicenseInfo:
                 f" · {COPYRIGHT_NOTICE_COMPACT}"
             )
         if rtl:
-            return (
-                "OpenQTO - النسخة المجانية للاستخدام الشخصي والمستقل فقط "
-                f"(استخدام المكاتب والشركات يتطلب رخصة تجارية) · {COPYRIGHT_NOTICE_COMPACT}"
-            )
-        return (
-            "OpenQTO - Free Personal & Solo Edition (Commercial office use requires a license)"
-            f" · {COPYRIGHT_NOTICE_COMPACT}"
-        )
+            return f"OpenQTO · النسخة المجانية للاستخدام الشخصي والمستقل · {COPYRIGHT_NOTICE_COMPACT}"
+        return f"OpenQTO · Free Personal & Solo Edition · {COPYRIGHT_NOTICE_COMPACT}"
 
     def watermark_lines(self) -> tuple[str, str, str] | None:
         """Returns subtle background watermark lines for Free Edition, or None for an active Commercial License."""
