@@ -797,6 +797,100 @@ def test_rfc8032_ed25519_vectors_and_offline_commercial_licensing(
     assert cli_ins_comm["licensee"] == "A&B Consulting Engineers"
 
 
+def test_legacy_v005_provenance_digest_backward_compatibility(tmp_path: Path) -> None:
+    import hashlib
+    import json
+
+    from openqto import licensing
+    from openqto.excel_renderer import _finalize_ooxml_package, _populate_audit_provenance_worksheet
+
+    free_lic = licensing.LicenseInfo(status="FREE_NONCOMMERCIAL_SOLO", is_commercial=False)
+    legacy_v1_fields = (
+        "OpenQTO_Version",
+        "OpenQTO_Release_Date",
+        "OpenQTO_Edition",
+        "OpenQTO_Is_Commercial",
+        "OpenQTO_Licensee",
+        "OpenQTO_License_ID",
+        "OpenQTO_License_Tier",
+        "OpenQTO_Calculation_ID",
+        "OpenQTO_Source_SHA256",
+        "OpenQTO_Generated_UTC",
+    )
+
+    def _write_workbook(name: str, props: dict[str, str]) -> Path:
+        out_path = tmp_path / name
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "QTO_Sheet"
+        ws["A1"] = "Sample QTO"
+        _populate_audit_provenance_worksheet(wb, props)
+        wb.save(str(out_path))
+        _finalize_ooxml_package(out_path, active_license=free_lic, provenance_props=props)
+        return out_path
+
+    def _hash_legacy_10(props: dict[str, str]) -> str:
+        canonical = {k: str(props.get(k, "")) for k in legacy_v1_fields}
+        raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    # 1. Current 12-field workbook passes cleanly
+    new_props = free_lic.provenance_properties(
+        calculation_id="calc-new-001",
+        source_files=["villa.dxf"],
+        source_sha256="abc123",
+        mom_standard="POMI",
+        unit_scale_to_m=1.0,
+        generated_utc="2026-12-28T09:00:00Z",
+    )
+    new_xlsx = _write_workbook("new_12field.xlsx", new_props)
+    new_report = licensing.inspect_deliverable_provenance(new_xlsx)
+    assert new_report["digest_valid"] is True
+    assert new_report["tamper_indicators"] == []
+
+    # 2. Untouched legacy v0.0.5 10-field workbook (neither Author nor Copyright present) passes via fallback
+    legacy_props = {k: v for k, v in new_props.items() if k not in ("OpenQTO_Author", "OpenQTO_Copyright")}
+    legacy_props["OpenQTO_Provenance_Digest"] = _hash_legacy_10(legacy_props)
+    legacy_xlsx = _write_workbook("legacy_v005_10field.xlsx", legacy_props)
+    legacy_report = licensing.inspect_deliverable_provenance(legacy_xlsx)
+    assert legacy_report["openqto_detected"] is True
+    assert legacy_report["edition_status"] == "FREE_NONCOMMERCIAL_SOLO"
+    assert legacy_report["digest_valid"] is True
+    assert legacy_report["tamper_indicators"] == []
+    assert "OpenQTO_Author" not in legacy_report["layers"]["custom_properties"]
+    assert "OpenQTO_Copyright" not in legacy_report["layers"]["custom_properties"]
+
+    # 3. Tampered legacy 10-field workbook (metadata altered after digest) still fails
+    legacy_tampered = dict(legacy_props)
+    legacy_tampered["OpenQTO_Licensee"] = "Altered Corp"
+    legacy_tampered_xlsx = _write_workbook("legacy_tampered.xlsx", legacy_tampered)
+    legacy_tampered_report = licensing.inspect_deliverable_provenance(legacy_tampered_xlsx)
+    assert legacy_tampered_report["digest_valid"] is False
+    assert any("digest mismatch" in t.lower() for t in legacy_tampered_report["tamper_indicators"])
+
+    # 4. 12-field workbook missing ONLY OpenQTO_Author (keeping 12-field digest) flags tamper
+    missing_author = {k: v for k, v in new_props.items() if k != "OpenQTO_Author"}
+    missing_author_xlsx = _write_workbook("missing_author.xlsx", missing_author)
+    missing_author_report = licensing.inspect_deliverable_provenance(missing_author_xlsx)
+    assert missing_author_report["digest_valid"] is False
+    assert any("digest mismatch" in t.lower() for t in missing_author_report["tamper_indicators"])
+
+    # 5. Workbook missing ONLY OpenQTO_Copyright (even with a 10-field digest) MUST NOT trigger fallback
+    missing_copyright = {k: v for k, v in new_props.items() if k != "OpenQTO_Copyright"}
+    missing_copyright["OpenQTO_Provenance_Digest"] = _hash_legacy_10(missing_copyright)
+    missing_copyright_xlsx = _write_workbook("missing_copyright.xlsx", missing_copyright)
+    missing_copyright_report = licensing.inspect_deliverable_provenance(missing_copyright_xlsx)
+    assert missing_copyright_report["digest_valid"] is False
+    assert any("digest mismatch" in t.lower() for t in missing_copyright_report["tamper_indicators"])
+
+    # 6. 12-field workbook stripped of BOTH Author and Copyright without re-hashing still flags tamper
+    stripped_both = {k: v for k, v in new_props.items() if k not in ("OpenQTO_Author", "OpenQTO_Copyright")}
+    stripped_both_xlsx = _write_workbook("stripped_both.xlsx", stripped_both)
+    stripped_both_report = licensing.inspect_deliverable_provenance(stripped_both_xlsx)
+    assert stripped_both_report["digest_valid"] is False
+    assert any("digest mismatch" in t.lower() for t in stripped_both_report["tamper_indicators"])
+
+
 def test_mislabeled_dxf_as_dwg_and_bundled_native_cadkit_loader(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

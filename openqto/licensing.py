@@ -509,6 +509,19 @@ class LicenseInfo:
         return ("\n".join(lines)).encode("utf-8")
 
 
+_LEGACY_DIGEST_FIELDS_V1: tuple[str, ...] = (
+    "OpenQTO_Version",
+    "OpenQTO_Release_Date",
+    "OpenQTO_Edition",
+    "OpenQTO_Is_Commercial",
+    "OpenQTO_Licensee",
+    "OpenQTO_License_ID",
+    "OpenQTO_License_Tier",
+    "OpenQTO_Calculation_ID",
+    "OpenQTO_Source_SHA256",
+    "OpenQTO_Generated_UTC",
+)
+
 _DIGEST_FIELDS: tuple[str, ...] = (
     "OpenQTO_Version",
     "OpenQTO_Release_Date",
@@ -525,9 +538,13 @@ _DIGEST_FIELDS: tuple[str, ...] = (
 )
 
 
-def compute_provenance_digest(props: dict[str, str]) -> str:
+def compute_provenance_digest(
+    props: dict[str, str],
+    *,
+    fields: Sequence[str] = _DIGEST_FIELDS,
+) -> str:
     """Computes a deterministic SHA-256 provenance digest over core attribution properties."""
-    canonical = {k: str(props.get(k, "")) for k in _DIGEST_FIELDS}
+    canonical = {k: str(props.get(k, "")) for k in fields}
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -1002,9 +1019,17 @@ def _inspect_xlsx_bytes(raw: bytes, *, source_name: str) -> dict[str, Any]:
         license_id = primary_props.get("OpenQTO_License_ID", "")
 
         digest_valid: bool | None = None
-        if primary_props.get("OpenQTO_Provenance_Digest"):
+        recorded_digest = primary_props.get("OpenQTO_Provenance_Digest")
+        if recorded_digest:
             expected = compute_provenance_digest(primary_props)
-            digest_valid = primary_props.get("OpenQTO_Provenance_Digest") == expected
+            digest_valid = recorded_digest == expected
+            if (
+                not digest_valid
+                and "OpenQTO_Author" not in primary_props
+                and "OpenQTO_Copyright" not in primary_props
+            ):
+                legacy_expected = compute_provenance_digest(primary_props, fields=_LEGACY_DIGEST_FIELDS_V1)
+                digest_valid = recorded_digest == legacy_expected
 
         tamper_indicators: list[str] = []
         if custom_props and audit_sheet_props:
