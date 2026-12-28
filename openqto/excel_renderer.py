@@ -21,7 +21,14 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import range_boundaries
 
-from .licensing import AUDIT_SHEET_NAME, LicenseInfo, resolve_active_license
+from .licensing import (
+    AUDIT_SHEET_NAME,
+    AUTHOR_DOMAIN,
+    AUTHOR_NAME,
+    COPYRIGHT_NOTICE,
+    LicenseInfo,
+    resolve_active_license,
+)
 from .models import DefectItem, QTOEntityRow, QTOGroupSummary, QTOPlanSection, QTOResult
 
 
@@ -172,7 +179,7 @@ def _find_clean_watermark_fonts() -> tuple[str | None, str | None]:
 
 
 def _generate_watermark_pngs(
-    lines: tuple[str, str],
+    lines: Sequence[str],
     png_meta: dict[str, str],
 ) -> tuple[bytes, bytes] | None:
     """Generates subtle diagonal Free-Edition watermark PNGs for Excel screen (<picture>) and print (&G header)."""
@@ -196,34 +203,48 @@ def _generate_watermark_pngs(
         if k and v:
             png_info.add_text(str(k), str(v))
 
-    title_txt, sub_txt = lines
+    title_txt = lines[0] if len(lines) >= 1 else "OpenQTO"
+    sub_txt = lines[1] if len(lines) >= 2 else ""
+    credit_txt = lines[2] if len(lines) >= 3 else ""
 
     def _render_canvas(
         width: int,
         height: int,
         title_size: int,
         sub_size: int,
+        credit_size: int,
         alpha_title: int,
         alpha_sub: int,
+        alpha_credit: int,
         *,
         transparent_bg: bool,
         dpi: tuple[int, int],
     ) -> bytes:
         font_t = _load_font(bold_path, title_size)
         font_s = _load_font(reg_path, sub_size)
+        font_c = _load_font(reg_path, credit_size)
         layer = Image.new("RGBA", (width, height), (255, 255, 255, 0))
         draw = ImageDraw.Draw(layer)
 
         tb = draw.textbbox((0, 0), title_txt, font=font_t)
-        sb = draw.textbbox((0, 0), sub_txt, font=font_s)
         tw, th = tb[2] - tb[0], tb[3] - tb[1]
+        sb = draw.textbbox((0, 0), sub_txt, font=font_s) if sub_txt else (0, 0, 0, 0)
         sw, sh = sb[2] - sb[0], sb[3] - sb[1]
-        gap = max(10, int(title_size * 0.32))
-        total_h = th + gap + sh
-        y0 = (height - total_h) // 2
+        cb = draw.textbbox((0, 0), credit_txt, font=font_c) if credit_txt else (0, 0, 0, 0)
+        cw, ch = cb[2] - cb[0], cb[3] - cb[1]
 
-        draw.text(((width - tw) // 2, y0), title_txt, fill=(17, 24, 39, alpha_title), font=font_t)
-        draw.text(((width - sw) // 2, y0 + th + gap), sub_txt, fill=(17, 24, 39, alpha_sub), font=font_s)
+        gap1 = max(10, int(title_size * 0.30)) if sub_txt else 0
+        gap2 = max(10, int(sub_size * 0.52)) if credit_txt else 0
+        total_h = th + gap1 + sh + gap2 + ch
+        y_cur = (height - total_h) // 2
+
+        draw.text(((width - tw) // 2, y_cur), title_txt, fill=(17, 24, 39, alpha_title), font=font_t)
+        y_cur += th + gap1
+        if sub_txt:
+            draw.text(((width - sw) // 2, y_cur), sub_txt, fill=(17, 24, 39, alpha_sub), font=font_s)
+            y_cur += sh + gap2
+        if credit_txt:
+            draw.text(((width - cw) // 2, y_cur), credit_txt, fill=(17, 24, 39, alpha_credit), font=font_c)
 
         rotated = layer.rotate(22, resample=Image.BICUBIC, expand=False)
         if transparent_bg:
@@ -242,8 +263,10 @@ def _generate_watermark_pngs(
         700,
         title_size=46,
         sub_size=21,
+        credit_size=18,
         alpha_title=22,
-        alpha_sub=19,
+        alpha_sub=20,
+        alpha_credit=20,
         transparent_bg=False,
         dpi=(96, 96),
     )
@@ -253,8 +276,10 @@ def _generate_watermark_pngs(
         760,
         title_size=62,
         sub_size=27,
+        credit_size=23,
         alpha_title=24,
-        alpha_sub=21,
+        alpha_sub=22,
+        alpha_credit=22,
         transparent_bg=True,
         dpi=(150, 150),
     )
@@ -379,7 +404,7 @@ def _finalize_ooxml_package(
     company_str = (
         active_license.licensee
         if active_license.licensee
-        else "OpenQTO (Free Personal & Solo Edition)"
+        else f"{AUTHOR_NAME} ({AUTHOR_DOMAIN}) - OpenQTO"
     )
 
     tmp_fd, tmp_name = tempfile.mkstemp(suffix=".xlsx", dir=str(xlsx_path.parent))
@@ -1571,15 +1596,15 @@ def render_single_sheet_qto_excel(
         mom_standard=result.mom_standard,
         unit_scale_to_m=result.unit_scale_to_m,
     )
-    wb.properties.creator = "OpenQTO"
-    wb.properties.lastModifiedBy = active_license.licensee or "OpenQTO"
+    wb.properties.creator = f"{AUTHOR_NAME} (OpenQTO)"
+    wb.properties.lastModifiedBy = active_license.licensee or f"{AUTHOR_NAME} (OpenQTO)"
     wb.properties.title = _clean_display_text(
         str(spec.get("banner_title") or (f"حصر الكميات - {src_stems}" if is_rtl else f"Quantity Take-Off - {src_stems}")),
         is_rtl=is_rtl,
     )
     wb.properties.subject = f"OpenQTO {active_license.status}"
-    wb.properties.description = active_license.excel_footer_text(rtl=is_rtl)
-    wb.properties.keywords = f"OpenQTO,{active_license.status},{active_license.license_id or 'FREE'}"
+    wb.properties.description = f"{active_license.excel_footer_text(rtl=is_rtl)} · {COPYRIGHT_NOTICE}"
+    wb.properties.keywords = f"OpenQTO,{active_license.status},{active_license.license_id or 'FREE'},{AUTHOR_NAME}"
     _populate_audit_provenance_worksheet(wb, provenance_props)
     wb.active = 0
 

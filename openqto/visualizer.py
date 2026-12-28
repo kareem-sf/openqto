@@ -38,17 +38,17 @@ def _apply_proof_attribution(
     """Applies subtle bottom-right corner attribution in Free Edition and returns embedded PNG metadata."""
     stamp = active_license.proof_stamp_text()
     if stamp:
-        fig.tight_layout(rect=(0.0, 0.036, 1.0, 1.0))
+        fig.tight_layout(rect=(0.0, 0.042, 1.0, 1.0))
         fig.text(
             0.988,
             0.011,
             stamp,
             ha="right",
             va="bottom",
-            fontsize=7.0,
+            fontsize=6.8,
             color="#64748B",
-            alpha=0.82,
-            bbox={"boxstyle": "round,pad=0.22", "fc": "#F8FAFC", "ec": "#CBD5E1", "lw": 0.6, "alpha": 0.88},
+            alpha=0.86,
+            bbox={"boxstyle": "round,pad=0.24", "fc": "#F8FAFC", "ec": "#CBD5E1", "lw": 0.6, "alpha": 0.90},
         )
     else:
         fig.tight_layout()
