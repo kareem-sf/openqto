@@ -33,6 +33,12 @@ from . import __release_date__, __version__
 LICENSE_SCHEMA = "openqto-license-v1"
 LICENSE_TOKEN_PREFIX = "OPENQTO-LIC-"
 DEFAULT_LICENSE_FILENAME = "openqto-license.json"
+AUTHOR_NAME = "Kareem Safwat"
+AUTHOR_WEBSITE = "https://kareemsafwat.com"
+AUTHOR_DOMAIN = "kareemsafwat.com"
+COPYRIGHT_NOTICE = f"© 2026 {AUTHOR_NAME} ({AUTHOR_WEBSITE})"
+COPYRIGHT_NOTICE_COMPACT = f"© 2026 {AUTHOR_NAME} ({AUTHOR_DOMAIN})"
+COPYRIGHT_WATERMARK_LINE = f"© 2026 {AUTHOR_NAME} · {AUTHOR_DOMAIN}"
 
 # Official Ed25519 public verification key (32 bytes, URL-safe base64 without padding).
 # Maintainer generates their private signing key offline via:
@@ -386,27 +392,39 @@ class LicenseInfo:
         """Returns compact page footer text for Excel print / PDF export."""
         if self.status == "COMMERCIAL_ACTIVE":
             if rtl:
-                return f"مرخّص لـ: {self.licensee} ({self.license_id}) - OpenQTO"
-            return f"Licensed to: {self.licensee} ({self.license_id}) - OpenQTO"
+                return f"مرخّص لـ: {self.licensee} ({self.license_id}) - OpenQTO · {COPYRIGHT_NOTICE_COMPACT}"
+            return f"Licensed to: {self.licensee} ({self.license_id}) - OpenQTO · {COPYRIGHT_NOTICE_COMPACT}"
         if self.status == "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED":
             if rtl:
-                return f"مرخّص لـ: {self.licensee} ({self.license_id})، انتهت التحديثات في {self.updates_until}"
-            return f"Licensed to: {self.licensee} ({self.license_id}), updates ended {self.updates_until}"
+                return (
+                    f"مرخّص لـ: {self.licensee} ({self.license_id})، انتهت التحديثات في {self.updates_until}"
+                    f" · {COPYRIGHT_NOTICE_COMPACT}"
+                )
+            return (
+                f"Licensed to: {self.licensee} ({self.license_id}), updates ended {self.updates_until}"
+                f" · {COPYRIGHT_NOTICE_COMPACT}"
+            )
         if rtl:
-            return "OpenQTO - النسخة المجانية للاستخدام الشخصي والمستقل فقط (استخدام المكاتب والشركات يتطلب رخصة تجارية)"
-        return "OpenQTO - Free Personal & Solo Edition (Commercial office use requires a license)"
+            return (
+                "OpenQTO - النسخة المجانية للاستخدام الشخصي والمستقل فقط "
+                f"(استخدام المكاتب والشركات يتطلب رخصة تجارية) · {COPYRIGHT_NOTICE_COMPACT}"
+            )
+        return (
+            "OpenQTO - Free Personal & Solo Edition (Commercial office use requires a license)"
+            f" · {COPYRIGHT_NOTICE_COMPACT}"
+        )
 
-    def watermark_lines(self) -> tuple[str, str] | None:
+    def watermark_lines(self) -> tuple[str, str, str] | None:
         """Returns subtle background watermark lines for Free Edition, or None for an active Commercial License."""
         if self.is_commercial:
             return None
-        return ("OpenQTO", "Free Personal & Solo Edition")
+        return ("OpenQTO", "Free Personal & Solo Edition", COPYRIGHT_WATERMARK_LINE)
 
     def proof_stamp_text(self) -> str | None:
         """Returns compact corner attribution text for visual proof PNGs in Free Edition, or None for Commercial."""
         if self.is_commercial:
             return None
-        return "OpenQTO - Free Personal & Solo Edition"
+        return f"OpenQTO | {COPYRIGHT_WATERMARK_LINE} | Free Personal & Solo Edition"
 
     def png_metadata(self, *, group_key: str = "") -> dict[str, str]:
         """Builds embedded PNG tEXt provenance metadata attached to every visual proof image."""
@@ -424,13 +442,14 @@ class LicenseInfo:
 
         meta: dict[str, str] = {
             "Software": f"OpenQTO {__version__}",
+            "Author": AUTHOR_NAME,
             "OpenQTO_Version": __version__,
             "OpenQTO_Release_Date": __release_date__,
             "OpenQTO_Edition": self.status,
             "OpenQTO_Licensee": licensee_lbl,
             "OpenQTO_License_ID": lic_id_lbl,
-            "Copyright": notice,
-            "Comment": f"{notice} (Group: {group_key})" if group_key else notice,
+            "Copyright": f"{COPYRIGHT_NOTICE} - {notice}",
+            "Comment": f"{notice} - {COPYRIGHT_NOTICE}" + (f" (Group: {group_key})" if group_key else ""),
         }
         return meta
 
@@ -455,6 +474,8 @@ class LicenseInfo:
         props: dict[str, str] = {
             "OpenQTO_Version": __version__,
             "OpenQTO_Release_Date": __release_date__,
+            "OpenQTO_Author": AUTHOR_NAME,
+            "OpenQTO_Copyright": COPYRIGHT_NOTICE,
             "OpenQTO_Edition": self.status,
             "OpenQTO_Is_Commercial": "true" if self.is_commercial else "false",
             "OpenQTO_Licensee": licensee_lbl,
@@ -482,6 +503,8 @@ class LicenseInfo:
         src_list = ", ".join(Path(p).name for p in source_files if str(p).strip()) or "N/A"
         lines = [
             f"OpenQTO {__version__} ({__release_date__})",
+            f"Author: {AUTHOR_NAME}",
+            f"Copyright: {COPYRIGHT_NOTICE}",
             f"Edition: {self.status}",
             f"Licensee: {self.licensee or 'Personal / Solo Freelancer'}",
             f"License ID: {self.license_id or 'NONE'}",
@@ -495,6 +518,8 @@ class LicenseInfo:
 _DIGEST_FIELDS: tuple[str, ...] = (
     "OpenQTO_Version",
     "OpenQTO_Release_Date",
+    "OpenQTO_Author",
+    "OpenQTO_Copyright",
     "OpenQTO_Edition",
     "OpenQTO_Is_Commercial",
     "OpenQTO_Licensee",
@@ -989,7 +1014,14 @@ def _inspect_xlsx_bytes(raw: bytes, *, source_name: str) -> dict[str, Any]:
 
         tamper_indicators: list[str] = []
         if custom_props and audit_sheet_props:
-            for key in ("OpenQTO_Edition", "OpenQTO_Licensee", "OpenQTO_License_ID", "OpenQTO_Provenance_Digest"):
+            for key in (
+                "OpenQTO_Author",
+                "OpenQTO_Copyright",
+                "OpenQTO_Edition",
+                "OpenQTO_Licensee",
+                "OpenQTO_License_ID",
+                "OpenQTO_Provenance_Digest",
+            ):
                 if custom_props.get(key) != audit_sheet_props.get(key):
                     tamper_indicators.append(f"Mismatch between custom.xml and {AUDIT_SHEET_NAME} on '{key}'.")
         elif audit_sheet_props and not custom_props:
@@ -1012,7 +1044,7 @@ def _inspect_xlsx_bytes(raw: bytes, *, source_name: str) -> dict[str, Any]:
 
         openqto_detected = bool(
             edition_status
-            or core_props.get("creator") == "OpenQTO"
+            or "OpenQTO" in core_props.get("creator", "")
             or app_props.get("Application") == "OpenQTO"
             or audit_sheet_state != "missing"
         )
