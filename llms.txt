@@ -3,7 +3,7 @@
 
 ## 1-Line Agent Bootstrap Protocol (Start Here When an Engineer Pastes This Repo URL)
 When an engineer pastes `Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.` (or Arabic equivalent), detect your runtime and follow the matching path immediately without asking the engineer to hunt through Settings menus:
-1. **Local / Desktop / Network-Enabled Agents (OpenBot, Claude Code, Cursor, Codex, Antigravity, Gemini CLI, Claude Desktop)**:
+1. **Local / Desktop / Network-Enabled Agents (Claude Code, Cursor, Antigravity, Gemini CLI, Claude Desktop)**:
    - Install directly from GitHub (no `git` or PyPI needed): `python -m pip install "openqto[all] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"` (fallback: `openqto[pdf]` or core `https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`).
    - Verify with `openqto --version`, read `skills/openqto/SKILL.md`, and greet the engineer using the Signature Technical Office Welcome in `SKILL.md`.
 2. **Offline Browser Chat Sandboxes (ChatGPT Web, Claude Web, Gemini Web where GitHub egress is blocked)**:
