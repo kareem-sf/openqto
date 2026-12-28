@@ -1,5 +1,14 @@
 # OpenQTO (v0.0.5)
-> Prompt-first deterministic 2D AutoCAD (DWG/DXF), PDF construction drawings (vector, flattened, hybrid, scanned blueprints, multi-page/multi-PDF packets), and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine and Universal Agent Skill for non-technical Quantity Surveyors and Engineers.
+> Prompt-first deterministic 2D AutoCAD (DWG/DXF), PDF construction drawings (vector, flattened, hybrid, scanned blueprints, multi-page/multi-PDF packets), and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine and Universal Agent Skill for Quantity Surveyors and Engineers.
+
+## 1-Line Agent Bootstrap Protocol (Start Here When an Engineer Pastes This Repo URL)
+When an engineer pastes `Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.` (or Arabic equivalent), detect your runtime and follow the matching path immediately without asking the engineer to hunt through Settings menus:
+1. **Local / Desktop / Network-Enabled Agents (OpenBot, Claude Code, Cursor, Codex, Antigravity, Gemini CLI, Claude Desktop)**:
+   - Install directly from GitHub (no `git` or PyPI needed): `python -m pip install "openqto[all] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"` (fallback: `openqto[pdf]` or core `https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`).
+   - Verify with `openqto --version`, read `skills/openqto/SKILL.md`, and greet the engineer using the Signature Technical Office Welcome in `SKILL.md`.
+2. **Offline Browser Chat Sandboxes (ChatGPT Web, Claude Web, Gemini Web where GitHub egress is blocked)**:
+   - Do NOT send the engineer through nested Settings menus. Reply in one friendly sentence asking them to download `https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip` and drop it straight into this chat alongside their `.dwg`/`.dxf`/`.pdf`/`.ifc` drawing.
+   - Once dropped in chat, unzip once to `/tmp/openqto_skill` and run `python /tmp/openqto_skill/openqto/scripts/openqto_run.py <inspect|disambiguate|validate|calculate> ...` completely offline.
 
 ## Installation & Distribution
 - **Offline Agent Skill Archive (Claude, ChatGPT, Gemini)**: [openqto-skill.zip](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) - bundles `openqto`, `ezdxf`, `pypdf`, native Linux `cp39-abi3` `pycadkit`, native Linux `pypdfium2`, and `cadkit-wasm` so binary `.dwg` (`R14`-`2026`), `.dxf`, `.pdf`, and `.ifc` files work out of the box offline across **Claude Free/Pro/Max/Team**, **ChatGPT Plus/Pro/Team**, and **Gemini** (note: **ChatGPT Free** may hit its daily Code Interpreter data-analysis quota mid-run).

@@ -24,11 +24,16 @@
   </a>
 </p>
 
-### Start in 10 Seconds (Zero Code: ChatGPT, Claude, or Gemini)
+### Start with One Prompt (Any AI Agent)
 
-1. **Download [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (`16 MB`, complete offline CAD, PDF & BIM bundle; do not unzip).
-2. **Upload once** in **ChatGPT, Claude, or Gemini** (under **Skills**, or attach directly in chat / Project files).
-3. **Drop any `.dwg`, `.dxf`, `.pdf`, or `.ifc` drawing and write:** `Take off this drawing`
+Paste this single line into **OpenBot, Claude, ChatGPT, Gemini, Cursor, Codex, or Antigravity** and let your agent handle setup end to end:
+
+```text
+Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
+```
+
+- **Desktop & coding agents (OpenBot, Claude Code, Cursor, Codex, Antigravity, Gemini CLI):** Your agent reads [`llms.txt`](llms.txt) and [`skills/openqto/SKILL.md`](skills/openqto/SKILL.md), installs OpenQTO automatically, and invites your first drawing.
+- **Browser chat sandboxes (ChatGPT Web, Claude Web, Gemini Web):** If your browser chat runs offline without GitHub access, simply drop [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`15.96 MB`, do not unzip) + your `.dwg`/`.dxf`/`.pdf`/`.ifc` drawing straight into the chat and write `Take off this drawing` (no nested Settings menus needed).
 
 **Live showcase, verified visual proofs & licensing:** [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto)
 
