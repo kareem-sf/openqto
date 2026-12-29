@@ -153,7 +153,11 @@ def render_pdf_page_rgb(
         doc = _pdfium.PdfDocument(str(pdf_path))
         try:
             page = doc[page_index_1based - 1]
-            pil_img = page.render(scale=dpi / 72.0).to_pil().convert("RGB")
+            bm = page.render(scale=dpi / 72.0)
+            try:
+                pil_img = bm.to_pil().convert("RGB")
+            finally:
+                bm.close()
             return np.asarray(pil_img, dtype=np.uint8)
         except Exception:
             pass
@@ -1100,7 +1104,10 @@ def analyze_pdf_page_raster_and_hybrid(
                         ]
                         for crop_rect, reg_mm in strips:
                             bm = pg.render(scale=scale_tb, crop=crop_rect)
-                            strip_rgb = np.asarray(bm.to_pil().convert("RGB"), dtype=np.uint8)
+                            try:
+                                strip_rgb = np.asarray(bm.to_pil().convert("RGB"), dtype=np.uint8)
+                            finally:
+                                bm.close()
                             raw_tb, eng_tb = _run_ocr_raw(strip_rgb)
                             if eng_tb:
                                 analysis.ocr_engine_used = eng_tb

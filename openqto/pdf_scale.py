@@ -539,6 +539,14 @@ def match_dimension_anchors(
     h_segs = _stitch_broken_around_text(h_segs, is_horiz=True)
     v_segs = _stitch_broken_around_text(v_segs, is_horiz=False)
 
+    # Spatial 1D bucketing on perpendicular axis (4 mm bins) preserves exact match & tie-break order without O(spans * segs)
+    h_buckets: dict[int, list[tuple[int, float, float, float]]] = defaultdict(list)
+    for h_idx, (hy, hx0, hx1) in enumerate(h_segs):
+        h_buckets[int(hy // 4.0)].append((h_idx, hy, hx0, hx1))
+    v_buckets: dict[int, list[tuple[int, float, float, float]]] = defaultdict(list)
+    for v_idx, (vx, vy0, vy1) in enumerate(v_segs):
+        v_buckets[int(vx // 4.0)].append((v_idx, vx, vy0, vy1))
+
     # Keep only the single best-scoring text match per unique geometric segment (1 segment = at most 1 anchor!)
     best_per_seg: dict[tuple[str, int, int, int], tuple[float, ScaleAnchorEvidence]] = {}
     for sp in spans:
@@ -556,29 +564,32 @@ def match_dimension_anchors(
         # Only trust bare numbers if they sit right on top of a clean isolated dimension line
         max_perp = 8.0 if unit_hint in ("imperial", "metric") else 5.0
 
-        best_h: tuple[float, float, float, float] | None = None
-        for y, x0, x1 in h_segs:
-            d_y = abs(sp.cy_mm - y)
-            if d_y <= max_perp and (x0 + (x1 - x0) * 0.12) <= sp.cx_mm <= (x1 - (x1 - x0) * 0.12):
-                center_err = abs(sp.cx_mm - (x0 + x1) * 0.5) / max(1.0, x1 - x0)
-                if center_err <= 0.35:
-                    score = d_y + center_err * 6.0
-                    if best_h is None or score < best_h[0]:
-                        best_h = (score, y, x0, x1)
+        best_h: tuple[float, int, float, float, float] | None = None
+        for bk in range(int((sp.cy_mm - max_perp) // 4.0), int((sp.cy_mm + max_perp) // 4.0) + 1):
+            for h_idx, y, x0, x1 in h_buckets.get(bk, ()):
+                d_y = abs(sp.cy_mm - y)
+                if d_y <= max_perp and (x0 + (x1 - x0) * 0.12) <= sp.cx_mm <= (x1 - (x1 - x0) * 0.12):
+                    center_err = abs(sp.cx_mm - (x0 + x1) * 0.5) / max(1.0, x1 - x0)
+                    if center_err <= 0.35:
+                        score = d_y + center_err * 6.0
+                        if best_h is None or score < best_h[0] or (score == best_h[0] and h_idx < best_h[1]):
+                            best_h = (score, h_idx, y, x0, x1)
 
-        best_v: tuple[float, float, float, float] | None = None
-        for x, y0, y1 in v_segs:
-            d_x = abs(sp.cx_mm - x)
-            if d_x <= max_perp + 4.0 and (y0 + (y1 - y0) * 0.12) <= sp.cy_mm <= (y1 - (y1 - y0) * 0.12):
-                center_err = abs(sp.cy_mm - (y0 + y1) * 0.5) / max(1.0, y1 - y0)
-                if center_err <= 0.35:
-                    score = d_x + center_err * 6.0
-                    if best_v is None or score < best_v[0]:
-                        best_v = (score, x, y0, y1)
+        best_v: tuple[float, int, float, float, float] | None = None
+        v_perp = max_perp + 4.0
+        for bk in range(int((sp.cx_mm - v_perp) // 4.0), int((sp.cx_mm + v_perp) // 4.0) + 1):
+            for v_idx, x, y0, y1 in v_buckets.get(bk, ()):
+                d_x = abs(sp.cx_mm - x)
+                if d_x <= v_perp and (y0 + (y1 - y0) * 0.12) <= sp.cy_mm <= (y1 - (y1 - y0) * 0.12):
+                    center_err = abs(sp.cy_mm - (y0 + y1) * 0.5) / max(1.0, y1 - y0)
+                    if center_err <= 0.35:
+                        score = d_x + center_err * 6.0
+                        if best_v is None or score < best_v[0] or (score == best_v[0] and v_idx < best_v[1]):
+                            best_v = (score, v_idx, x, y0, y1)
 
         chosen: tuple[tuple[str, int, int, int], float, ScaleAnchorEvidence] | None = None
         if best_h is not None and (best_v is None or best_h[0] <= best_v[0]):
-            sc, y, x0, x1 = best_h
+            sc, _, y, x0, x1 = best_h
             sx0, sx1, has_terms = _snap_gapped_and_check_terminators(y, x0, x1, all_v_lines)
             seg_mm = sx1 - sx0
             implied = val_m / seg_mm
@@ -604,7 +615,7 @@ def match_dimension_anchors(
                     ),
                 )
         elif best_v is not None:
-            sc, x, y0, y1 = best_v
+            sc, _, x, y0, y1 = best_v
             sy0, sy1, has_terms = _snap_gapped_and_check_terminators(x, y0, y1, all_h_lines)
             seg_mm = sy1 - sy0
             implied = val_m / seg_mm

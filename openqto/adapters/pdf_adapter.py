@@ -9,6 +9,7 @@ Integrates seamlessly alongside DXFAdapter and IFCAdapter through BaseQTOAdapter
 
 from __future__ import annotations
 
+import gc
 import logging
 import math
 import re
@@ -143,11 +144,19 @@ class PDFAdapter(BaseQTOAdapter):
         gap_mm = 200.0
 
         for src_path in self.source_paths:
+            src_sha = self.sha256 if len(self.source_paths) == 1 else compute_sha256([src_path])
             reader = PdfReader(str(src_path))
-            for local_p in range(1, len(reader.pages) + 1):
+            n_pages_doc = len(reader.pages)
+            for local_p in range(1, n_pages_doc + 1):
                 global_page_idx += 1
                 x_off = x_cursor_mm
-                vd: PDFPageVectorData = parse_pdf_page_vectors(reader, local_p, x_offset_mm=x_off)
+                vd: PDFPageVectorData = parse_pdf_page_vectors(
+                    reader,
+                    local_p,
+                    x_offset_mm=x_off,
+                    cache_key=src_sha,
+                    cache_dir=self.cache_dir,
+                )
                 self._off_ocgs.update(vd.off_ocg_names)
                 self._style_signatures.update(vd.style_signatures)
 
@@ -159,9 +168,16 @@ class PDFAdapter(BaseQTOAdapter):
                     vd.user_unit,
                     vd.rotate_deg,
                     x_offset_mm=x_off,
+                    raw_text_op_count=vd.raw_text_op_count,
                 )
                 for k, v in enc_stats.items():
                     enc_acc[k] += v
+
+                # Reclaim raw PDF stream & PdfReader buffers before PDFium rasterization on dense sheets
+                if vd.raw_path_op_count >= 100_000:
+                    if local_p == n_pages_doc and len(vd.images) == 0:
+                        reader.close()
+                    gc.collect()
 
                 # Classify page mode & run hybrid/scanned CV + OCR when needed
                 rast: PDFRasterAnalysis = analyze_pdf_page_raster_and_hybrid(

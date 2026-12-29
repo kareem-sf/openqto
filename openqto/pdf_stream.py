@@ -7,30 +7,331 @@ style-signature clustering for flattened PDFs, exact Bezier flattening, and User
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
-from collections import defaultdict
-from dataclasses import dataclass, field
+from collections import OrderedDict, defaultdict
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
 
-from ._geom_compat import LineString, Polygon, box
+from ._geom_compat import HAS_SHAPELY, LineString, MultiPolygon, Polygon, box
 from .geometry_ops import ExtractedGeomItem, assemble_compound_polygon
 
 PT_TO_MM = 25.4 / 72.0
 
-# Compiled bytes tokenizer skipping literal strings (...) and comments %... cleanly
+# Compiled bytes tokenizer ordered by CAD frequency (numbers and operators first; all lead classes are disjoint)
 _PDF_TOKEN_RE = re.compile(
-    rb"%[^\r\n]*"
-    rb"|\((?:\\.|[^\\()])*\)"
-    rb"|<[0-9A-Fa-f\s]*>"
-    rb"|<<|>>|\[|\]"
-    rb"|/[^\s\[\]<>(){}/%]+"
-    rb"|[+-]?(?:\d+\.?\d*|\.\d+)"
+    rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
     rb"|[A-Za-z*'\"]+"
+    rb"|/[^\s\[\]<>(){}/%]+"
+    rb"|\[|\]"
+    rb"|<<|>>"
+    rb"|<[0-9A-Fa-f\s]*>"
+    rb"|\((?:\\.|[^\\()])*\)"
+    rb"|%[^\r\n]*"
 )
+
+_TOKEN_CHUNK_BYTES = 32_768
+_PDF_STREAM_CACHE_SCHEMA = "pdf_stream_v1"
+_PDF_VECTOR_CACHE_MAX_ENTRIES = 4
+_PDF_VECTOR_CACHE_MAX_SINGLE_PAGE_ITEMS = 2_000
+_PDF_VECTOR_CACHE_MAX_TOTAL_ITEMS = 8_000
+_PDF_VECTOR_CACHE: OrderedDict[tuple[Any, ...], PDFPageVectorData] = OrderedDict()
+_PDF_VECTOR_CACHE_TOTAL_ITEMS = 0
+
+
+def clear_pdf_stream_cache() -> None:
+    """Clears the bounded in-process PDF page vector cache (used for cold-start benchmarks and isolation)."""
+    global _PDF_VECTOR_CACHE_TOTAL_ITEMS
+    _PDF_VECTOR_CACHE.clear()
+    _PDF_VECTOR_CACHE_TOTAL_ITEMS = 0
+
+
+def _iter_token_chunks(raw_bytes: bytes) -> Iterator[list[bytes]]:
+    """Yields token lists in bounded ~64 KB chunks without splitting literal/hex strings or comments."""
+    n = len(raw_bytes)
+    if n <= _TOKEN_CHUNK_BYTES:
+        yield _PDF_TOKEN_RE.findall(raw_bytes)
+        return
+    has_str_delim = (b"(" in raw_bytes) or (b"<" in raw_bytes)
+    pos = 0
+    findall = _PDF_TOKEN_RE.findall
+    finditer = _PDF_TOKEN_RE.finditer
+    while pos < n:
+        end = min(n, pos + _TOKEN_CHUNK_BYTES)
+        if end < n:
+            nl = raw_bytes.find(b"\n", end)
+            split_end = (nl + 1) if (nl != -1 and nl - end <= 4096) else -1
+            if split_end != -1 and (
+                not has_str_delim
+                or (raw_bytes.find(b"(", pos, split_end) == -1 and raw_bytes.find(b"<", pos, split_end) == -1)
+            ):
+                yield findall(raw_bytes, pos, split_end)
+                pos = split_end
+                continue
+            # Chunk contains '(' or '<' (or has no nearby newline): step cleanly via finditer to a full token end
+            chunk_toks: list[bytes] = []
+            last_end = pos
+            for m in finditer(raw_bytes, pos):
+                chunk_toks.append(m.group(0))
+                last_end = m.end()
+                if last_end >= end:
+                    break
+            if chunk_toks:
+                yield chunk_toks
+            if last_end <= pos:
+                break
+            pos = last_end
+        else:
+            yield findall(raw_bytes, pos, n)
+            break
+
+
+def _fast_small_polygon_area_le_002(raw_pts: list[tuple[float, float]], bw: float, bh: float) -> bool:
+    """Lossless prefilter proving Polygon(ring).buffer(0).intersection(clip).area <= 0.02 without calling GEOS."""
+    if bw * bh <= 0.019999:
+        return True
+    n = len(raw_pts)
+    if n >= 2 and abs(raw_pts[-1][0] - raw_pts[0][0]) <= 1e-9 and abs(raw_pts[-1][1] - raw_pts[0][1]) <= 1e-9:
+        n -= 1
+    if n < 3:
+        return True
+    if n == 3:
+        x0, y0 = raw_pts[0]
+        x1, y1 = raw_pts[1]
+        x2, y2 = raw_pts[2]
+        return 0.5 * abs((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)) <= 0.019999
+    if n == 4:
+        p0, p1, p2, p3 = raw_pts[0], raw_pts[1], raw_pts[2], raw_pts[3]
+        c0 = (p1[0] - p0[0]) * (p2[1] - p1[1]) - (p1[1] - p0[1]) * (p2[0] - p1[0])
+        c1 = (p2[0] - p1[0]) * (p3[1] - p2[1]) - (p2[1] - p1[1]) * (p3[0] - p2[0])
+        c2 = (p3[0] - p2[0]) * (p0[1] - p3[1]) - (p3[1] - p2[1]) * (p0[0] - p3[0])
+        c3 = (p0[0] - p3[0]) * (p1[1] - p0[1]) - (p0[1] - p3[1]) * (p1[0] - p0[0])
+        if (c0 >= -1e-12 and c1 >= -1e-12 and c2 >= -1e-12 and c3 >= -1e-12) or (
+            c0 <= 1e-12 and c1 <= 1e-12 and c2 <= 1e-12 and c3 <= 1e-12
+        ):
+            area2 = abs(
+                (p0[0] * p1[1] - p1[0] * p0[1])
+                + (p1[0] * p2[1] - p2[0] * p1[1])
+                + (p2[0] * p3[1] - p3[0] * p2[1])
+                + (p3[0] * p0[1] - p0[0] * p3[1])
+            )
+            return 0.5 * area2 <= 0.019999
+    return False
+
+
+def _serialize_geom_json(geom: Any) -> dict[str, Any] | None:
+    if geom is None:
+        return None
+    gt = geom.geom_type
+    if gt == "LineString":
+        return {"t": "L", "c": [[round(float(x), 6), round(float(y), 6)] for x, y in geom.coords]}
+    if gt == "Polygon":
+        return {
+            "t": "P",
+            "e": [[round(float(x), 6), round(float(y), 6)] for x, y in geom.exterior.coords],
+            "h": [[[round(float(x), 6), round(float(y), 6)] for x, y in r.coords] for r in geom.interiors],
+        }
+    if gt == "MultiPolygon":
+        return {
+            "t": "MP",
+            "p": [
+                {
+                    "e": [[round(float(x), 6), round(float(y), 6)] for x, y in p.exterior.coords],
+                    "h": [[[round(float(x), 6), round(float(y), 6)] for x, y in r.coords] for r in p.interiors],
+                }
+                for p in geom.geoms
+            ],
+        }
+    return None
+
+
+def _deserialize_geom_json(payload: dict[str, Any] | None) -> Any:
+    if not payload:
+        return None
+    t = payload.get("t")
+    if t == "L":
+        return LineString([(float(x), float(y)) for x, y in payload["c"]])
+    if t == "P":
+        ext = [(float(x), float(y)) for x, y in payload["e"]]
+        holes = [[(float(x), float(y)) for x, y in r] for r in payload.get("h", [])]
+        return Polygon(ext, holes)
+    if t == "MP":
+        parts = [
+            Polygon(
+                [(float(x), float(y)) for x, y in p["e"]],
+                [[(float(x), float(y)) for x, y in r] for r in p.get("h", [])],
+            )
+            for p in payload.get("p", [])
+        ]
+        return MultiPolygon(parts) if parts else Polygon()
+    return None
+
+
+def _clone_page_vector_data(src: PDFPageVectorData) -> PDFPageVectorData:
+    return PDFPageVectorData(
+        page_index=src.page_index,
+        paper_width_mm=src.paper_width_mm,
+        paper_height_mm=src.paper_height_mm,
+        user_unit=src.user_unit,
+        rotate_deg=src.rotate_deg,
+        media_box_pt=list(src.media_box_pt),
+        crop_box_pt=list(src.crop_box_pt),
+        has_ocg_layers=src.has_ocg_layers,
+        ocg_names=list(src.ocg_names),
+        off_ocg_names=set(src.off_ocg_names),
+        items=[replace(it) for it in src.items],
+        images=[replace(img) for img in src.images],
+        clip_viewports=[replace(vp) for vp in src.clip_viewports],
+        raw_path_op_count=src.raw_path_op_count,
+        raw_text_op_count=src.raw_text_op_count,
+        micro_glyph_stroke_count=src.micro_glyph_stroke_count,
+        clipped_out_count=src.clipped_out_count,
+        truncated_count=src.truncated_count,
+        form_xobject_count=src.form_xobject_count,
+        style_signatures=dict(src.style_signatures),
+    )
+
+
+def _save_page_vector_json(cache_path: Path, data: PDFPageVectorData) -> None:
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema": _PDF_STREAM_CACHE_SCHEMA,
+            "page_index": data.page_index,
+            "paper_width_mm": data.paper_width_mm,
+            "paper_height_mm": data.paper_height_mm,
+            "user_unit": data.user_unit,
+            "rotate_deg": data.rotate_deg,
+            "media_box_pt": data.media_box_pt,
+            "crop_box_pt": data.crop_box_pt,
+            "has_ocg_layers": data.has_ocg_layers,
+            "ocg_names": data.ocg_names,
+            "off_ocg_names": sorted(data.off_ocg_names),
+            "raw_path_op_count": data.raw_path_op_count,
+            "raw_text_op_count": data.raw_text_op_count,
+            "micro_glyph_stroke_count": data.micro_glyph_stroke_count,
+            "clipped_out_count": data.clipped_out_count,
+            "truncated_count": data.truncated_count,
+            "form_xobject_count": data.form_xobject_count,
+            "style_signatures": data.style_signatures,
+            "images": [
+                {
+                    "name": im.name,
+                    "page_index": im.page_index,
+                    "bbox_mm": list(im.bbox_mm),
+                    "pixel_width": im.pixel_width,
+                    "pixel_height": im.pixel_height,
+                    "dpi_x": im.dpi_x,
+                    "dpi_y": im.dpi_y,
+                    "area_ratio": im.area_ratio,
+                }
+                for im in data.images
+            ],
+            "clip_viewports": [
+                {
+                    "bbox_mm": list(vp.bbox_mm),
+                    "area_ratio": vp.area_ratio,
+                    "primitive_count": vp.primitive_count,
+                }
+                for vp in data.clip_viewports
+            ],
+            "items": [
+                {
+                    "h": it.handle,
+                    "rh": it.root_handle,
+                    "ly": it.layer,
+                    "dt": it.dxftype,
+                    "gk": it.geom_kind,
+                    "g": _serialize_geom_json(it.geom),
+                    "rl": it.raw_length,
+                    "ra": it.raw_area,
+                    "cl": it.is_closed,
+                    "og": it.open_gap_raw,
+                }
+                for it in data.items
+            ],
+        }
+        tmp_path = cache_path.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        tmp_path.replace(cache_path)
+    except Exception:
+        pass
+
+
+def _load_page_vector_json(cache_path: Path) -> PDFPageVectorData | None:
+    try:
+        if not cache_path.is_file():
+            return None
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("schema") != _PDF_STREAM_CACHE_SCHEMA:
+            return None
+        items = [
+            ExtractedGeomItem(
+                handle=str(it["h"]),
+                root_handle=str(it["rh"]),
+                layer=str(it["ly"]),
+                dxftype=str(it["dt"]),
+                geom_kind=str(it["gk"]),
+                geom=_deserialize_geom_json(it.get("g")),
+                raw_length=float(it["rl"]),
+                raw_area=float(it["ra"]),
+                is_closed=bool(it["cl"]),
+                open_gap_raw=float(it["og"]),
+            )
+            for it in raw.get("items", [])
+        ]
+        images = [
+            PDFImagePlacement(
+                name=str(im["name"]),
+                page_index=int(im["page_index"]),
+                bbox_mm=(float(im["bbox_mm"][0]), float(im["bbox_mm"][1]), float(im["bbox_mm"][2]), float(im["bbox_mm"][3])),
+                pixel_width=int(im["pixel_width"]),
+                pixel_height=int(im["pixel_height"]),
+                dpi_x=float(im["dpi_x"]),
+                dpi_y=float(im["dpi_y"]),
+                area_ratio=float(im["area_ratio"]),
+            )
+            for im in raw.get("images", [])
+        ]
+        vps = [
+            PDFClipViewport(
+                bbox_mm=(float(vp["bbox_mm"][0]), float(vp["bbox_mm"][1]), float(vp["bbox_mm"][2]), float(vp["bbox_mm"][3])),
+                area_ratio=float(vp["area_ratio"]),
+                primitive_count=int(vp["primitive_count"]),
+            )
+            for vp in raw.get("clip_viewports", [])
+        ]
+        return PDFPageVectorData(
+            page_index=int(raw["page_index"]),
+            paper_width_mm=float(raw["paper_width_mm"]),
+            paper_height_mm=float(raw["paper_height_mm"]),
+            user_unit=float(raw["user_unit"]),
+            rotate_deg=int(raw["rotate_deg"]),
+            media_box_pt=[float(x) for x in raw["media_box_pt"]],
+            crop_box_pt=[float(x) for x in raw["crop_box_pt"]],
+            has_ocg_layers=bool(raw["has_ocg_layers"]),
+            ocg_names=[str(x) for x in raw["ocg_names"]],
+            off_ocg_names={str(x) for x in raw.get("off_ocg_names", [])},
+            items=items,
+            images=images,
+            clip_viewports=vps,
+            raw_path_op_count=int(raw["raw_path_op_count"]),
+            raw_text_op_count=int(raw["raw_text_op_count"]),
+            micro_glyph_stroke_count=int(raw["micro_glyph_stroke_count"]),
+            clipped_out_count=int(raw["clipped_out_count"]),
+            truncated_count=int(raw["truncated_count"]),
+            form_xobject_count=int(raw["form_xobject_count"]),
+            style_signatures={str(k): str(v) for k, v in raw.get("style_signatures", {}).items()},
+        )
+    except Exception:
+        return None
 
 # Graphics operators we actively track (anything else simply clears the operand stack)
 _PATH_BUILD_OPS = frozenset({b"m", b"l", b"c", b"v", b"y", b"h", b"re"})
@@ -81,7 +382,7 @@ class PDFPageVectorData:
     style_signatures: dict[str, str] = field(default_factory=dict)
 
 
-@dataclass
+@dataclass(slots=True)
 class _GState:
     ctm: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
     line_width: float = 1.0
@@ -92,6 +393,7 @@ class _GState:
     stroke_alpha: float = 1.0
     clip_box_mm: tuple[float, float, float, float] = (0.0, 0.0, 1e9, 1e9)
     clip_poly_mm: Polygon | None = None
+    clip_poly_is_rect: bool = False
     clip_empty: bool = False
 
     def copy(self) -> _GState:
@@ -105,6 +407,7 @@ class _GState:
             stroke_alpha=self.stroke_alpha,
             clip_box_mm=self.clip_box_mm,
             clip_poly_mm=self.clip_poly_mm,
+            clip_poly_is_rect=self.clip_poly_is_rect,
             clip_empty=self.clip_empty,
         )
 
@@ -383,13 +686,41 @@ def parse_pdf_page_vectors(
     *,
     x_offset_mm: float = 0.0,
     max_items_per_page: int = 85000,
+    cache_key: str | None = None,
+    cache_dir: Path | None = None,
 ) -> PDFPageVectorData:
     """Streams a single PDF page (including Form XObjects, OCGs, and real W/W* clipping) into ExtractedGeomItems."""
+    global _PDF_VECTOR_CACHE_TOTAL_ITEMS
     page = reader.pages[page_index_1based - 1]
     mb = [float(x) for x in page.mediabox]
     cb = [float(x) for x in page.cropbox]
     user_unit = float(page.get("/UserUnit", 1.0) or 1.0)
     rotate_deg = int(page.get("/Rotate", 0) or 0)
+
+    mem_key: tuple[Any, ...] | None = None
+    disk_cache_path: Path | None = None
+    if cache_key:
+        cb_sig = tuple(round(x, 4) for x in cb)
+        mem_key = (cache_key, page_index_1based, cb_sig, round(user_unit, 6), rotate_deg, round(x_offset_mm, 4), max_items_per_page, HAS_SHAPELY)
+        cached_mem = _PDF_VECTOR_CACHE.get(mem_key)
+        if cached_mem is not None:
+            _PDF_VECTOR_CACHE.move_to_end(mem_key)
+            return _clone_page_vector_data(cached_mem)
+        if cache_dir is not None:
+            kh = hashlib.sha256(repr(mem_key).encode("utf-8")).hexdigest()[:24]
+            disk_cache_path = cache_dir / f"{_PDF_STREAM_CACHE_SCHEMA}_{kh}.json"
+            cached_disk = _load_page_vector_json(disk_cache_path)
+            if cached_disk is not None:
+                if len(cached_disk.items) <= _PDF_VECTOR_CACHE_MAX_SINGLE_PAGE_ITEMS:
+                    while _PDF_VECTOR_CACHE and (
+                        len(_PDF_VECTOR_CACHE) >= _PDF_VECTOR_CACHE_MAX_ENTRIES
+                        or _PDF_VECTOR_CACHE_TOTAL_ITEMS + len(cached_disk.items) > _PDF_VECTOR_CACHE_MAX_TOTAL_ITEMS
+                    ):
+                        _, evicted = _PDF_VECTOR_CACHE.popitem(last=False)
+                        _PDF_VECTOR_CACHE_TOTAL_ITEMS = max(0, _PDF_VECTOR_CACHE_TOTAL_ITEMS - len(evicted.items))
+                    _PDF_VECTOR_CACHE[mem_key] = cached_disk
+                    _PDF_VECTOR_CACHE_TOTAL_ITEMS += len(cached_disk.items)
+                return _clone_page_vector_data(cached_disk)
 
     page_to_mm, paper_w_mm, paper_h_mm = build_page_to_upright_mm_matrix(
         (cb[0], cb[1], cb[2], cb[3]),
@@ -419,11 +750,35 @@ def parse_pdf_page_vectors(
     # Heavy CAD streams (>2MB raw) drop sub-0.18mm micro-ticks/glyph strokes during streaming for <=10s latency
     heavy_mode = False
     glyph_cand_indices: list[tuple[int, bool]] = []
+    # Hot-path caches for CTM scale and style-cluster layer names (eliminates hundreds of thousands of redundant quantizations)
+    last_scale_ctm: tuple[float, float, float, float, float, float] | None = None
+    last_scale_val = 1.0
+    style_cache: dict[tuple[bool, tuple[float, float, float], float, tuple[int, ...]], tuple[str, str]] = {}
+    has_x_offset = abs(x_offset_mm) > 1e-6
 
     def _next_handle(prefix: str = "P") -> str:
         nonlocal handle_seq
         handle_seq += 1
         return f"{prefix}{page_index_1based}_{handle_seq}"
+
+    def _resolve_style_layer(is_fill_only: bool, gs: _GState, lw_mm: float) -> str:
+        rgb = gs.fill_rgb if is_fill_only else gs.stroke_rgb
+        lw_key = 0.0 if is_fill_only else round(lw_mm, 3)
+        dash_key = () if is_fill_only else (1,) if gs.dash else ()
+        ckey = (is_fill_only, rgb, lw_key, dash_key)
+        cached = style_cache.get(ckey)
+        if cached is not None:
+            return cached[0]
+        lname, sig = _make_style_layer_name(
+            is_fill=is_fill_only,
+            stroke_rgb=gs.stroke_rgb,
+            fill_rgb=gs.fill_rgb,
+            lw_mm=lw_mm,
+            dash=gs.dash,
+        )
+        style_cache[ckey] = (lname, sig)
+        data.style_signatures[lname] = sig
+        return lname
 
     def _emit_subpaths(
         subpaths: list[tuple[list[tuple[float, float]], bool]],
@@ -431,6 +786,7 @@ def parse_pdf_page_vectors(
         gs: _GState,
         active_ocg: str | None,
     ) -> None:
+        nonlocal last_scale_ctm, last_scale_val
         if not subpaths:
             return
         is_stroke = op in (b"S", b"s", b"B", b"B*", b"b", b"b*")
@@ -438,17 +794,11 @@ def parse_pdf_page_vectors(
         force_close = op in (b"s", b"b", b"b*", b"f", b"F", b"f*", b"B", b"B*")
 
         # Skip invisible white fills covering whole page background
-        if is_fill and not is_stroke and _quantize_color_name(gs.fill_rgb) == "WHITE":
-            return
+        if is_fill and not is_stroke:
+            fr, fg, fb = gs.fill_rgb
+            if fr > 0.88 and fg > 0.88 and fb > 0.88:
+                return
 
-        cbox = gs.clip_box_mm
-        scale_mm = _ctm_scale(gs.ctm)
-        lw_mm = gs.line_width * scale_mm
-        has_active_ocg = bool(active_ocg)
-        if active_ocg:
-            seen_ocgs_in_stream.add(active_ocg)
-
-        # Register viewport primitive hits if current clip box matches a tracked viewport
         if gs.clip_empty:
             data.clipped_out_count += len(subpaths)
             return
@@ -457,139 +807,191 @@ def parse_pdf_page_vectors(
         if is_stroke and not is_fill and gs.stroke_alpha <= 0.01:
             return
 
-        vp_key = (round(cbox[0]), round(cbox[1]), round(cbox[2]), round(cbox[3]))
-        if vp_key in clip_vp_map:
-            clip_vp_map[vp_key].primitive_count += len(subpaths)
+        cbox = gs.clip_box_mm
+        cminx, cminy, cmaxx, cmaxy = cbox
+        if gs.ctm is not last_scale_ctm:
+            last_scale_ctm = gs.ctm
+            last_scale_val = _ctm_scale(gs.ctm)
+        lw_mm = gs.line_width * last_scale_val
+        has_active_ocg = bool(active_ocg)
+        if active_ocg:
+            seen_ocgs_in_stream.add(active_ocg)
+
+        if clip_vp_map:
+            vp_key = (round(cminx), round(cminy), round(cmaxx), round(cmaxy))
+            if vp_key in clip_vp_map:
+                clip_vp_map[vp_key].primitive_count += len(subpaths)
 
         # Compound PDF filled path hole assembly (ISO 32000-1 f/f*/B/B*):
-        # Resolve outer shells minus interior cutouts (stairwells, shafts, hollow walls) BEFORE emitting
-        # so cutouts are subtracted instead of added (+2*A_hole bug)!
+        # Check all_tiny_glyphs in pure Python FIRST so multi-ring SHX/TrueType glyphs (O, A, B, 0, 8)
+        # never construct throwaway Shapely Polygons before falling through to single-subpath handling!
         if is_fill and len(subpaths) >= 2:
-            raw_rings: list[Polygon] = []
             all_tiny_glyphs = True
+            valid_sub_count = 0
             for rpts, _cf in subpaths:
                 if len(rpts) < 3:
                     continue
-                xs_r = [p[0] for p in rpts]
-                ys_r = [p[1] for p in rpts]
-                if max(xs_r) - min(xs_r) > 4.5 or max(ys_r) - min(ys_r) > 4.5:
-                    all_tiny_glyphs = False
-                rg = list(rpts)
-                if math.hypot(rg[-1][0] - rg[0][0], rg[-1][1] - rg[0][1]) > 1e-5:
-                    rg.append(rg[0])
-                if len(rg) >= 4:
-                    try:
-                        rp = Polygon(rg)
-                        if not rp.is_valid:
-                            rp = rp.buffer(0)
-                        if rp.geom_type == "Polygon" and rp.area > 1e-6:
-                            raw_rings.append(rp)
-                    except Exception:
+                valid_sub_count += 1
+                if all_tiny_glyphs:
+                    rx0 = rx1 = rpts[0][0]
+                    ry0 = ry1 = rpts[0][1]
+                    for px, py in rpts[1:]:
+                        if px < rx0:
+                            rx0 = px
+                        elif px > rx1:
+                            rx1 = px
+                        if py < ry0:
+                            ry0 = py
+                        elif py > ry1:
+                            ry1 = py
+                    if (rx1 - rx0) > 4.5 or (ry1 - ry0) > 4.5:
+                        all_tiny_glyphs = False
+            if valid_sub_count >= 2 and not all_tiny_glyphs:
+                raw_rings: list[Polygon] = []
+                for rpts, _cf in subpaths:
+                    if len(rpts) < 3:
                         continue
-            if len(raw_rings) >= 2 and not all_tiny_glyphs:
-                if len(data.items) >= max_items_per_page:
-                    data.truncated_count += len(raw_rings)
-                    return
-                assembled = assemble_compound_polygon(raw_rings, even_odd=(op in (b"f*", b"B*", b"b*")))
-                if has_active_ocg and active_ocg:
-                    layer_name_c = active_ocg
-                else:
-                    layer_name_c, sig_c = _make_style_layer_name(
-                        is_fill=is_fill and not is_stroke,
-                        stroke_rgb=gs.stroke_rgb,
-                        fill_rgb=gs.fill_rgb,
-                        lw_mm=lw_mm,
-                        dash=gs.dash,
-                    )
-                    data.style_signatures[layer_name_c] = sig_c
-                clip_g_c = gs.clip_poly_mm if gs.clip_poly_mm is not None else box(*cbox)
-                for ap in assembled:
-                    if len(data.items) >= max_items_per_page:
-                        data.truncated_count += 1
-                        return
-                    ab = ap.bounds
-                    if ab[2] < cbox[0] - 1e-4 or ab[0] > cbox[2] + 1e-4 or ab[3] < cbox[1] - 1e-4 or ab[1] > cbox[3] + 1e-4:
-                        data.clipped_out_count += 1
+                    rx0 = rx1 = rpts[0][0]
+                    ry0 = ry1 = rpts[0][1]
+                    for px, py in rpts[1:]:
+                        if px < rx0:
+                            rx0 = px
+                        elif px > rx1:
+                            rx1 = px
+                        if py < ry0:
+                            ry0 = py
+                        elif py > ry1:
+                            ry1 = py
+                    if (rx1 - rx0) * (ry1 - ry0) <= 1e-6:
                         continue
-                    needs_c = (
-                        gs.clip_poly_mm is not None
-                        or ab[0] < cbox[0] - 1e-3
-                        or ab[2] > cbox[2] + 1e-3
-                        or ab[1] < cbox[1] - 1e-3
-                        or ab[3] > cbox[3] + 1e-3
-                    )
-                    out_p: Any = ap.intersection(clip_g_c) if needs_c else ap
-                    if out_p.geom_type == "GeometryCollection":
-                        poly_parts = [sub for sub in out_p.geoms if sub.geom_type == "Polygon" and sub.area > 0.02]
-                        if not poly_parts:
+                    rg = list(rpts)
+                    if math.hypot(rg[-1][0] - rg[0][0], rg[-1][1] - rg[0][1]) > 1e-5:
+                        rg.append(rg[0])
+                    if len(rg) >= 4:
+                        try:
+                            rp = Polygon(rg)
+                            if not rp.is_valid:
+                                rp = rp.buffer(0)
+                            if rp.geom_type == "Polygon" and rp.area > 1e-6:
+                                raw_rings.append(rp)
+                        except Exception:
                             continue
-                        out_p = poly_parts[0]
-                        for sub in poly_parts[1:]:
-                            out_p = out_p.union(sub)
-                    if out_p.is_empty or out_p.area <= 0.02:
-                        continue
-                    if is_fill and not is_stroke and out_p.area >= 0.94 * page_area_mm2:
-                        continue
-                    if abs(x_offset_mm) > 1e-6:
-                        out_p = _shift_geom_x(out_p, x_offset_mm)
-                    h_id_c = _next_handle("PF" if is_fill else "PP")
-                    gkind_c = "hatch" if (is_fill and not is_stroke) else "closed_poly"
-                    data.items.append(
-                        ExtractedGeomItem(
-                            handle=h_id_c,
-                            root_handle=h_id_c,
-                            layer=layer_name_c,
-                            dxftype="PDF_FILL" if gkind_c == "hatch" else "PDF_POLY",
-                            geom_kind=gkind_c,
-                            geom=out_p,
-                            raw_length=float(out_p.length),
-                            raw_area=float(out_p.area),
-                            is_closed=True,
+                if len(raw_rings) >= 2:
+                    if len(data.items) >= max_items_per_page:
+                        data.truncated_count += len(raw_rings)
+                        return
+                    assembled = assemble_compound_polygon(raw_rings, even_odd=(op in (b"f*", b"B*", b"b*")))
+                    layer_name_c = active_ocg if (has_active_ocg and active_ocg) else _resolve_style_layer(is_fill and not is_stroke, gs, lw_mm)
+                    clip_g_c = gs.clip_poly_mm if gs.clip_poly_mm is not None else box(*cbox)
+                    for ap in assembled:
+                        if len(data.items) >= max_items_per_page:
+                            data.truncated_count += 1
+                            return
+                        ab = ap.bounds
+                        if ab[2] < cminx - 1e-4 or ab[0] > cmaxx + 1e-4 or ab[3] < cminy - 1e-4 or ab[1] > cmaxy + 1e-4:
+                            data.clipped_out_count += 1
+                            continue
+                        needs_c = (
+                            gs.clip_poly_mm is not None
+                            or ab[0] < cminx - 1e-3
+                            or ab[2] > cmaxx + 1e-3
+                            or ab[1] < cminy - 1e-3
+                            or ab[3] > cmaxy + 1e-3
                         )
-                    )
-                return
+                        out_p: Any = ap.intersection(clip_g_c) if needs_c else ap
+                        if out_p.geom_type == "GeometryCollection":
+                            poly_parts = [sub for sub in out_p.geoms if sub.geom_type == "Polygon" and sub.area > 0.02]
+                            if not poly_parts:
+                                continue
+                            out_p = poly_parts[0]
+                            for sub in poly_parts[1:]:
+                                out_p = out_p.union(sub)
+                        if out_p.is_empty or out_p.area <= 0.02:
+                            continue
+                        if is_fill and not is_stroke and out_p.area >= 0.94 * page_area_mm2:
+                            continue
+                        if has_x_offset:
+                            out_p = _shift_geom_x(out_p, x_offset_mm)
+                        h_id_c = _next_handle("PF" if is_fill else "PP")
+                        gkind_c = "hatch" if (is_fill and not is_stroke) else "closed_poly"
+                        data.items.append(
+                            ExtractedGeomItem(
+                                handle=h_id_c,
+                                root_handle=h_id_c,
+                                layer=layer_name_c,
+                                dxftype="PDF_FILL" if gkind_c == "hatch" else "PDF_POLY",
+                                geom_kind=gkind_c,
+                                geom=out_p,
+                                raw_length=float(out_p.length),
+                                raw_area=float(out_p.area),
+                                is_closed=True,
+                            )
+                        )
+                    return
+
+        items_list = data.items
+        clip_poly = gs.clip_poly_mm
+        is_fill_only = is_fill and not is_stroke
+        cached_layer_name: str | None = active_ocg if (has_active_ocg and active_ocg) else None
+        active_rgb = gs.fill_rgb if is_fill_only else gs.stroke_rgb
+        mx_c = max(active_rgb)
+        mn_c = min(active_rgb)
+        is_neutral_ink = (mx_c < 0.25) or ((mx_c - mn_c) / max(mx_c, 1e-4) < 0.18)
 
         for raw_pts, closed_flag in subpaths:
-            if len(data.items) >= max_items_per_page:
+            if len(items_list) >= max_items_per_page:
                 data.truncated_count += 1
                 return
-            if len(raw_pts) < 2:
+            n_pts = len(raw_pts)
+            if n_pts < 2:
                 continue
 
-            # Bounding box in paper mm (pre-offset)
-            xs = [p[0] for p in raw_pts]
-            ys = [p[1] for p in raw_pts]
-            bminx, bmaxx = min(xs), max(xs)
-            bminy, bmaxy = min(ys), max(ys)
-            bw, bh = bmaxx - bminx, bmaxy - bminy
+            # Allocation-free bounding box in paper mm (pre-offset)
+            if n_pts == 2:
+                px0, py0 = raw_pts[0]
+                px1, py1 = raw_pts[1]
+                bminx, bmaxx = (px0, px1) if px0 <= px1 else (px1, px0)
+                bminy, bmaxy = (py0, py1) if py0 <= py1 else (py1, py0)
+            else:
+                bminx = bmaxx = raw_pts[0][0]
+                bminy = bmaxy = raw_pts[0][1]
+                for px, py in raw_pts[1:]:
+                    if px < bminx:
+                        bminx = px
+                    elif px > bmaxx:
+                        bmaxx = px
+                    if py < bminy:
+                        bminy = py
+                    elif py > bmaxy:
+                        bmaxy = py
+            bw = bmaxx - bminx
+            bh = bmaxy - bminy
 
             # Fast clip-box reject
-            if bmaxx < cbox[0] - 1e-4 or bminx > cbox[2] + 1e-4 or bmaxy < cbox[1] - 1e-4 or bminy > cbox[3] + 1e-4:
+            if bmaxx < cminx - 1e-4 or bminx > cmaxx + 1e-4 or bmaxy < cminy - 1e-4 or bminy > cmaxy + 1e-4:
                 data.clipped_out_count += 1
+                continue
+
+            # Ultra-fast rejection for sub-0.18mm micro-ticks on 2-3 pt paths in heavy CAD streams
+            if heavy_mode and n_pts < 4 and bw < 0.18 and bh < 0.18:
                 continue
 
             is_closed = closed_flag or force_close
             if (
                 not is_closed
-                and len(raw_pts) >= 4
+                and n_pts >= 4
                 and math.hypot(raw_pts[-1][0] - raw_pts[0][0], raw_pts[-1][1] - raw_pts[0][1]) <= 0.05
             ):
                 is_closed = True
 
             # Detect tiny glyph-outline paths without stealing smooth stroked arcs (pipe bends, door swings, elbows).
-            # TrueType/SHX text outlines are either filled/closed neutral-ink micro-contours or tiny neutral strokes
-            # with sharp direction reversals; smooth open circular/Bezier arcs (monotonic curvature) stay on their real layer!
             is_outlined_glyph = False
-            if bw <= 4.5 and bh <= 4.5 and len(raw_pts) >= 4:
-                active_rgb = gs.fill_rgb if (is_fill and not is_stroke) else gs.stroke_rgb
-                mx_c, mn_c = max(active_rgb), min(active_rgb)
-                is_neutral_ink = (mx_c < 0.25) or ((mx_c - mn_c) / max(mx_c, 1e-4) < 0.18)
+            if bw <= 4.5 and bh <= 4.5 and n_pts >= 4 and is_neutral_ink:
                 is_smooth_open_arc = False
-                if is_stroke and not is_fill and not is_closed and len(raw_pts) >= 4:
-                    # Check monotonic turning sign + no sharp corner (> 75 deg) -> smooth circular arc / pipe bend!
-                    signs: set[int] = set()
+                if is_stroke and not is_fill and not is_closed:
+                    signs = 0  # bitmask: 1=pos, 2=neg
                     sharp_corner = False
-                    for idx_p in range(1, len(raw_pts) - 1):
+                    for idx_p in range(1, n_pts - 1):
                         v1x = raw_pts[idx_p][0] - raw_pts[idx_p - 1][0]
                         v1y = raw_pts[idx_p][1] - raw_pts[idx_p - 1][1]
                         v2x = raw_pts[idx_p + 1][0] - raw_pts[idx_p][0]
@@ -603,104 +1005,156 @@ def parse_pdf_page_vectors(
                                 break
                             cross = v1x * v2y - v1y * v2x
                             if abs(cross) > 1e-6 * l1 * l2:
-                                signs.add(1 if cross > 0 else -1)
-                    if not sharp_corner and len(signs) <= 1:
+                                signs |= 1 if cross > 0 else 2
+                                if signs == 3:
+                                    break
+                    if not sharp_corner and signs != 3:
                         is_smooth_open_arc = True
 
-                if is_neutral_ink and not is_smooth_open_arc:
+                if not is_smooth_open_arc:
                     data.micro_glyph_stroke_count += 1
                     if heavy_mode and bw <= 1.2 and bh <= 1.2:
                         continue
-                    if len(raw_pts) >= 6 and (is_fill or is_closed or (bw <= 3.0 and bh <= 3.0)):
+                    if n_pts >= 6 and (is_fill or is_closed or (bw <= 3.0 and bh <= 3.0)):
                         is_outlined_glyph = True
 
             # Heavy stream noise suppression: skip sub-0.18mm micro-ticks/hatch specks
             if heavy_mode and bw < 0.18 and bh < 0.18:
                 continue
 
-            # Determine real native/style layer first; tightly-kerned outlined glyph words (>= 2-3 adjacent micro-paths)
-            # are promoted to PDF_OUTLINED_TEXT in a spatial post-pass so isolated circular/square columns on OCG or
-            # flattened layers are NEVER stolen while real outlined SHX/TT text strings on any layer ARE cleanly isolated!
-            if has_active_ocg and active_ocg:
-                layer_name = active_ocg
-            else:
-                layer_name, sig = _make_style_layer_name(
-                    is_fill=is_fill and not is_stroke,
-                    stroke_rgb=gs.stroke_rgb,
-                    fill_rgb=gs.fill_rgb,
-                    lw_mm=lw_mm,
-                    dash=gs.dash,
-                )
-                data.style_signatures[layer_name] = sig
+            if cached_layer_name is None:
+                cached_layer_name = _resolve_style_layer(is_fill_only, gs, lw_mm)
+            layer_name = cached_layer_name
 
-            # Handle filled / closed polygons
-            if (is_fill or is_closed) and len(raw_pts) >= 3:
-                ring = list(raw_pts)
-                if math.hypot(ring[-1][0] - ring[0][0], ring[-1][1] - ring[0][1]) > 1e-5:
-                    ring.append(ring[0])
-                if len(ring) >= 4:
-                    poly: Any = Polygon(ring)
-                    if not poly.is_valid:
-                        poly = poly.buffer(0)
-                    # Real clip against active clip box/polygon (including non-rectangular clip_poly_mm!)
-                    if not poly.is_empty:
-                        needs_clip = (
-                            gs.clip_poly_mm is not None
-                            or bminx < cbox[0] - 1e-3
-                            or bmaxx > cbox[2] + 1e-3
-                            or bminy < cbox[1] - 1e-3
-                            or bmaxy > cbox[3] + 1e-3
-                        )
-                        if needs_clip:
-                            clip_g = gs.clip_poly_mm if gs.clip_poly_mm is not None else box(*cbox)
-                            poly = poly.intersection(clip_g)
-                            if poly.geom_type == "GeometryCollection":
-                                pparts = [sub for sub in poly.geoms if sub.geom_type == "Polygon" and sub.area > 0.02]
-                                if pparts:
-                                    poly = pparts[0]
-                                    for sub in pparts[1:]:
-                                        poly = poly.union(sub)
-                                else:
-                                    poly = Polygon()
-                    if not poly.is_empty and poly.area > 0.02:
-                        # Skip full-sheet opaque background rectangles (> 94% of page area)
-                        if is_fill and not is_stroke and poly.area >= 0.94 * page_area_mm2:
+            # Handle filled / closed polygons with lossless prefilter before GEOS/Shapely Polygon allocation
+            if (is_fill or is_closed) and n_pts >= 3:
+                if _fast_small_polygon_area_le_002(raw_pts, bw, bh):
+                    if not is_stroke:
+                        continue
+                else:
+                    ring = list(raw_pts)
+                    if math.hypot(ring[-1][0] - ring[0][0], ring[-1][1] - ring[0][1]) > 1e-5:
+                        ring.append(ring[0])
+                    if len(ring) >= 4:
+                        poly: Any = Polygon(ring)
+                        if not poly.is_valid:
+                            poly = poly.buffer(0)
+                        if not poly.is_empty:
+                            needs_clip = (
+                                clip_poly is not None
+                                or bminx < cminx - 1e-3
+                                or bmaxx > cmaxx + 1e-3
+                                or bminy < cminy - 1e-3
+                                or bmaxy > cmaxy + 1e-3
+                            )
+                            if needs_clip:
+                                clip_g = clip_poly if clip_poly is not None else box(*cbox)
+                                poly = poly.intersection(clip_g)
+                                if poly.geom_type == "GeometryCollection":
+                                    pparts = [sub for sub in poly.geoms if sub.geom_type == "Polygon" and sub.area > 0.02]
+                                    if pparts:
+                                        poly = pparts[0]
+                                        for sub in pparts[1:]:
+                                            poly = poly.union(sub)
+                                    else:
+                                        poly = Polygon()
+                        if not poly.is_empty and poly.area > 0.02:
+                            if is_fill_only and poly.area >= 0.94 * page_area_mm2:
+                                continue
+                            if has_x_offset:
+                                poly = _shift_geom_x(poly, x_offset_mm)
+                            h_id = _next_handle("PF" if is_fill else "PP")
+                            gkind = "hatch" if is_fill_only else "closed_poly"
+                            p_area = float(poly.area)
+                            p_len = float(poly.length)
+                            items_list.append(
+                                ExtractedGeomItem(
+                                    handle=h_id,
+                                    root_handle=h_id,
+                                    layer=layer_name,
+                                    dxftype="PDF_FILL" if gkind == "hatch" else "PDF_POLY",
+                                    geom_kind=gkind,
+                                    geom=poly,
+                                    raw_length=p_len,
+                                    raw_area=p_area,
+                                    is_closed=True,
+                                )
+                            )
+                            if is_outlined_glyph:
+                                _ha = float(poly.convex_hull.area)
+                                _circ = (4.0 * math.pi * p_area / (p_len * p_len)) if p_len > 1e-6 else 0.0
+                                _conv = (p_area / _ha) if _ha > 1e-6 else 1.0
+                                glyph_cand_indices.append((len(items_list) - 1, (_conv < 0.90 or _circ < 0.78)))
                             continue
-                        # Shift into unified multi-page horizontal strip coordinates
-                        if abs(x_offset_mm) > 1e-6:
-                            poly = _shift_geom_x(poly, x_offset_mm)
-                        h_id = _next_handle("PF" if is_fill else "PP")
-                        gkind = "hatch" if (is_fill and not is_stroke) else "closed_poly"
-                        data.items.append(
+
+            # Handle stroked open line / polyline / curve segments
+            if is_stroke:
+                # Fast path: 2-point straight segment strictly inside axis-aligned clip rect CANNOT self-intersect or clip;
+                # multi-point polylines skip GEOS intersection ONLY when no clip_poly_mm is active (exact v0.0.6 parity).
+                if (
+                    bminx >= cminx
+                    and bmaxx <= cmaxx
+                    and bminy >= cminy
+                    and bmaxy <= cmaxy
+                    and (clip_poly is None or (n_pts == 2 and gs.clip_poly_is_rect))
+                ):
+                    if n_pts == 2:
+                        p0, p1 = raw_pts[0], raw_pts[1]
+                        slen = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+                        if slen <= 0.05:
+                            continue
+                        coords_out = [(p0[0] + x_offset_mm, p0[1]), (p1[0] + x_offset_mm, p1[1])] if has_x_offset else raw_pts
+                        h_id = _next_handle("PL")
+                        items_list.append(
                             ExtractedGeomItem(
                                 handle=h_id,
                                 root_handle=h_id,
                                 layer=layer_name,
-                                dxftype="PDF_FILL" if gkind == "hatch" else "PDF_POLY",
-                                geom_kind=gkind,
-                                geom=poly,
-                                raw_length=float(poly.length),
-                                raw_area=float(poly.area),
-                                is_closed=True,
+                                dxftype="PDF_LINE",
+                                geom_kind="curve_or_line",
+                                geom=LineString(coords_out),
+                                raw_length=slen,
+                                raw_area=0.0,
+                                is_closed=False,
+                                open_gap_raw=0.0,
                             )
                         )
                         if is_outlined_glyph:
-                            _pa = float(poly.area)
-                            _pp = float(poly.length)
-                            _ha = float(poly.convex_hull.area)
-                            _circ = (4.0 * math.pi * _pa / (_pp * _pp)) if _pp > 1e-6 else 0.0
-                            _conv = (_pa / _ha) if _ha > 1e-6 else 1.0
-                            glyph_cand_indices.append((len(data.items) - 1, (_conv < 0.90 or _circ < 0.78)))
-                        if not is_stroke:
-                            continue
-                        # When both fill & stroke (B/b), don't emit a duplicate boundary line on the same layer
+                            glyph_cand_indices.append((len(items_list) - 1, True))
                         continue
+                    # Multi-point open polyline strictly inside cbox with no clip_poly: compute exact length cleanly
+                    slen = 0.0
+                    prev_p = raw_pts[0]
+                    for cur_p in raw_pts[1:]:
+                        slen += math.hypot(cur_p[0] - prev_p[0], cur_p[1] - prev_p[1])
+                        prev_p = cur_p
+                    if slen <= 0.05:
+                        continue
+                    coords_out = [(p[0] + x_offset_mm, p[1]) for p in raw_pts] if has_x_offset else raw_pts
+                    gap = math.hypot(raw_pts[-1][0] - raw_pts[0][0], raw_pts[-1][1] - raw_pts[0][1])
+                    h_id = _next_handle("PL")
+                    items_list.append(
+                        ExtractedGeomItem(
+                            handle=h_id,
+                            root_handle=h_id,
+                            layer=layer_name,
+                            dxftype="PDF_PATH",
+                            geom_kind="open_poly",
+                            geom=LineString(coords_out),
+                            raw_length=slen,
+                            raw_area=0.0,
+                            is_closed=False,
+                            open_gap_raw=gap,
+                        )
+                    )
+                    if is_outlined_glyph:
+                        glyph_cand_indices.append((len(items_list) - 1, True))
+                    continue
 
-            # Handle stroked open line / polyline / curve segments with exact Liang-Barsky clipping
-            if is_stroke:
+                # General clipped path: exact Liang-Barsky + optional non-rectangular clip_poly_mm intersection
                 clipped_runs: list[list[tuple[float, float]]] = []
                 cur_run: list[tuple[float, float]] = []
-                for i in range(len(raw_pts) - 1):
+                for i in range(n_pts - 1):
                     seg = _clip_segment_liang_barsky(
                         raw_pts[i][0], raw_pts[i][1], raw_pts[i + 1][0], raw_pts[i + 1][1], cbox
                     )
@@ -725,33 +1179,65 @@ def parse_pdf_page_vectors(
                     clipped_runs.append(cur_run)
 
                 for run in clipped_runs:
-                    if len(data.items) >= max_items_per_page:
+                    if len(items_list) >= max_items_per_page:
                         data.truncated_count += 1
                         return
+                    if clip_poly is None:
+                        slen = 0.0
+                        prev_p = run[0]
+                        for cur_p in run[1:]:
+                            slen += math.hypot(cur_p[0] - prev_p[0], cur_p[1] - prev_p[1])
+                            prev_p = cur_p
+                        if slen <= 0.05:
+                            continue
+                        shifted = [(p[0] + x_offset_mm, p[1]) for p in run] if has_x_offset else run
+                        gap = math.hypot(shifted[-1][0] - shifted[0][0], shifted[-1][1] - shifted[0][1]) if len(shifted) >= 3 else 0.0
+                        h_id = _next_handle("PL")
+                        items_list.append(
+                            ExtractedGeomItem(
+                                handle=h_id,
+                                root_handle=h_id,
+                                layer=layer_name,
+                                dxftype="PDF_LINE" if len(shifted) == 2 else "PDF_PATH",
+                                geom_kind="open_poly" if len(shifted) >= 3 else "curve_or_line",
+                                geom=LineString(shifted),
+                                raw_length=slen,
+                                raw_area=0.0,
+                                is_closed=False,
+                                open_gap_raw=gap,
+                            )
+                        )
+                        if is_outlined_glyph:
+                            glyph_cand_indices.append((len(items_list) - 1, True))
+                        continue
+
                     run_ls: Any = LineString(run)
-                    if gs.clip_poly_mm is not None:
-                        try:
-                            run_ls = run_ls.intersection(gs.clip_poly_mm)
-                        except Exception:
-                            pass
+                    try:
+                        run_ls = run_ls.intersection(clip_poly)
+                    except Exception:
+                        pass
                     ls_parts: list[LineString] = []
                     if run_ls.geom_type == "LineString":
                         ls_parts = [run_ls]
                     elif run_ls.geom_type in ("MultiLineString", "GeometryCollection"):
                         ls_parts = [sub for sub in run_ls.geoms if sub.geom_type == "LineString"]
                     for lp_part in ls_parts:
-                        if len(data.items) >= max_items_per_page:
+                        if len(items_list) >= max_items_per_page:
                             data.truncated_count += 1
                             return
-                        p_coords = list(lp_part.coords)
-                        shifted = [(p[0] + x_offset_mm, p[1]) for p in p_coords] if abs(x_offset_mm) > 1e-6 else p_coords
-                        ls = LineString(shifted)
-                        slen = float(ls.length)
+                        slen = float(lp_part.length)
                         if slen <= 0.05:
                             continue
+                        p_coords = list(lp_part.coords)
+                        if has_x_offset:
+                            shifted = [(p[0] + x_offset_mm, p[1]) for p in p_coords]
+                            ls = LineString(shifted)
+                        else:
+                            shifted = p_coords
+                            ls = lp_part
                         gap = math.hypot(shifted[-1][0] - shifted[0][0], shifted[-1][1] - shifted[0][1]) if len(shifted) >= 3 else 0.0
                         h_id = _next_handle("PL")
-                        data.items.append(
+                        items_list.append(
                             ExtractedGeomItem(
                                 handle=h_id,
                                 root_handle=h_id,
@@ -766,7 +1252,7 @@ def parse_pdf_page_vectors(
                             )
                         )
                         if is_outlined_glyph:
-                            glyph_cand_indices.append((len(data.items) - 1, True))
+                            glyph_cand_indices.append((len(items_list) - 1, True))
 
     def _run_stream(
         raw_bytes: bytes,
@@ -775,7 +1261,7 @@ def parse_pdf_page_vectors(
         ocg_stack: list[str | None],
         depth: int = 0,
     ) -> None:
-        nonlocal heavy_mode
+        nonlocal heavy_mode, last_scale_ctm, last_scale_val
         if not raw_bytes or depth > 8:
             return
         if len(raw_bytes) >= 2_000_000:
@@ -785,10 +1271,16 @@ def parse_pdf_page_vectors(
         res_obj = resources.get_object() if isinstance(resources, IndirectObject) else (resources or {})
         xobjects = res_obj.get("/XObject") if isinstance(res_obj, DictionaryObject) else None
         xobj_dict = xobjects.get_object() if xobjects is not None else None
+        ext_gs_raw = res_obj.get("/ExtGState") if isinstance(res_obj, DictionaryObject) else None
+        ext_gs_dict = ext_gs_raw.get_object() if ext_gs_raw is not None else None
 
         gs = init_gs.copy()
-        gs_stack: list[_GState] = []
+        m0, m1, m2, m3, m4, m5 = gs.ctm
+        cminx, cminy, cmaxx, cmaxy = gs.clip_box_mm
+        gs_stack: list[tuple[Any, ...]] = []
         operands: list[bytes] = []
+        op_append = operands.append
+        op_clear = operands.clear
         in_array = False
         array_buf: list[bytes] = []
 
@@ -798,252 +1290,456 @@ def parse_pdf_page_vectors(
         cur_pt: tuple[float, float] = (0.0, 0.0)
         pending_clip = False
         active_ocg = next((x for x in reversed(ocg_stack) if x), None)
+        path_paint_ops = _PATH_PAINT_OPS
+        clip_ops = _CLIP_OPS
+        hypot = math.hypot
+        _float = float
+        raw_path_ops = 0
 
-        for m in _PDF_TOKEN_RE.finditer(raw_bytes):
-            tok = m.group(0)
-            b0 = tok[0]
-            # Skip comments & literal/hex strings quickly
-            if b0 == 37:  # '%'
-                continue
-            if b0 == 40 or b0 == 60:  # '(' or '<'
+        for tok_chunk in _iter_token_chunks(raw_bytes):
+            for tok in tok_chunk:
+                b0 = tok[0]
+                # Fast-path digits first (~90% of CAD tokens start with '0'..'9')
+                if 48 <= b0 <= 57:
+                    if in_array:
+                        array_buf.append(tok)
+                    else:
+                        op_append(tok)
+                    continue
+                if b0 in (45, 46, 43, 47):  # '-', '.', '+', '/'
+                    if in_array:
+                        array_buf.append(tok)
+                    else:
+                        op_append(tok)
+                    continue
+                if b0 == 37:  # '%' comment
+                    continue
+                if b0 == 40 or b0 == 60:  # '(' or '<'
+                    if in_array:
+                        array_buf.append(tok)
+                    else:
+                        op_append(tok)
+                    continue
+                if b0 == 91:  # '['
+                    in_array = True
+                    array_buf = []
+                    continue
+                if b0 == 93:  # ']'
+                    in_array = False
+                    op_append(b"[" + b" ".join(array_buf) + b"]")
+                    array_buf = []
+                    continue
                 if in_array:
                     array_buf.append(tok)
-                else:
-                    operands.append(tok)
-                continue
-            if tok == b"[":
-                in_array = True
-                array_buf = []
-                continue
-            if tok == b"]":
-                in_array = False
-                operands.append(b"[" + b" ".join(array_buf) + b"]")
-                array_buf = []
-                continue
-            if in_array:
-                array_buf.append(tok)
-                continue
+                    continue
 
-            # Numbers & names are operands
-            if b0 == 47 or (48 <= b0 <= 57) or b0 in (43, 45, 46):  # '/', digit, '+', '-', '.'
-                operands.append(tok)
-                continue
-
-            # Operator!
-            op = tok
-            if op == b"m":
-                data.raw_path_op_count += 1
-                if len(operands) >= 2:
-                    x = _parse_float(operands[-2])
-                    y = _parse_float(operands[-1])
-                    if x is not None and y is not None:
-                        if len(cur_sub) >= 2:
-                            subpaths.append((cur_sub, False))
-                        pt = _apply_ctm(gs.ctm, x, y)
-                        cur_sub = [pt]
-                        cur_pt = pt
-                operands.clear()
-            elif op == b"l":
-                data.raw_path_op_count += 1
-                if len(operands) >= 2:
-                    x = _parse_float(operands[-2])
-                    y = _parse_float(operands[-1])
-                    if x is not None and y is not None:
-                        pt = _apply_ctm(gs.ctm, x, y)
-                        if not cur_sub:
+                # Operator!
+                op = tok
+                if op == b"l":
+                    raw_path_ops += 1
+                    if len(operands) >= 2:
+                        try:
+                            x = _float(operands[-2])
+                            y = _float(operands[-1])
+                            px = m0 * x + m2 * y + m4
+                            py = m1 * x + m3 * y + m5
+                            pt = (px, py)
+                            if not cur_sub:
+                                cur_sub = [pt]
+                            else:
+                                lp = cur_sub[-1]
+                                dx = px - lp[0]
+                                dy = py - lp[1]
+                                if dx * dx + dy * dy > 1e-12:
+                                    cur_sub.append(pt)
+                            cur_pt = pt
+                        except ValueError:
+                            pass
+                    op_clear()
+                elif op == b"m":
+                    raw_path_ops += 1
+                    if len(operands) >= 2:
+                        try:
+                            x = _float(operands[-2])
+                            y = _float(operands[-1])
+                            if len(cur_sub) >= 2:
+                                subpaths.append((cur_sub, False))
+                            pt = (m0 * x + m2 * y + m4, m1 * x + m3 * y + m5)
                             cur_sub = [pt]
-                        elif math.hypot(pt[0] - cur_sub[-1][0], pt[1] - cur_sub[-1][1]) > 1e-6:
-                            cur_sub.append(pt)
-                        cur_pt = pt
-                operands.clear()
-            elif op in (b"c", b"v", b"y"):
-                data.raw_path_op_count += 1
-                if op == b"c" and len(operands) >= 6:
-                    vals = [_parse_float(operands[i]) for i in range(-6, 0)]
-                    if all(v is not None for v in vals):
-                        p1 = _apply_ctm(gs.ctm, vals[0], vals[1])  # type: ignore[arg-type]
-                        p2 = _apply_ctm(gs.ctm, vals[2], vals[3])  # type: ignore[arg-type]
-                        p3 = _apply_ctm(gs.ctm, vals[4], vals[5])  # type: ignore[arg-type]
-                        pts = _flatten_cubic_bezier(cur_pt, p1, p2, p3, max_sagitta_mm=0.08 if heavy_mode else 0.03)
-                        if not cur_sub:
-                            cur_sub = [cur_pt]
-                        cur_sub.extend(pts)
-                        cur_pt = p3
-                elif op in (b"v", b"y") and len(operands) >= 4:
-                    vals = [_parse_float(operands[i]) for i in range(-4, 0)]
-                    if all(v is not None for v in vals):
-                        qa = _apply_ctm(gs.ctm, vals[0], vals[1])  # type: ignore[arg-type]
-                        qb = _apply_ctm(gs.ctm, vals[2], vals[3])  # type: ignore[arg-type]
-                        p1, p2, p3 = (cur_pt, qa, qb) if op == b"v" else (qa, qb, qb)
-                        pts = _flatten_cubic_bezier(cur_pt, p1, p2, p3, max_sagitta_mm=0.08 if heavy_mode else 0.03)
-                        if not cur_sub:
-                            cur_sub = [cur_pt]
-                        cur_sub.extend(pts)
-                        cur_pt = p3
-                operands.clear()
-            elif op == b"re":
-                data.raw_path_op_count += 1
-                if len(operands) >= 4:
-                    vals = [_parse_float(operands[i]) for i in range(-4, 0)]
-                    if all(v is not None for v in vals):
-                        rx, ry, rw, rh = vals[0], vals[1], vals[2], vals[3]  # type: ignore[misc]
-                        if len(cur_sub) >= 2:
-                            subpaths.append((cur_sub, False))
-                        r_pts = [
-                            _apply_ctm(gs.ctm, rx, ry),
-                            _apply_ctm(gs.ctm, rx + rw, ry),
-                            _apply_ctm(gs.ctm, rx + rw, ry + rh),
-                            _apply_ctm(gs.ctm, rx, ry + rh),
-                        ]
-                        subpaths.append((r_pts, True))
-                        cur_sub = []
-                        cur_pt = r_pts[0]
-                operands.clear()
-            elif op == b"h":
-                if len(cur_sub) >= 2:
-                    subpaths.append((cur_sub, True))
-                    cur_pt = cur_sub[0]
-                cur_sub = []
-                operands.clear()
-            elif op in _CLIP_OPS:
-                pending_clip = True
-                operands.clear()
-            elif op in _PATH_PAINT_OPS:
-                if len(cur_sub) >= 2:
-                    subpaths.append((cur_sub, op in (b"s", b"b", b"b*")))
-                cur_sub = []
-                if pending_clip and subpaths:
-                    # Intersect active clip box (Upgrade #1: Real W/W* Viewport Clipping!)
-                    all_xs = [p[0] for sp, _ in subpaths for p in sp]
-                    all_ys = [p[1] for sp, _ in subpaths for p in sp]
-                    if all_xs and all_ys:
-                        nx0 = max(gs.clip_box_mm[0], min(all_xs))
-                        ny0 = max(gs.clip_box_mm[1], min(all_ys))
-                        nx1 = min(gs.clip_box_mm[2], max(all_xs))
-                        ny1 = min(gs.clip_box_mm[3], max(all_ys))
-                        if nx1 > nx0 and ny1 > ny0:
-                            gs.clip_box_mm = (nx0, ny0, nx1, ny1)
-                            c_area = (nx1 - nx0) * (ny1 - ny0)
-                            ratio = c_area / page_area_mm2
-                            if 0.04 <= ratio <= 0.88:
-                                vkey = (round(nx0), round(ny0), round(nx1), round(ny1))
-                                if vkey not in clip_vp_map:
-                                    clip_vp_map[vkey] = PDFClipViewport(
-                                        bbox_mm=(round(nx0, 3), round(ny0, 3), round(nx1, 3), round(ny1, 3)),
-                                        area_ratio=round(ratio, 4),
-                                    )
-                            if len(subpaths) == 1 and len(subpaths[0][0]) >= 4:
-                                try:
-                                    cpoly: Any = Polygon(subpaths[0][0])
-                                    if not cpoly.is_valid:
-                                        cpoly = cpoly.buffer(0)
-                                    is_non_rect = len(subpaths[0][0]) >= 5 or abs(cpoly.area - c_area) > 0.05 * max(c_area, 1.0)
-                                    if is_non_rect or gs.clip_poly_mm is not None:
-                                        prior = gs.clip_poly_mm if gs.clip_poly_mm is not None else box(*gs.clip_box_mm)
-                                        inter_cp = prior.intersection(cpoly)
-                                        if inter_cp.is_empty or inter_cp.area <= 0.5:
-                                            gs.clip_empty = True
-                                        elif inter_cp.geom_type == "Polygon":
-                                            gs.clip_poly_mm = inter_cp
-                                except Exception:
-                                    pass
+                            cur_pt = pt
+                        except ValueError:
+                            pass
+                    op_clear()
+                elif op == b"h":
+                    if len(cur_sub) >= 2:
+                        subpaths.append((cur_sub, True))
+                        cur_pt = cur_sub[0]
+                    cur_sub = []
+                    if operands:
+                        op_clear()
+                elif op == b"S" and not pending_clip and not subpaths and len(cur_sub) == 2 and (gs.clip_poly_mm is None or gs.clip_poly_is_rect):
+                    # Ultra-fast inline path for 2-point CAD strokes (m x0 y0 l x1 y1 S)
+                    p0, p1 = cur_sub[0], cur_sub[1]
+                    cur_sub = []
+                    if operands:
+                        op_clear()
+                    if gs.clip_empty:
+                        data.clipped_out_count += 1
+                        continue
+                    if gs.stroke_alpha <= 0.01:
+                        continue
+                    px0, py0 = p0
+                    px1, py1 = p1
+                    bminx, bmaxx = (px0, px1) if px0 <= px1 else (px1, px0)
+                    bminy, bmaxy = (py0, py1) if py0 <= py1 else (py1, py0)
+                    if bmaxx < cminx - 1e-4 or bminx > cmaxx + 1e-4 or bmaxy < cminy - 1e-4 or bminy > cmaxy + 1e-4:
+                        data.clipped_out_count += 1
+                        continue
+                    if heavy_mode and (bmaxx - bminx) < 0.18 and (bmaxy - bminy) < 0.18:
+                        if active_ocg:
+                            seen_ocgs_in_stream.add(active_ocg)
+                        if clip_vp_map:
+                            vp_key = (round(cminx), round(cminy), round(cmaxx), round(cmaxy))
+                            if vp_key in clip_vp_map:
+                                clip_vp_map[vp_key].primitive_count += 1
+                        continue
+                    if bminx >= cminx and bmaxx <= cmaxx and bminy >= cminy and bmaxy <= cmaxy:
+                        dx = px1 - px0
+                        dy = py1 - py0
+                        if active_ocg:
+                            seen_ocgs_in_stream.add(active_ocg)
+                        if clip_vp_map:
+                            vp_key = (round(cminx), round(cminy), round(cmaxx), round(cmaxy))
+                            if vp_key in clip_vp_map:
+                                clip_vp_map[vp_key].primitive_count += 1
+                        d2 = dx * dx + dy * dy
+                        if d2 <= 0.0025:
+                            continue
+                        if len(data.items) >= max_items_per_page:
+                            data.truncated_count += 1
+                            continue
+                        if active_ocg:
+                            lname_s = active_ocg
                         else:
-                            gs.clip_empty = True
-                    pending_clip = False
-                if op != b"n" and subpaths:
-                    _emit_subpaths(subpaths, op, gs, active_ocg)
-                subpaths = []
-                operands.clear()
-            elif op == b"q":
-                gs_stack.append(gs.copy())
-                operands.clear()
-            elif op == b"Q":
-                if gs_stack:
-                    gs = gs_stack.pop()
-                operands.clear()
-            elif op == b"cm":
-                if len(operands) >= 6:
-                    vals = [_parse_float(operands[i]) for i in range(-6, 0)]
-                    if all(v is not None for v in vals):
-                        m_new = (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])  # type: ignore[misc]
-                        gs.ctm = _mul_ctm(m_new, gs.ctm)
-                operands.clear()
-            elif op == b"w":
-                if operands:
-                    lw = _parse_float(operands[-1])
-                    if lw is not None and lw >= 0.0:
-                        gs.line_width = lw
-                operands.clear()
-            elif op == b"d":
-                if len(operands) >= 2 and operands[-2].startswith(b"["):
-                    inner = operands[-2][1:-1].strip()
-                    if not inner:
-                        gs.dash = ()
+                            if gs.ctm is not last_scale_ctm:
+                                last_scale_ctm = gs.ctm
+                                last_scale_val = _ctm_scale(gs.ctm)
+                            lname_s = _resolve_style_layer(False, gs, gs.line_width * last_scale_val)
+                        coords_s = [(px0 + x_offset_mm, py0), (px1 + x_offset_mm, py1)] if has_x_offset else [p0, p1]
+                        h_id = _next_handle("PL")
+                        data.items.append(
+                            ExtractedGeomItem(
+                                handle=h_id,
+                                root_handle=h_id,
+                                layer=lname_s,
+                                dxftype="PDF_LINE",
+                                geom_kind="curve_or_line",
+                                geom=LineString(coords_s),
+                                raw_length=math.sqrt(d2),
+                                raw_area=0.0,
+                                is_closed=False,
+                                open_gap_raw=0.0,
+                            )
+                        )
                     else:
-                        nums = []
-                        for part in inner.split():
-                            fv = _parse_float(part)
-                            if fv is not None and fv > 0:
-                                nums.append(round(fv * 10))
-                        gs.dash = tuple(nums[:4])
-                operands.clear()
-            elif op == b"RG" and len(operands) >= 3:
-                vals = [_parse_float(operands[i]) for i in range(-3, 0)]
-                if all(v is not None for v in vals):
-                    gs.stroke_rgb = (vals[0], vals[1], vals[2])  # type: ignore[misc]
-                operands.clear()
-            elif op == b"rg" and len(operands) >= 3:
-                vals = [_parse_float(operands[i]) for i in range(-3, 0)]
-                if all(v is not None for v in vals):
-                    gs.fill_rgb = (vals[0], vals[1], vals[2])  # type: ignore[misc]
-                operands.clear()
-            elif op == b"G" and operands:
-                gv = _parse_float(operands[-1])
-                if gv is not None:
-                    gs.stroke_rgb = (gv, gv, gv)
-                operands.clear()
-            elif op == b"g" and operands:
-                gv = _parse_float(operands[-1])
-                if gv is not None:
-                    gs.fill_rgb = (gv, gv, gv)
-                operands.clear()
-            elif op == b"K" and len(operands) >= 4:
-                vals = [_parse_float(operands[i]) for i in range(-4, 0)]
-                if all(v is not None for v in vals):
-                    c_v, m_v, y_v, k_v = vals[0], vals[1], vals[2], vals[3]  # type: ignore[misc]
-                    gs.stroke_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
-                operands.clear()
-            elif op == b"k" and len(operands) >= 4:
-                vals = [_parse_float(operands[i]) for i in range(-4, 0)]
-                if all(v is not None for v in vals):
-                    c_v, m_v, y_v, k_v = vals[0], vals[1], vals[2], vals[3]  # type: ignore[misc]
-                    gs.fill_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
-                operands.clear()
-            elif op in (b"SC", b"SCN") and operands:
-                nums = [v for v in (_parse_float(o) for o in operands) if v is not None]
-                if len(nums) == 1:
-                    gs.stroke_rgb = (nums[0], nums[0], nums[0])
-                elif len(nums) == 3:
-                    gs.stroke_rgb = (nums[0], nums[1], nums[2])
-                elif len(nums) >= 4:
-                    c_v, m_v, y_v, k_v = nums[-4], nums[-3], nums[-2], nums[-1]
-                    gs.stroke_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
-                operands.clear()
-            elif op in (b"sc", b"scn") and operands:
-                nums = [v for v in (_parse_float(o) for o in operands) if v is not None]
-                if len(nums) == 1:
-                    gs.fill_rgb = (nums[0], nums[0], nums[0])
-                elif len(nums) == 3:
-                    gs.fill_rgb = (nums[0], nums[1], nums[2])
-                elif len(nums) >= 4:
-                    c_v, m_v, y_v, k_v = nums[-4], nums[-3], nums[-2], nums[-1]
-                    gs.fill_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
-                operands.clear()
-            elif op == b"gs" and operands and resources is not None:
-                try:
-                    ext_gs_dict = resources.get("/ExtGState")
-                    if ext_gs_dict is not None:
-                        ext_gs_dict = ext_gs_dict.get_object()
+                        _emit_subpaths([([p0, p1], False)], op, gs, active_ocg)
+                elif op in path_paint_ops:
+                    if len(cur_sub) >= 2:
+                        subpaths.append((cur_sub, op in (b"s", b"b", b"b*")))
+                    cur_sub = []
+                    if pending_clip and subpaths:
+                        all_xs = [p[0] for sp, _ in subpaths for p in sp]
+                        all_ys = [p[1] for sp, _ in subpaths for p in sp]
+                        if all_xs and all_ys:
+                            nx0 = max(cminx, min(all_xs))
+                            ny0 = max(cminy, min(all_ys))
+                            nx1 = min(cmaxx, max(all_xs))
+                            ny1 = min(cmaxy, max(all_ys))
+                            if nx1 > nx0 and ny1 > ny0:
+                                gs.clip_box_mm = (nx0, ny0, nx1, ny1)
+                                cminx, cminy, cmaxx, cmaxy = nx0, ny0, nx1, ny1
+                                c_area = (nx1 - nx0) * (ny1 - ny0)
+                                ratio = c_area / page_area_mm2
+                                if 0.04 <= ratio <= 0.88:
+                                    vkey = (round(nx0), round(ny0), round(nx1), round(ny1))
+                                    if vkey not in clip_vp_map:
+                                        clip_vp_map[vkey] = PDFClipViewport(
+                                            bbox_mm=(round(nx0, 3), round(ny0, 3), round(nx1, 3), round(ny1, 3)),
+                                            area_ratio=round(ratio, 4),
+                                        )
+                                if len(subpaths) == 1 and len(subpaths[0][0]) >= 4:
+                                    try:
+                                        cpoly: Any = Polygon(subpaths[0][0])
+                                        if not cpoly.is_valid:
+                                            cpoly = cpoly.buffer(0)
+                                        is_non_rect = len(subpaths[0][0]) >= 5 or abs(cpoly.area - c_area) > 0.05 * max(c_area, 1.0)
+                                        if is_non_rect or gs.clip_poly_mm is not None:
+                                            prior = gs.clip_poly_mm if gs.clip_poly_mm is not None else box(*gs.clip_box_mm)
+                                            inter_cp = prior.intersection(cpoly)
+                                            if inter_cp.is_empty or inter_cp.area <= 0.5:
+                                                gs.clip_empty = True
+                                            elif inter_cp.geom_type == "Polygon":
+                                                gs.clip_poly_mm = inter_cp
+                                                ib = inter_cp.bounds
+                                                gs.clip_poly_is_rect = (
+                                                    abs(inter_cp.area - (ib[2] - ib[0]) * (ib[3] - ib[1])) <= 1e-6 * max(c_area, 1.0)
+                                                    and abs(ib[0] - nx0) <= 1e-5
+                                                    and abs(ib[1] - ny0) <= 1e-5
+                                                    and abs(ib[2] - nx1) <= 1e-5
+                                                    and abs(ib[3] - ny1) <= 1e-5
+                                                )
+                                    except Exception:
+                                        pass
+                            else:
+                                gs.clip_empty = True
+                        pending_clip = False
+                    if op != b"n" and subpaths:
+                        # Ultra-fast inline rejection for tiny <0.18mm 2-3pt hatch specks in heavy CAD streams
+                        # (n_pts < 4 guarantees micro_glyph_stroke_count is unaffected -> 100% lossless!)
+                        if heavy_mode and len(subpaths) == 1 and len(subpaths[0][0]) <= 3 and not gs.clip_empty:
+                            pts_h = subpaths[0][0]
+                            hx0 = hx1 = pts_h[0][0]
+                            hy0 = hy1 = pts_h[0][1]
+                            for hpx, hpy in pts_h[1:]:
+                                if hpx < hx0:
+                                    hx0 = hpx
+                                elif hpx > hx1:
+                                    hx1 = hpx
+                                if hpy < hy0:
+                                    hy0 = hpy
+                                elif hpy > hy1:
+                                    hy1 = hpy
+                            if (hx1 - hx0) < 0.18 and (hy1 - hy0) < 0.18:
+                                if hx1 < cminx - 1e-4 or hx0 > cmaxx + 1e-4 or hy1 < cminy - 1e-4 or hy0 > cmaxy + 1e-4:
+                                    data.clipped_out_count += 1
+                                else:
+                                    if active_ocg:
+                                        seen_ocgs_in_stream.add(active_ocg)
+                                    if clip_vp_map:
+                                        vp_key = (round(cminx), round(cminy), round(cmaxx), round(cmaxy))
+                                        if vp_key in clip_vp_map:
+                                            clip_vp_map[vp_key].primitive_count += 1
+                                subpaths = []
+                                if operands:
+                                    op_clear()
+                                continue
+                        _emit_subpaths(subpaths, op, gs, active_ocg)
+                    subpaths = []
+                    if operands:
+                        op_clear()
+                elif op == b"q":
+                    gs_stack.append(
+                        (
+                            gs.ctm,
+                            gs.line_width,
+                            gs.dash,
+                            gs.stroke_rgb,
+                            gs.fill_rgb,
+                            gs.fill_alpha,
+                            gs.stroke_alpha,
+                            gs.clip_box_mm,
+                            gs.clip_poly_mm,
+                            gs.clip_poly_is_rect,
+                            gs.clip_empty,
+                        )
+                    )
+                    if operands:
+                        op_clear()
+                elif op == b"Q":
+                    if gs_stack:
+                        (
+                            gs.ctm,
+                            gs.line_width,
+                            gs.dash,
+                            gs.stroke_rgb,
+                            gs.fill_rgb,
+                            gs.fill_alpha,
+                            gs.stroke_alpha,
+                            gs.clip_box_mm,
+                            gs.clip_poly_mm,
+                            gs.clip_poly_is_rect,
+                            gs.clip_empty,
+                        ) = gs_stack.pop()
+                        m0, m1, m2, m3, m4, m5 = gs.ctm
+                        cminx, cminy, cmaxx, cmaxy = gs.clip_box_mm
+                    if operands:
+                        op_clear()
+                elif op == b"re":
+                    raw_path_ops += 1
+                    if len(operands) >= 4:
+                        try:
+                            rx = _float(operands[-4])
+                            ry = _float(operands[-3])
+                            rw = _float(operands[-2])
+                            rh = _float(operands[-1])
+                            if len(cur_sub) >= 2:
+                                subpaths.append((cur_sub, False))
+                            rx_w = rx + rw
+                            ry_h = ry + rh
+                            p0 = (m0 * rx + m2 * ry + m4, m1 * rx + m3 * ry + m5)
+                            r_pts = [
+                                p0,
+                                (m0 * rx_w + m2 * ry + m4, m1 * rx_w + m3 * ry + m5),
+                                (m0 * rx_w + m2 * ry_h + m4, m1 * rx_w + m3 * ry_h + m5),
+                                (m0 * rx + m2 * ry_h + m4, m1 * rx + m3 * ry_h + m5),
+                            ]
+                            subpaths.append((r_pts, True))
+                            cur_sub = []
+                            cur_pt = p0
+                        except ValueError:
+                            pass
+                    operands.clear()
+                elif op in (b"c", b"v", b"y"):
+                    raw_path_ops += 1
+                    if op == b"c" and len(operands) >= 6:
+                        try:
+                            x1 = _float(operands[-6])
+                            y1 = _float(operands[-5])
+                            x2 = _float(operands[-4])
+                            y2 = _float(operands[-3])
+                            x3 = _float(operands[-2])
+                            y3 = _float(operands[-1])
+                            p1 = (m0 * x1 + m2 * y1 + m4, m1 * x1 + m3 * y1 + m5)
+                            p2 = (m0 * x2 + m2 * y2 + m4, m1 * x2 + m3 * y2 + m5)
+                            p3 = (m0 * x3 + m2 * y3 + m4, m1 * x3 + m3 * y3 + m5)
+                            pts = _flatten_cubic_bezier(cur_pt, p1, p2, p3, max_sagitta_mm=0.08 if heavy_mode else 0.03)
+                            if not cur_sub:
+                                cur_sub = [cur_pt]
+                            cur_sub.extend(pts)
+                            cur_pt = p3
+                        except ValueError:
+                            pass
+                    elif op in (b"v", b"y") and len(operands) >= 4:
+                        try:
+                            xa = _float(operands[-4])
+                            ya = _float(operands[-3])
+                            xb = _float(operands[-2])
+                            yb = _float(operands[-1])
+                            qa = (m0 * xa + m2 * ya + m4, m1 * xa + m3 * ya + m5)
+                            qb = (m0 * xb + m2 * yb + m4, m1 * xb + m3 * yb + m5)
+                            p1, p2, p3 = (cur_pt, qa, qb) if op == b"v" else (qa, qb, qb)
+                            pts = _flatten_cubic_bezier(cur_pt, p1, p2, p3, max_sagitta_mm=0.08 if heavy_mode else 0.03)
+                            if not cur_sub:
+                                cur_sub = [cur_pt]
+                            cur_sub.extend(pts)
+                            cur_pt = p3
+                        except ValueError:
+                            pass
+                    operands.clear()
+                elif op in clip_ops:
+                    pending_clip = True
+                    operands.clear()
+                elif op == b"cm":
+                    if len(operands) >= 6:
+                        try:
+                            a1 = _float(operands[-6])
+                            b1 = _float(operands[-5])
+                            c1 = _float(operands[-4])
+                            d1 = _float(operands[-3])
+                            e1 = _float(operands[-2])
+                            f1 = _float(operands[-1])
+                            gs.ctm = (
+                                a1 * m0 + b1 * m2,
+                                a1 * m1 + b1 * m3,
+                                c1 * m0 + d1 * m2,
+                                c1 * m1 + d1 * m3,
+                                e1 * m0 + f1 * m2 + m4,
+                                e1 * m1 + f1 * m3 + m5,
+                            )
+                            m0, m1, m2, m3, m4, m5 = gs.ctm
+                        except ValueError:
+                            pass
+                    operands.clear()
+                elif op == b"w":
+                    if operands:
+                        try:
+                            lw = _float(operands[-1])
+                            if lw >= 0.0:
+                                gs.line_width = lw
+                        except ValueError:
+                            pass
+                    operands.clear()
+                elif op == b"d":
+                    if len(operands) >= 2 and operands[-2].startswith(b"["):
+                        inner = operands[-2][1:-1].strip()
+                        if not inner:
+                            gs.dash = ()
+                        else:
+                            nums = []
+                            for part in inner.split():
+                                fv = _parse_float(part)
+                                if fv is not None and fv > 0:
+                                    nums.append(round(fv * 10))
+                            gs.dash = tuple(nums[:4])
+                    operands.clear()
+                elif op == b"RG" and len(operands) >= 3:
+                    try:
+                        gs.stroke_rgb = (_float(operands[-3]), _float(operands[-2]), _float(operands[-1]))
+                    except ValueError:
+                        pass
+                    operands.clear()
+                elif op == b"rg" and len(operands) >= 3:
+                    try:
+                        gs.fill_rgb = (_float(operands[-3]), _float(operands[-2]), _float(operands[-1]))
+                    except ValueError:
+                        pass
+                    operands.clear()
+                elif op == b"G" and operands:
+                    try:
+                        gv = _float(operands[-1])
+                        gs.stroke_rgb = (gv, gv, gv)
+                    except ValueError:
+                        pass
+                    operands.clear()
+                elif op == b"g" and operands:
+                    try:
+                        gv = _float(operands[-1])
+                        gs.fill_rgb = (gv, gv, gv)
+                    except ValueError:
+                        pass
+                    operands.clear()
+                elif op == b"K" and len(operands) >= 4:
+                    try:
+                        c_v = _float(operands[-4])
+                        m_v = _float(operands[-3])
+                        y_v = _float(operands[-2])
+                        k_v = _float(operands[-1])
+                        gs.stroke_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
+                    except ValueError:
+                        pass
+                    operands.clear()
+                elif op == b"k" and len(operands) >= 4:
+                    try:
+                        c_v = _float(operands[-4])
+                        m_v = _float(operands[-3])
+                        y_v = _float(operands[-2])
+                        k_v = _float(operands[-1])
+                        gs.fill_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
+                    except ValueError:
+                        pass
+                    operands.clear()
+                elif op in (b"SC", b"SCN") and operands:
+                    nums = [v for v in (_parse_float(o) for o in operands) if v is not None]
+                    if len(nums) == 1:
+                        gs.stroke_rgb = (nums[0], nums[0], nums[0])
+                    elif len(nums) == 3:
+                        gs.stroke_rgb = (nums[0], nums[1], nums[2])
+                    elif len(nums) >= 4:
+                        c_v, m_v, y_v, k_v = nums[-4], nums[-3], nums[-2], nums[-1]
+                        gs.stroke_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
+                    operands.clear()
+                elif op in (b"sc", b"scn") and operands:
+                    nums = [v for v in (_parse_float(o) for o in operands) if v is not None]
+                    if len(nums) == 1:
+                        gs.fill_rgb = (nums[0], nums[0], nums[0])
+                    elif len(nums) == 3:
+                        gs.fill_rgb = (nums[0], nums[1], nums[2])
+                    elif len(nums) >= 4:
+                        c_v, m_v, y_v, k_v = nums[-4], nums[-3], nums[-2], nums[-1]
+                        gs.fill_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
+                    operands.clear()
+                elif op == b"gs" and operands and ext_gs_dict is not None:
+                    try:
                         gname = operands[-1].decode("latin-1", errors="ignore")
                         ge = ext_gs_dict.get(gname)
                         if ge is not None:
@@ -1054,113 +1750,113 @@ def parse_pdf_page_vectors(
                                 gs.fill_alpha = float(gobj["/ca"])
                             if "/CA" in gobj:
                                 gs.stroke_alpha = float(gobj["/CA"])
-                except Exception:
-                    pass
-                operands.clear()
-            elif op == b"BDC":
-                pushed_ocg: str | None = None
-                if len(operands) >= 2 and operands[-2] == b"/OC":
-                    prop_key = operands[-1]
-                    resolved_ocg = props_ocg.get(prop_key)
-                    if resolved_ocg:
-                        pushed_ocg = resolved_ocg
-                        data.has_ocg_layers = True
-                ocg_stack.append(pushed_ocg)
-                if pushed_ocg:
-                    active_ocg = pushed_ocg
-                operands.clear()
-            elif op == b"BMC":
-                ocg_stack.append(None)
-                operands.clear()
-            elif op == b"EMC":
-                if ocg_stack:
-                    ocg_stack.pop()
-                active_ocg = next((x for x in reversed(ocg_stack) if x), None)
-                operands.clear()
-            elif op in (b"Tj", b"TJ", b"'", b'"'):
-                data.raw_text_op_count += 1
-                operands.clear()
-            elif op == b"Do":
-                if operands and xobj_dict is not None:
-                    xname = operands[-1].decode("latin-1", errors="ignore")
-                    xentry = xobj_dict.get(xname)
-                    if xentry is not None:
-                        xobj = xentry.get_object()
-                        subtype = str(xobj.get("/Subtype", ""))
-                        if subtype == "/Image":
-                            # Image occupies unit square [0,0]..[1,1] under current CTM
-                            corners = [
-                                _apply_ctm(gs.ctm, 0.0, 0.0),
-                                _apply_ctm(gs.ctm, 1.0, 0.0),
-                                _apply_ctm(gs.ctm, 1.0, 1.0),
-                                _apply_ctm(gs.ctm, 0.0, 1.0),
-                            ]
-                            ix0 = min(p[0] for p in corners)
-                            iy0 = min(p[1] for p in corners)
-                            ix1 = max(p[0] for p in corners)
-                            iy1 = max(p[1] for p in corners)
-                            iw_mm = max(1e-3, ix1 - ix0)
-                            ih_mm = max(1e-3, iy1 - iy0)
-                            # Measure true local image X/Y axis lengths under CTM so rotated scans never miscalculate DPI!
-                            vec_x_mm = max(1e-3, math.hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]))
-                            vec_y_mm = max(1e-3, math.hypot(corners[3][0] - corners[0][0], corners[3][1] - corners[0][1]))
-                            px_w = int(xobj.get("/Width", 0) or 0)
-                            px_h = int(xobj.get("/Height", 0) or 0)
-                            dpi_x = (px_w / (vec_x_mm / 25.4)) if px_w > 0 else 0.0
-                            dpi_y = (px_h / (vec_y_mm / 25.4)) if px_h > 0 else 0.0
-                            area_ratio = min(1.0, (iw_mm * ih_mm) / page_area_mm2)
-                            data.images.append(
-                                PDFImagePlacement(
-                                    name=xname,
-                                    page_index=page_index_1based,
-                                    bbox_mm=(round(ix0, 3), round(iy0, 3), round(ix1, 3), round(iy1, 3)),
-                                    pixel_width=px_w,
-                                    pixel_height=px_h,
-                                    dpi_x=round(dpi_x, 1),
-                                    dpi_y=round(dpi_y, 1),
-                                    area_ratio=round(area_ratio, 4),
+                    except Exception:
+                        pass
+                    operands.clear()
+                elif op == b"BDC":
+                    pushed_ocg: str | None = None
+                    if len(operands) >= 2 and operands[-2] == b"/OC":
+                        prop_key = operands[-1]
+                        resolved_ocg = props_ocg.get(prop_key)
+                        if resolved_ocg:
+                            pushed_ocg = resolved_ocg
+                            data.has_ocg_layers = True
+                    ocg_stack.append(pushed_ocg)
+                    if pushed_ocg:
+                        active_ocg = pushed_ocg
+                    operands.clear()
+                elif op == b"BMC":
+                    ocg_stack.append(None)
+                    operands.clear()
+                elif op == b"EMC":
+                    if ocg_stack:
+                        ocg_stack.pop()
+                    active_ocg = next((x for x in reversed(ocg_stack) if x), None)
+                    operands.clear()
+                elif op in (b"Tj", b"TJ", b"'", b'"'):
+                    data.raw_text_op_count += 1
+                    operands.clear()
+                elif op == b"Do":
+                    if operands and xobj_dict is not None:
+                        xname = operands[-1].decode("latin-1", errors="ignore")
+                        xentry = xobj_dict.get(xname)
+                        if xentry is not None:
+                            xobj = xentry.get_object()
+                            subtype = str(xobj.get("/Subtype", ""))
+                            if subtype == "/Image":
+                                corners = [
+                                    (m4, m5),
+                                    (m0 + m4, m1 + m5),
+                                    (m0 + m2 + m4, m1 + m3 + m5),
+                                    (m2 + m4, m3 + m5),
+                                ]
+                                ix0 = min(p[0] for p in corners)
+                                iy0 = min(p[1] for p in corners)
+                                ix1 = max(p[0] for p in corners)
+                                iy1 = max(p[1] for p in corners)
+                                iw_mm = max(1e-3, ix1 - ix0)
+                                ih_mm = max(1e-3, iy1 - iy0)
+                                vec_x_mm = max(1e-3, hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]))
+                                vec_y_mm = max(1e-3, hypot(corners[3][0] - corners[0][0], corners[3][1] - corners[0][1]))
+                                px_w = int(xobj.get("/Width", 0) or 0)
+                                px_h = int(xobj.get("/Height", 0) or 0)
+                                dpi_x = (px_w / (vec_x_mm / 25.4)) if px_w > 0 else 0.0
+                                dpi_y = (px_h / (vec_y_mm / 25.4)) if px_h > 0 else 0.0
+                                area_ratio = min(1.0, (iw_mm * ih_mm) / page_area_mm2)
+                                data.images.append(
+                                    PDFImagePlacement(
+                                        name=xname,
+                                        page_index=page_index_1based,
+                                        bbox_mm=(round(ix0, 3), round(iy0, 3), round(ix1, 3), round(iy1, 3)),
+                                        pixel_width=px_w,
+                                        pixel_height=px_h,
+                                        dpi_x=round(dpi_x, 1),
+                                        dpi_y=round(dpi_y, 1),
+                                        area_ratio=round(area_ratio, 4),
+                                    )
                                 )
-                            )
-                        elif subtype == "/Form":
-                            fid = id(xobj)
-                            if fid not in visited_forms:
-                                visited_forms.add(fid)
-                                data.form_xobject_count += 1
-                                form_gs = gs.copy()
-                                fmat = xobj.get("/Matrix")
-                                if fmat is not None:
-                                    fm = [float(v) for v in fmat.get_object()]
-                                    if len(fm) == 6:
-                                        form_gs.ctm = _mul_ctm((fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]), form_gs.ctm)
-                                fbbox = xobj.get("/BBox")
-                                if fbbox is not None:
-                                    fb = [float(v) for v in fbbox.get_object()]
-                                    if len(fb) == 4:
-                                        fc = [
-                                            _apply_ctm(form_gs.ctm, fb[0], fb[1]),
-                                            _apply_ctm(form_gs.ctm, fb[2], fb[1]),
-                                            _apply_ctm(form_gs.ctm, fb[2], fb[3]),
-                                            _apply_ctm(form_gs.ctm, fb[0], fb[3]),
-                                        ]
-                                        fx0 = max(form_gs.clip_box_mm[0], min(p[0] for p in fc))
-                                        fy0 = max(form_gs.clip_box_mm[1], min(p[1] for p in fc))
-                                        fx1 = min(form_gs.clip_box_mm[2], max(p[0] for p in fc))
-                                        fy1 = min(form_gs.clip_box_mm[3], max(p[1] for p in fc))
-                                        if fx1 > fx0 and fy1 > fy0:
-                                            form_gs.clip_box_mm = (fx0, fy0, fx1, fy1)
-                                        else:
-                                            form_gs.clip_empty = True
-                                if not form_gs.clip_empty:
-                                    form_res = xobj.get("/Resources") or resources
-                                    try:
-                                        form_bytes = xobj.get_data()
-                                    except Exception:
-                                        form_bytes = b""
-                                    _run_stream(form_bytes, form_res, form_gs, list(ocg_stack), depth=depth + 1)
-                                visited_forms.discard(fid)
-                operands.clear()
-            else:
-                operands.clear()
+                            elif subtype == "/Form":
+                                fid = id(xobj)
+                                if fid not in visited_forms:
+                                    visited_forms.add(fid)
+                                    data.form_xobject_count += 1
+                                    form_gs = gs.copy()
+                                    fmat = xobj.get("/Matrix")
+                                    if fmat is not None:
+                                        fm = [float(v) for v in fmat.get_object()]
+                                        if len(fm) == 6:
+                                            form_gs.ctm = _mul_ctm((fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]), form_gs.ctm)
+                                    fbbox = xobj.get("/BBox")
+                                    if fbbox is not None:
+                                        fb = [float(v) for v in fbbox.get_object()]
+                                        if len(fb) == 4:
+                                            fc = [
+                                                _apply_ctm(form_gs.ctm, fb[0], fb[1]),
+                                                _apply_ctm(form_gs.ctm, fb[2], fb[1]),
+                                                _apply_ctm(form_gs.ctm, fb[2], fb[3]),
+                                                _apply_ctm(form_gs.ctm, fb[0], fb[3]),
+                                            ]
+                                            fx0 = max(form_gs.clip_box_mm[0], min(p[0] for p in fc))
+                                            fy0 = max(form_gs.clip_box_mm[1], min(p[1] for p in fc))
+                                            fx1 = min(form_gs.clip_box_mm[2], max(p[0] for p in fc))
+                                            fy1 = min(form_gs.clip_box_mm[3], max(p[1] for p in fc))
+                                            if fx1 > fx0 and fy1 > fy0:
+                                                form_gs.clip_box_mm = (fx0, fy0, fx1, fy1)
+                                            else:
+                                                form_gs.clip_empty = True
+                                    if not form_gs.clip_empty:
+                                        form_res = xobj.get("/Resources") or resources
+                                        try:
+                                            form_bytes = xobj.get_data()
+                                        except Exception:
+                                            form_bytes = b""
+                                        _run_stream(form_bytes, form_res, form_gs, list(ocg_stack), depth=depth + 1)
+                                    visited_forms.discard(fid)
+                    operands.clear()
+                else:
+                    if operands:
+                        op_clear()
+        data.raw_path_op_count += raw_path_ops
 
     init_gs = _GState(
         ctm=page_to_mm,
@@ -1168,6 +1864,7 @@ def parse_pdf_page_vectors(
     )
     raw_page_bytes = _get_stream_bytes(page.get("/Contents"))
     _run_stream(raw_page_bytes, page.get("/Resources"), init_gs, [])
+    del raw_page_bytes
 
     # Post-pass: Spatial Glyph-Run Isolation for PDF_OUTLINED_TEXT.
     # Outlined text glyphs occur in tightly-kerned runs (edge-to-edge gap <= 2.6 mm, >= 3 contours or >= 2 with non-convex glyph).
@@ -1227,6 +1924,18 @@ def parse_pdf_page_vectors(
         key=lambda v: v.area_ratio,
         reverse=True,
     )
+    if mem_key is not None:
+        if disk_cache_path is not None:
+            _save_page_vector_json(disk_cache_path, data)
+        if len(data.items) <= _PDF_VECTOR_CACHE_MAX_SINGLE_PAGE_ITEMS:
+            while _PDF_VECTOR_CACHE and (
+                len(_PDF_VECTOR_CACHE) >= _PDF_VECTOR_CACHE_MAX_ENTRIES
+                or _PDF_VECTOR_CACHE_TOTAL_ITEMS + len(data.items) > _PDF_VECTOR_CACHE_MAX_TOTAL_ITEMS
+            ):
+                _, evicted = _PDF_VECTOR_CACHE.popitem(last=False)
+                _PDF_VECTOR_CACHE_TOTAL_ITEMS = max(0, _PDF_VECTOR_CACHE_TOTAL_ITEMS - len(evicted.items))
+            _PDF_VECTOR_CACHE[mem_key] = data
+            _PDF_VECTOR_CACHE_TOTAL_ITEMS += len(data.items)
     return data
 
 
