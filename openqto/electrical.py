@@ -182,14 +182,14 @@ _CBS_MARKER_RE = re.compile(
 _EMERGENCY_MARKER_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])(?:E?EMDB|EDB|ELDB|EMLP|EM[\-_ ]?(?:DB|LP|PNL|LTG|L\d+|C\d+|E?\d+)|"
     r"EMERG(?:ENCY)?|EXIT[\s\-_]+SIGN|SELF[\s\-_]*CONTAINED|MAINTAINED)(?![A-Za-z0-9])|"
-    r"(?<![A-Za-z0-9])(?:L?DB|LP|PP|PNL)[\-_][A-Z0-9]*[\-_]?E(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])(?:L?DB|LP|PP|PNL)[\-_](?:[A-Z0-9\-_]*(?:\d|[\-_]))?E(?![A-Za-z0-9])|"
     r"(?<![A-Za-z0-9])(?:E[\-_]?(?:EM|EMERG|LTG[\-_]EM|L\d+|E\d+))(?![A-Za-z0-9])|"
     r"طوارئ|إنار(?:ة|ه)\s*طوارئ|انار(?:ة|ه)\s*طوارئ|إضاء(?:ة|ه)\s*طوارئ|اضاء(?:ة|ه)\s*طوارئ|مخرج\s*طوارئ)",
     re.IGNORECASE,
 )
 _NORMAL_MARKER_RE = re.compile(
     r"(?:(?<![A-Za-z0-9])(?:NDB|NLDB|N[\-_ ]?(?:DB|LP|PNL|LTG|L\d+|C\d+)|NORM(?:AL)?)(?![A-Za-z0-9])|"
-    r"(?<![A-Za-z0-9])(?:L?DB|LP|PP|PNL)[\-_][A-Z0-9]*[\-_]?N(?![A-Za-z0-9])|"
+    r"(?<![A-Za-z0-9])(?:L?DB|LP|PP|PNL)[\-_](?:[A-Z0-9\-_]*(?:\d|[\-_]))?N(?![A-Za-z0-9])|"
     r"(?:إنار(?:ة|ه)|انار(?:ة|ه)|إضاء(?:ة|ه)|اضاء(?:ة|ه)|قوى|دوائر|لوح(?:ة|ه))\s*(?:عادي(?:ة|ه)?)|"
     r"(?<![\u0600-\u06FF])عادي(?:ة|ه)?(?![\u0600-\u06FF]))",
     re.IGNORECASE,
@@ -803,12 +803,23 @@ def _norm_ckt_token(val: str) -> str:
     return re.sub(r"[\s]+", "", _normalize_spec_text(val)).upper()
 
 
+_NON_SYMBOL_LAYER_RE = re.compile(
+    r"(?:^|[_\-\s])(?:wire|wiring|cable|cbl|conduit|cond|tray|ladder|trunking|busduct|"
+    r"text|txt|anno|annot|dim|dims|grid|border|title|hatch|note|notes|legend|label|tag|"
+    r"مواسير|ماسورة|كابل|كابلات|أسلاك|اسلاك|نص|أبعاد)(?:$|[_\-\s0-9])",
+    re.IGNORECASE,
+)
+
+
 def _is_electrical_symbol_layer_name(lname: str) -> bool:
     low = (lname or "").lower()
+    if _NON_SYMBOL_LAYER_RE.search(low):
+        return False
     return bool(
         re.search(
-            r"(?:^|[_\-\s])(e[_\-]|elec|ltg|light|lum|fix|lamp|sw|switch|sock|pwr|power|outl|cbs|emerg|em|orphan|unassigned|"
-            r"انارة|إنارة|كشاف|مفتاح|بريزة|كهرب)",
+            r"(?:^|[_\-\s])(ltg|light|lum|fix|fixture|lamp|sw|switch|sock|socket|outl|outlet|recept|"
+            r"dev|device|sensor|det|detector|alarm|exit|cbs|emerg|em|orphan|unassigned|"
+            r"انارة|إنارة|كشاف|مفتاح|بريزة|مخرج|حساس)",
             low,
         )
     )
@@ -1095,9 +1106,37 @@ def reconcile_plan_vs_db_schedules(
     linked_symbol_layers: set[str] = set()
     fixture_layers_by_circuit: dict[tuple[str, str], list[str]] = defaultdict(list)
     drop_layers_by_circuit: dict[tuple[str, str], list[str]] = defaultdict(list)
+    panel_linked_fixture_ckts: set[tuple[str, str]] = set()
+    panel_linked_drop_ckts: set[tuple[str, str]] = set()
     all_drawn_circuit_geoms: list[Any] = []
     circuit_wire_layers: list[tuple[str, dict[str, Any], list[Any]]] = []
 
+    # Pass 1: Collect explicit linked fixture/drop/riser layers first so panel-qualified links
+    # take precedence regardless of dictionary key sort order.
+    for _lname, cfg in sorted(dispositions.items()):
+        if not isinstance(cfg, dict) or str(cfg.get("status", "")).upper() != "MAPPED":
+            continue
+        pid = _norm_ckt_token(str(cfg.get("panel_id") or ""))
+        cno = _norm_ckt_token(str(cfg.get("circuit_no") or ""))
+        for ldrop in cfg.get("linked_drop_layers") or []:
+            ld_str = str(ldrop)
+            linked_symbol_layers.add(ld_str)
+            if cno:
+                drop_layers_by_circuit[(pid, cno)].append(ld_str)
+                if pid:
+                    panel_linked_drop_ckts.add((ld_str, cno))
+        for lfix in cfg.get("linked_fixture_layers") or []:
+            lf_str = str(lfix)
+            linked_symbol_layers.add(lf_str)
+            if cno:
+                fixture_layers_by_circuit[(pid, cno)].append(lf_str)
+                if pid:
+                    panel_linked_fixture_ckts.add((lf_str, cno))
+        for lris in cfg.get("linked_riser_layers") or []:
+            linked_symbol_layers.add(str(lris))
+
+    # Pass 2: Index direct symbol/drop/wire layers without polluting ("", cno) for layers
+    # already linked by a panel-qualified circuit disposition.
     for lname, cfg in sorted(dispositions.items()):
         if not isinstance(cfg, dict):
             continue
@@ -1107,22 +1146,14 @@ def reconcile_plan_vs_db_schedules(
             continue
         pid = _norm_ckt_token(str(cfg.get("panel_id") or ""))
         cno = _norm_ckt_token(str(cfg.get("circuit_no") or ""))
-        for ldrop in cfg.get("linked_drop_layers") or []:
-            linked_symbol_layers.add(str(ldrop))
-            if cno:
-                drop_layers_by_circuit[(pid, cno)].append(str(ldrop))
-        for lfix in cfg.get("linked_fixture_layers") or []:
-            linked_symbol_layers.add(str(lfix))
-            if cno:
-                fixture_layers_by_circuit[(pid, cno)].append(str(lfix))
-        for lris in cfg.get("linked_riser_layers") or []:
-            linked_symbol_layers.add(str(lris))
         if mode in ("entity_count", "block_count") and cno:
             linked_symbol_layers.add(lname)
-            fixture_layers_by_circuit[(pid, cno)].append(lname)
+            if pid or (lname, cno) not in panel_linked_fixture_ckts:
+                fixture_layers_by_circuit[(pid, cno)].append(lname)
         elif mode == "electrical_device_drop" and cno:
             linked_symbol_layers.add(lname)
-            drop_layers_by_circuit[(pid, cno)].append(lname)
+            if pid or (lname, cno) not in panel_linked_drop_ckts:
+                drop_layers_by_circuit[(pid, cno)].append(lname)
         if mode == "electrical_circuit_wire" or (mode == "raw_length" and cno):
             l_lines = [
                 it.geom
@@ -1256,19 +1287,14 @@ def reconcile_plan_vs_db_schedules(
             continue
         checked_point_ckts.add(dkey)
 
-        cand_layers = list(
-            dict.fromkeys(
-                fixture_layers_by_circuit.get(dkey, [])
-                + fixture_layers_by_circuit.get(("", rec["norm_circuit"]), [])
-            )
-        )
+        is_unique_ckt = len(db_by_ckt.get(rec["norm_circuit"], [])) == 1
+        cand_layers = list(dict.fromkeys(fixture_layers_by_circuit.get(dkey, [])))
+        if not cand_layers and is_unique_ckt:
+            cand_layers = list(dict.fromkeys(fixture_layers_by_circuit.get(("", rec["norm_circuit"]), [])))
         if not cand_layers:
-            cand_layers = list(
-                dict.fromkeys(
-                    drop_layers_by_circuit.get(dkey, [])
-                    + drop_layers_by_circuit.get(("", rec["norm_circuit"]), [])
-                )
-            )
+            cand_layers = list(dict.fromkeys(drop_layers_by_circuit.get(dkey, [])))
+            if not cand_layers and is_unique_ckt:
+                cand_layers = list(dict.fromkeys(drop_layers_by_circuit.get(("", rec["norm_circuit"]), [])))
         if not cand_layers:
             continue
 

@@ -468,6 +468,7 @@ def _validate_dispositions_block(
     scope_label: str = "",
     all_scope_dispositions: dict[str, Any] | None = None,
     mapping_cfg: dict[str, Any] | None = None,
+    validate_system_split: bool = True,
 ) -> None:
     """Validates each layer disposition entry against mode, view-type extrusion lock, and dimension evidence rules."""
     prefix = f"[{scope_label}] " if scope_label else ""
@@ -735,11 +736,15 @@ def _validate_dispositions_block(
 
     # Normal / Emergency / CBS System Split Zero-Guess Gate:
     # Active whenever mapping requests electrical_system_split=true OR any mapped electrical layer/circuit resolves to Normal/Emergency/CBS.
-    elec_mapped = [
-        (ln, dc)
-        for ln, dc in dispositions.items()
-        if isinstance(dc, dict) and str(dc.get("status", "")).upper() == "MAPPED" and _is_electrical_disposition(ln, dc)
-    ]
+    elec_mapped = (
+        [
+            (ln, dc)
+            for ln, dc in scope_disps_view.items()
+            if isinstance(dc, dict) and str(dc.get("status", "")).upper() == "MAPPED" and _is_electrical_disposition(ln, dc)
+        ]
+        if validate_system_split
+        else []
+    )
     if elec_mapped:
         resolved_systems: list[tuple[str, dict[str, Any], dict[str, str]]] = []
         any_classified = False
@@ -1181,6 +1186,7 @@ def validate_mapping_contract(
                 violations=violations,
                 scope_label="default",
                 mapping_cfg=mapping,
+                validate_system_split=False,
             )
 
         accounted_layers: set[str] = set(base_disps.keys())

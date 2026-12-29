@@ -817,3 +817,555 @@ def test_pdf_stream_json_cache_and_zero_pickle_parity(tmp_path: Path) -> None:
     warm_ram = parse_pdf_page_vectors(reader, 1, cache_key="test_sha_abc", cache_dir=cache_dir)
     assert len(warm_ram.items) == len(cold.items)
     assert abs(sum(it.raw_length for it in warm_ram.items) - sum(it.raw_length for it in cold.items)) < 1e-5
+
+
+def test_panel_suffix_regex_no_false_classification() -> None:
+    """Finding 1 regression: ordinary panel names ending in E/N must NOT misclassify as Emergency/Normal."""
+    for uncat_panel in ("DB-OFFICE", "LP-ZONE", "DB-CORE", "PP-STORE", "DB-MAIN", "DB-GEN", "DB-RECEPTION", "DB-1-OFFICE", "DB-G-1L"):
+        res = classify_electrical_system(panel_id=uncat_panel)
+        assert res["system"] == "Uncategorized", f"Expected Uncategorized for {uncat_panel}, got {res}"
+
+    for em_panel in ("LDB-1E", "DB-GF-E", "DB-E", "LP-02-E"):
+        res = classify_electrical_system(panel_id=em_panel)
+        assert res["system"] == "Emergency", f"Expected Emergency for {em_panel}, got {res}"
+
+    for norm_panel in ("LDB-1N", "DB-01-N", "DB-N", "PP-2N"):
+        res = classify_electrical_system(panel_id=norm_panel)
+        assert res["system"] == "Normal", f"Expected Normal for {norm_panel}, got {res}"
+
+    assert classify_electrical_system(panel_id="DB-OFFICE", description="Normal Office Lighting")["system"] == "Normal"
+    assert classify_electrical_system(panel_id="DB-GEN", description="Emergency Generator Lighting")["system"] == "Emergency"
+
+
+def test_qa_flags_excel_formula_injection_and_hygiene(tmp_path: Path) -> None:
+    """Finding 2 regression: hostile QA flag panel/circuit/message strings must never emit formulas or leak | / em-dash."""
+    from openqto.excel_renderer import render_single_sheet_qto_excel
+    from openqto.models import QTOEntityRow, QTOGroupSummary, QTOResult
+
+    ent = QTOEntityRow(
+        row_id="R1",
+        group_key="G1",
+        group_title="Lighting Conduit",
+        code="E-01",
+        discipline="Electrical",
+        location_storey="GF",
+        grid_ref="",
+        room_ref="",
+        layer_or_class="E-LTG-WIRE",
+        entity_handle_or_id="H1",
+        entity_type="PDF_LINE",
+        measurement_mode="raw_length",
+        count=1.0,
+        length_m=10.0,
+        width_or_thk_m=0.0,
+        height_m=0.0,
+        gross_qty=10.0,
+        deduction_qty=0.0,
+        net_qty=10.0,
+        unit="m",
+        dimension_source="Vector PDF",
+        decision_source="STRICT_EITL",
+    )
+    grp = QTOGroupSummary(
+        group_key="G1",
+        code="E-01",
+        title="Lighting Conduit",
+        discipline="Electrical",
+        location_storey="GF",
+        layer_or_class="E-LTG-WIRE",
+        measurement_mode="raw_length",
+        unit="m",
+        item_count=1,
+        gross_total=10.0,
+        deduction_total=0.0,
+        net_total=10.0,
+        dimension_source="Vector PDF",
+        decision_source="STRICT_EITL",
+        metadata={"electrical_system": "Normal", "electrical_category": "Conduit"},
+    )
+    res = QTOResult(
+        calculation_id="CALC-QA-INJ",
+        source_files=["hostile.pdf"],
+        source_sha256="a" * 64,
+        inspection_sha256="b" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CUSTOM",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=0.1,
+        groups=[grp],
+        ledger_rows=[ent],
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+        audit_metadata={
+            "electrical_qa_audit": {
+                "flags": [
+                    {
+                        "flag_id": "QA_001",
+                        "code": "UNMATCHED_PLAN_CIRCUIT",
+                        "panel_id": "=1+1",
+                        "circuit_no": "L1|BAD\u2014X",
+                        "electrical_system": "Normal",
+                        "message": "=CMD|' /C calc'!A0 \u2014 hostile",
+                    },
+                    {
+                        "flag_id": "QA_002",
+                        "code": "UNASSIGNED_SYMBOL",
+                        "panel_id": "+2+2",
+                        "circuit_no": "",
+                        "layer_or_class": "@SUM(A1)",
+                        "electrical_system": "",
+                        "message": "-1+1|pipe",
+                    },
+                    {
+                        "flag_id": "QA_003",
+                        "code": "MISSING_PLAN_CIRCUIT",
+                        "panel_id": "",
+                        "circuit_no": "",
+                        "layer_or_class": "",
+                        "electrical_system": "",
+                        "message": "Plain missing circuit",
+                    },
+                ],
+            },
+        },
+    )
+    xlsx_path = tmp_path / "QTO_Hostile_QA.xlsx"
+    render_single_sheet_qto_excel(res, xlsx_path)
+
+    wb = openpyxl.load_workbook(str(xlsx_path), data_only=False)
+    ws = wb.active
+    qa_rows = [r for r in range(1, ws.max_row + 1) if str(ws.cell(r, 1).value or "").startswith("QA_")]
+    assert len(qa_rows) == 3
+    for r in qa_rows:
+        for c in range(1, 6):
+            cell = ws.cell(r, c)
+            assert cell.data_type == "s", f"Expected string cell at R{r}C{c}, got {cell.data_type} ({cell.value!r})"
+            s = str(cell.value or "")
+            assert "|" not in s and "\u2014" not in s, f"Leaked pipe or em-dash at R{r}C{c}: {s!r}"
+    assert str(ws.cell(qa_rows[0], 3).value).startswith("'=1+1/")
+    assert str(ws.cell(qa_rows[0], 5).value).startswith("'=CMD")
+    assert str(ws.cell(qa_rows[1], 3).value).startswith("'+2+2")
+    assert str(ws.cell(qa_rows[1], 5).value).startswith("'-1+1")
+    # Empty panel/circuit/layer preserves literal "-"
+    assert ws.cell(qa_rows[2], 3).value == "-"
+    assert ws.cell(qa_rows[2], 4).value == "-"
+
+    with zipfile.ZipFile(str(xlsx_path), "r") as zf:
+        sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        assert "<f>=1+1" not in sheet_xml and "<f>=CMD" not in sheet_xml and "<f>1+1" not in sheet_xml
+
+    if _has_libreoffice():
+        _recalc_libreoffice(xlsx_path)
+
+
+def test_dense_outlined_pdf_preserves_doc_title_after_reader_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Finding 3 regression: closing PdfReader on >=100k-op sheets must not drop PDF /Title metadata."""
+    import openqto.adapters.pdf_adapter as pdf_adapter_mod
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=297.0 * MM_TO_PT, height=210.0 * MM_TO_PT)
+    stream_obj = DecodedStreamObject()
+    ops = "q\n0 0 0 RG 0.5 w\n" + _pdf_line(20.0, 20.0, 220.0, 20.0) + _pdf_line(20.0, 20.0, 20.0, 150.0) + "Q\n"
+    stream_obj.set_data(ops.encode("latin-1"))
+    page[NameObject("/Contents")] = writer._add_object(stream_obj)
+    writer.add_metadata({"/Title": "GROUND FLOOR LIGHTING PLAN"})
+    pdf_p = tmp_path / "dense_outlined.pdf"
+    with pdf_p.open("wb") as fh:
+        writer.write(fh)
+
+    orig_parse = pdf_adapter_mod.parse_pdf_page_vectors
+
+    def _wrapped_parse(*args: Any, **kwargs: Any) -> Any:
+        vd = orig_parse(*args, **kwargs)
+        vd.raw_path_op_count = 150_000
+        vd.images = []
+        return vd
+
+    monkeypatch.setattr(pdf_adapter_mod, "parse_pdf_page_vectors", _wrapped_parse)
+    adapter = create_adapter([pdf_p])
+    insp = adapter.inspect().to_dict()
+    assert insp["views"]
+    v0 = insp["views"][0]
+    assert v0["view_type"] == "PLAN"
+    assert v0["sheet_role"] == "PLAN"
+    assert any("GROUND FLOOR LIGHTING PLAN" in str(t).upper() for t in (v0.get("evidence_texts") or []))
+
+
+def test_multiplan_electrical_system_split_validates_effective_disps(tmp_path: Path) -> None:
+    """Finding 4 regression: multi-plan system split must check effective_disps and never false-fail [default]."""
+    pkt = _build_calibrated_lighting_pdf_packet(tmp_path)
+    adapter = create_adapter([pkt["plan"]])
+    insp = attach_reference_inspections(adapter.inspect(), [pkt["section"], pkt["schedule"]]).to_dict()
+    ihash = compute_inspection_hash(insp)
+    all_layers = [lp["name"] for lp in insp["layers_or_classes"]]
+
+    # Case A: uncategorized electrical layer in top-level base_disps + classified layer in plans[0] (no top electrical_system_split)
+    base_a: dict[str, Any] = {ln: {"status": "EXCLUDED"} for ln in all_layers}
+    base_a["E-LTG-ORPHAN-FIX"] = {
+        "status": "MAPPED",
+        "discipline": "Electrical",
+        "group_title": "Generic Lighting Fixtures",
+        "measurement_mode": "entity_count",
+    }
+    plan_a_disps = {
+        "E-LTG-EDB-EM1-WIRE": {
+            "status": "MAPPED",
+            "discipline": "Electrical",
+            "group_title": "Emergency Lighting Conduit",
+            "measurement_mode": "electrical_circuit_wire",
+            "schedule_ref": insp["intelligence"]["schedules"][0]["schedule_id"],
+            "panel_id": "EDB-GF",
+            "circuit_no": "EM-L1",
+            "conductor_basis": "single_core_wire",
+        }
+    }
+    map_a = {
+        "inspection_id": insp["inspection_id"],
+        "source_sha256": insp["source_sha256"],
+        "inspection_hash": ihash,
+        "unit_scale_to_m": 0.100,
+        "mom_standard": "POMI",
+        "approval": {
+            "status": "APPROVED",
+            "mode": "STRICT_EITL",
+            "authorized_by": "QA Engineer",
+            "confirmation_statement": "Confirmed multi-plan Case A",
+        },
+        "dispositions": base_a,
+        "plans": [{"plan_id": "GF", "title": "Ground Floor", "view_id": "PDF_P01", "dispositions": plan_a_disps}],
+    }
+    with pytest.raises(EITLGateError) as ei:
+        validate_mapping_contract(insp, map_a)
+    assert any("E_UNCATEGORIZED_ELECTRICAL_SYSTEM" in v and "E-LTG-ORPHAN-FIX" in v for v in ei.value.violations)
+
+    # Case B: electrical_system_split=True with base drop layer linked inside plans[0] -> must PASS (no false [default] fail)
+    sched_id = insp["intelligence"]["schedules"][0]["schedule_id"]
+    base_b: dict[str, Any] = {ln: {"status": "EXCLUDED"} for ln in all_layers}
+    base_b["E-LTG-NDB-N1-SW"] = {
+        "status": "MAPPED",
+        "discipline": "Electrical",
+        "group_title": "Switch Vertical Drops",
+        "measurement_mode": "electrical_device_drop",
+        "routing_elevation_m": 3.20,
+        "mounting_elevation_m": 1.20,
+        "dimension_evidence_ref": "USER_EXPLICIT_PROMPT",
+        "pdf_symbol_count_confirmed": True,
+    }
+    plan_b_disps = {
+        "E-LTG-NDB-N1-WIRE": {
+            "status": "MAPPED",
+            "discipline": "Electrical",
+            "group_title": "Normal Lighting Conduit",
+            "measurement_mode": "electrical_circuit_wire",
+            "schedule_ref": sched_id,
+            "panel_id": "NDB-GF",
+            "circuit_no": "N-L1",
+            "conductor_basis": "single_core_wire",
+            "linked_drop_layers": ["E-LTG-NDB-N1-SW"],
+        }
+    }
+    map_b = {
+        "inspection_id": insp["inspection_id"],
+        "source_sha256": insp["source_sha256"],
+        "inspection_hash": ihash,
+        "unit_scale_to_m": 0.100,
+        "mom_standard": "POMI",
+        "electrical_system_split": True,
+        "approval": {
+            "status": "APPROVED",
+            "mode": "STRICT_EITL",
+            "authorized_by": "QA Engineer",
+            "confirmation_statement": "Confirmed multi-plan Case B",
+        },
+        "dispositions": base_b,
+        "plans": [{"plan_id": "GF", "title": "Ground Floor", "view_id": "PDF_P01", "dispositions": plan_b_disps}],
+    }
+    res_b = validate_mapping_contract(insp, map_b)
+    assert res_b["status"] == "VALID"
+
+
+def test_multipanel_shared_circuit_no_no_fixture_cross_contamination() -> None:
+    """Finding 5 regression: panels sharing circuit_no='L1' must never cross-contaminate fixture counts."""
+    from openqto._geom_compat import LineString, box
+    from openqto.electrical import reconcile_plan_vs_db_schedules
+    from openqto.geometry_ops import ExtractedGeomItem
+
+    def _sq(x: float, y: float, layer: str, h: str) -> ExtractedGeomItem:
+        g = box(x, y, x + 2.0, y + 2.0)
+        return ExtractedGeomItem(h, h, layer, "PDF_FILL", "closed_poly", g, 8.0, 4.0, True)
+
+    def _ln(x1: float, y1: float, x2: float, y2: float, layer: str, h: str) -> ExtractedGeomItem:
+        g = LineString([(x1, y1), (x2, y2)])
+        return ExtractedGeomItem(h, h, layer, "PDF_LINE", "curve_or_line", g, g.length, 0.0, False)
+
+    insp_dict = {
+        "intelligence": {
+            "schedules": [
+                {
+                    "schedule_id": "DB_S1",
+                    "schedule_type": "ELECTRICAL_DB",
+                    "electrical_circuits": [
+                        {"panel_id": "NDB-1", "circuit_no": "L1", "conductor_basis": "single_core_wire", "points_count": 4, "electrical_system": "Normal"},
+                        {"panel_id": "EDB-1", "circuit_no": "L1", "conductor_basis": "single_core_wire", "points_count": 2, "electrical_system": "Emergency"},
+                    ],
+                }
+            ]
+        }
+    }
+    disps = {
+        "E-NDB-WIRE": {"status": "MAPPED", "measurement_mode": "electrical_circuit_wire", "panel_id": "NDB-1", "circuit_no": "L1", "linked_fixture_layers": ["E-NDB-FIX"]},
+        "E-NDB-FIX": {"status": "MAPPED", "measurement_mode": "entity_count", "circuit_no": "L1"},
+        "E-EDB-WIRE": {"status": "MAPPED", "measurement_mode": "electrical_circuit_wire", "panel_id": "EDB-1", "circuit_no": "L1", "linked_fixture_layers": ["E-EDB-FIX"]},
+        "E-EDB-FIX": {"status": "MAPPED", "measurement_mode": "entity_count", "circuit_no": "L1"},
+    }
+    items = {
+        "E-NDB-WIRE": [_ln(0.0, 0.0, 20.0, 0.0, "E-NDB-WIRE", "W1")],
+        "E-NDB-FIX": [_sq(i * 4.0, 0.0, "E-NDB-FIX", f"NF{i}") for i in range(4)],
+        "E-EDB-WIRE": [_ln(0.0, 20.0, 20.0, 20.0, "E-EDB-WIRE", "W2")],
+        "E-EDB-FIX": [_sq(i * 4.0, 20.0, "E-EDB-FIX", f"EF{i}") for i in range(2)],
+    }
+    qa_ok, _, _ = reconcile_plan_vs_db_schedules(
+        inspection_dict=insp_dict,
+        dispositions=disps,
+        items_by_layer=items,
+        brefs_by_layer={},
+        texts=[],
+        scope_unit_scale=0.1,
+    )
+    mismatches_ok = [f for f in qa_ok["flags"] if f["code"] == "CIRCUIT_POINT_COUNT_MISMATCH"]
+    assert mismatches_ok == []
+
+    # Now add 1 extra fixture to EDB-1/L1 (3 vs 2 expected) -> ONLY EDB-1/L1 flags with plan_count=3 (not 7)
+    items["E-EDB-FIX"].append(_sq(12.0, 20.0, "E-EDB-FIX", "EF2"))
+    qa_bad, _, _ = reconcile_plan_vs_db_schedules(
+        inspection_dict=insp_dict,
+        dispositions=disps,
+        items_by_layer=items,
+        brefs_by_layer={},
+        texts=[],
+        scope_unit_scale=0.1,
+    )
+    mismatches_bad = [f for f in qa_bad["flags"] if f["code"] == "CIRCUIT_POINT_COUNT_MISMATCH"]
+    assert len(mismatches_bad) == 1
+    assert mismatches_bad[0]["panel_id"] == "EDB-1"
+    assert mismatches_bad[0]["plan_count"] == 3 and mismatches_bad[0]["schedule_count"] == 2
+
+
+def test_multifloor_arabic_rtl_summary_and_detail_layout_heights_and_widths(tmp_path: Path) -> None:
+    """Finding 6 regression: multi-floor RTL Summary cols J:K, electrical header heights, Col A CBS width, and detail title heights."""
+    from openqto.excel_renderer import render_single_sheet_qto_excel
+    from openqto.models import QTOEntityRow, QTOGroupSummary, QTOPlanSection, QTOResult
+
+    def _make_pair(
+        plan_id: str,
+        code: str,
+        title: str,
+        sys_name: str,
+        cat_name: str,
+        qty: float,
+        unit: str = "m",
+    ) -> tuple[QTOGroupSummary, QTOEntityRow]:
+        gkey = f"{plan_id}_{code}"
+        ent = QTOEntityRow(
+            row_id=f"{gkey}_1",
+            group_key=gkey,
+            group_title=title,
+            code=code,
+            discipline="Electrical",
+            location_storey=plan_id,
+            grid_ref="",
+            room_ref="",
+            layer_or_class=f"E-{code}",
+            entity_handle_or_id=f"H_{gkey}",
+            entity_type="PDF_LINE",
+            measurement_mode="raw_length",
+            count=1.0,
+            length_m=qty if unit == "m" else 0.0,
+            width_or_thk_m=0.0,
+            height_m=0.0,
+            gross_qty=qty,
+            deduction_qty=0.0,
+            net_qty=qty,
+            unit=unit,
+            dimension_source="Vector PDF",
+            decision_source="STRICT_EITL",
+        )
+        grp = QTOGroupSummary(
+            group_key=gkey,
+            code=code,
+            title=title,
+            discipline="Electrical",
+            location_storey=plan_id,
+            layer_or_class=f"E-{code}",
+            measurement_mode="raw_length",
+            unit=unit,
+            item_count=1,
+            gross_total=qty,
+            deduction_total=0.0,
+            net_total=qty,
+            dimension_source="Vector PDF",
+            decision_source="STRICT_EITL",
+            metadata={"electrical_system": sys_name, "electrical_category": cat_name},
+        )
+        return grp, ent
+
+    qa_payload = {
+        "flags": [
+            {
+                "flag_id": "QA_001",
+                "code": "MISSING_PLAN_CIRCUIT",
+                "panel_id": "CBS-GF",
+                "circuit_no": "CBS-C2",
+                "electrical_system": "CBS",
+                "message": "Active DB circuit CBS-GF/CBS-C2 was not found on plan.",
+            }
+        ]
+    }
+    p1_pairs = [
+        _make_pair("GF", "E1", "مواسير إنارة عادية", "Normal", "Conduit", 25.0),
+        _make_pair("GF", "E2", "كابلات بطارية مركزية", "CBS", "Cable", 15.0),
+    ]
+    p2_pairs = [
+        _make_pair("TYP", "E1", "مواسير إنارة عادية", "Normal", "Conduit", 20.0),
+        _make_pair("TYP", "E2", "كابلات بطارية مركزية", "CBS", "Cable", 12.0),
+    ]
+    p1 = QTOPlanSection(
+        plan_id="GF",
+        title="الدور الأرضي",
+        tab_name="الدور_الأرضي",
+        floor_multiplier=1.0,
+        groups=[g for g, _ in p1_pairs],
+        ledger_rows=[e for _, e in p1_pairs],
+    )
+    p2 = QTOPlanSection(
+        plan_id="TYP",
+        title="الأدوار المتكررة",
+        tab_name="الأدوار_المتكررة",
+        floor_multiplier=3.0,
+        groups=[g for g, _ in p2_pairs],
+        ledger_rows=[e for _, e in p2_pairs],
+    )
+    res = QTOResult(
+        calculation_id="CALC-MULTI-RTL",
+        source_files=["tower.pdf"],
+        source_sha256="a" * 64,
+        inspection_sha256="b" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CUSTOM",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=0.1,
+        groups=p1.groups + p2.groups,
+        ledger_rows=p1.ledger_rows + p2.ledger_rows,
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+        plan_sections=[p1, p2],
+        audit_metadata={"electrical_qa_audit_by_plan": {"GF": qa_payload}},
+    )
+    xlsx_path = tmp_path / "QTO_Multi_RTL.xlsx"
+    render_single_sheet_qto_excel(res, xlsx_path, sheet_spec={"rtl": True, "banner_title": "حصر أعمال الكهرباء"})
+
+    wb = openpyxl.load_workbook(str(xlsx_path), data_only=False)
+    ws_sum = wb.worksheets[0]
+    assert ws_sum.sheet_view.rightToLeft is True
+    assert ws_sum.max_column == 11
+
+    # 1. Discipline Rollup extends cleanly across J:K (H:K merged with header fill + borders across cols 10 & 11)
+    disc_hdr_row = next(r for r in range(1, ws_sum.max_row + 1) if ws_sum.cell(r, 1).value == "التخصص" and r > 3)
+    merged_strs = {str(rng) for rng in ws_sum.merged_cells.ranges}
+    assert f"H{disc_hdr_row}:K{disc_hdr_row}" in merged_strs
+    assert f"H{disc_hdr_row + 1}:K{disc_hdr_row + 1}" in merged_strs
+    assert ws_sum.cell(disc_hdr_row, 8).fill.fill_type == "solid"
+    assert ws_sum.cell(disc_hdr_row, 10).border.bottom.style is not None
+    assert ws_sum.cell(disc_hdr_row, 11).border.bottom.style is not None
+    assert ws_sum.cell(disc_hdr_row + 1, 10).border.bottom.style is not None
+    assert ws_sum.cell(disc_hdr_row + 1, 11).border.bottom.style is not None
+
+    # 2. Building Electrical System Summary section title & sub-header heights stay >= 24.0 (not overwritten to 21.5)
+    elec_title_row = next(r for r in range(1, ws_sum.max_row + 1) if "ملخص الأنظمة الكهربائية" in str(ws_sum.cell(r, 1).value or ""))
+    assert float(ws_sum.row_dimensions[elec_title_row].height or 0.0) >= 24.0
+    elec_sub_hdr_rows = [r for r in range(elec_title_row + 1, ws_sum.max_row + 1) if ws_sum.cell(r, 1).value == "النظام"]
+    assert len(elec_sub_hdr_rows) == 2
+    for hr in elec_sub_hdr_rows:
+        assert float(ws_sum.row_dimensions[hr].height or 0.0) >= 24.0
+
+    # 3. Col A width expands to fit 20-char "بطارية مركزية (CBS)" without clipping
+    assert float(ws_sum.column_dimensions["A"].width or 0.0) >= 24.0
+
+    # 4. Detail sheet full-width merged section titles stay crisp single-line height (<= 30 pt, not 82/97 pt)
+    ws_det = wb.worksheets[1]
+    for r in range(1, ws_det.max_row + 1):
+        val = str(ws_det.cell(r, 1).value or "")
+        if "ملخص نظام" in val or "مراجعة مطابقة المخطط" in val:
+            assert float(ws_det.row_dimensions[r].height or 0.0) <= 30.0, f"Bloated title row {r} ({val!r}): height={ws_det.row_dimensions[r].height}"
+
+    if _has_libreoffice():
+        _recalc_libreoffice(xlsx_path)
+
+
+def test_pdf_stream_cache_miss_mutation_isolation_and_no_stray_tmp(tmp_path: Path) -> None:
+    """Finding 7 regression: mutating cache-miss return must not poison RAM cache and no .tmp files remain."""
+    pkt = _build_calibrated_lighting_pdf_packet(tmp_path)
+    cache_dir = tmp_path / "pdf_cache_iso"
+    reader = PdfReader(str(pkt["plan"]))
+
+    clear_pdf_stream_cache()
+    cold = parse_pdf_page_vectors(reader, 1, cache_key="iso_sha_123", cache_dir=cache_dir)
+    assert cold.items
+    orig_layer = cold.items[0].layer
+    cold.items[0].layer = "CORRUPTED_BY_CALLER"
+
+    warm = parse_pdf_page_vectors(reader, 1, cache_key="iso_sha_123", cache_dir=cache_dir)
+    assert warm.items[0].layer == orig_layer
+    assert not list(cache_dir.glob("*.tmp"))
+
+
+def test_deferred_non_symbol_e_layers_do_not_trigger_unassigned_symbol() -> None:
+    """Finding 8 regression: DEFERRED E-TEXT/E-DIMS/E-ANNO/E-CONDUIT layers must not trigger UNASSIGNED_SYMBOL."""
+    from openqto._geom_compat import LineString, box
+    from openqto.electrical import reconcile_plan_vs_db_schedules
+    from openqto.geometry_ops import ExtractedGeomItem
+
+    def _item(layer: str, h: str, closed: bool = False) -> ExtractedGeomItem:
+        g = box(0.0, 0.0, 2.0, 2.0) if closed else LineString([(0.0, 0.0), (5.0, 0.0)])
+        return ExtractedGeomItem(h, h, layer, "PDF_FILL" if closed else "PDF_LINE", "closed_poly" if closed else "curve_or_line", g, g.length, g.area, closed)
+
+    insp_dict = {
+        "intelligence": {
+            "schedules": [
+                {
+                    "schedule_id": "DB_S1",
+                    "schedule_type": "ELECTRICAL_DB",
+                    "electrical_circuits": [
+                        {"panel_id": "NDB-1", "circuit_no": "L1", "conductor_basis": "single_core_wire", "electrical_system": "Normal"},
+                    ],
+                }
+            ]
+        }
+    }
+    non_sym_layers = ["E-TEXT", "E-DIMS", "E-ANNO", "E-CONDUIT", "E-LTG-WIRE", "E-CBS-CABLE", "E-TRAY"]
+    disps: dict[str, Any] = {ln: {"status": "DEFERRED"} for ln in non_sym_layers}
+    disps["E-NDB-WIRE"] = {
+        "status": "MAPPED",
+        "discipline": "Electrical",
+        "measurement_mode": "electrical_circuit_wire",
+        "panel_id": "NDB-1",
+        "circuit_no": "L1",
+    }
+    disps["E-LTG-ORPHAN-FIX"] = {"status": "DEFERRED"}
+    items = {ln: [_item(ln, f"H_{i}", closed=(ln == "E-LTG-ORPHAN-FIX"))] for i, ln in enumerate(list(disps.keys()))}
+
+    qa, _, _ = reconcile_plan_vs_db_schedules(
+        inspection_dict=insp_dict,
+        dispositions=disps,
+        items_by_layer=items,
+        brefs_by_layer={},
+        texts=[],
+        scope_unit_scale=0.1,
+    )
+    unassigned = [f["layer_or_class"] for f in qa["flags"] if f["code"] == "UNASSIGNED_SYMBOL"]
+    assert unassigned == ["E-LTG-ORPHAN-FIX"]
+

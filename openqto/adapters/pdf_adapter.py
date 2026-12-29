@@ -146,6 +146,10 @@ class PDFAdapter(BaseQTOAdapter):
         for src_path in self.source_paths:
             src_sha = self.sha256 if len(self.source_paths) == 1 else compute_sha256([src_path])
             reader = PdfReader(str(src_path))
+            try:
+                doc_title_cached = str((reader.metadata or {}).get("/Title") or "").strip()
+            except Exception:
+                doc_title_cached = ""
             n_pages_doc = len(reader.pages)
             for local_p in range(1, n_pages_doc + 1):
                 global_page_idx += 1
@@ -415,10 +419,12 @@ class PDFAdapter(BaseQTOAdapter):
                 ]
                 page_txt_strings = [sp.text for sp in combined_spans if sp.is_readable]
                 # Include meaningful PDF /Title metadata when page has scarce text (e.g. dense outlined-text CAD plot)
-                if len(page_txt_strings) < 5:
-                    doc_title = str((reader.metadata or {}).get("/Title") or "").strip()
-                    if doc_title and doc_title.lower() not in ("layout1", "layout2", "model", "untitled", "sheet"):
-                        page_txt_strings.append(doc_title)
+                if (
+                    len(page_txt_strings) < 5
+                    and doc_title_cached
+                    and doc_title_cached.lower() not in ("layout1", "layout2", "model", "untitled", "sheet")
+                ):
+                    page_txt_strings.append(doc_title_cached)
                 page_layer_counts: dict[str, int] = defaultdict(int)
                 for it in page_items:
                     page_layer_counts[it.layer] += 1

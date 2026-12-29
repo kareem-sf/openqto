@@ -10,7 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
+import uuid
 from collections import OrderedDict, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
@@ -258,9 +260,15 @@ def _save_page_vector_json(cache_path: Path, data: PDFPageVectorData) -> None:
                 for it in data.items
             ],
         }
-        tmp_path = cache_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-        tmp_path.replace(cache_path)
+        tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+            tmp_path.replace(cache_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -1934,7 +1942,7 @@ def parse_pdf_page_vectors(
             ):
                 _, evicted = _PDF_VECTOR_CACHE.popitem(last=False)
                 _PDF_VECTOR_CACHE_TOTAL_ITEMS = max(0, _PDF_VECTOR_CACHE_TOTAL_ITEMS - len(evicted.items))
-            _PDF_VECTOR_CACHE[mem_key] = data
+            _PDF_VECTOR_CACHE[mem_key] = _clone_page_vector_data(data)
             _PDF_VECTOR_CACHE_TOTAL_ITEMS += len(data.items)
     return data
 

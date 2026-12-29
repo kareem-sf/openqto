@@ -164,6 +164,16 @@ def _localize_qa_flag_label(code: str, sub_code: str, *, is_rtl: bool) -> str:
 MAX_DETAIL_ROWS_PER_GROUP = 120
 
 
+def _set_safe_excel_text(cell: Any, text: str, *, is_rtl: bool = False) -> str:
+    """Writes sanitized non-formula text into an openpyxl cell, neutralizing leading formula triggers."""
+    cleaned = _clean_display_text(text, is_rtl=is_rtl)
+    if cleaned and (cleaned[0] in ("=", "+", "@") or (cleaned[0] == "-" and len(cleaned) > 1)):
+        cleaned = "'" + cleaned
+    cell.value = cleaned
+    cell.data_type = "s"
+    return cleaned
+
+
 def _clean_display_text(text: str, *, is_rtl: bool = False) -> str:
     """Strips em-dashes, pipe separators, and robotic AI-fluff qualifiers from any user-facing cell text."""
     s = str(text or "")
@@ -1612,29 +1622,34 @@ def _populate_qto_detail_worksheet(
             c_no = str(fl.get("circuit_no") or "")
             ref_txt = f"{p_id}/{c_no}" if (p_id and c_no) else (c_no or p_id or str(fl.get("layer_or_class") or "-"))
             sys_txt = _localize_electrical_system(str(fl.get("electrical_system") or ""), is_rtl=is_rtl) or "-"
-            msg_txt = _clean_display_text(str(fl.get("message") or ""), is_rtl=is_rtl)
+            msg_txt = str(fl.get("message") or "")
 
-            qc1 = ws.cell(row=q_row, column=1, value=fid)
+            qc1 = ws.cell(row=q_row, column=1)
+            _set_safe_excel_text(qc1, fid, is_rtl=is_rtl)
             qc1.font = pal["group_font"]
             qc1.alignment = pal["align_center"]
             qc1.border = q_border
 
-            qc2 = ws.cell(row=q_row, column=2, value=fl_lbl)
+            qc2 = ws.cell(row=q_row, column=2)
+            _set_safe_excel_text(qc2, fl_lbl, is_rtl=is_rtl)
             qc2.font = pal["data_font"]
             qc2.alignment = reading_align
             qc2.border = q_border
 
-            qc3 = ws.cell(row=q_row, column=3, value=ref_txt)
+            qc3 = ws.cell(row=q_row, column=3)
+            _set_safe_excel_text(qc3, ref_txt, is_rtl=is_rtl)
             qc3.font = pal["data_font"]
             qc3.alignment = pal["align_center"]
             qc3.border = q_border
 
-            qc4 = ws.cell(row=q_row, column=4, value=sys_txt)
+            qc4 = ws.cell(row=q_row, column=4)
+            _set_safe_excel_text(qc4, sys_txt, is_rtl=is_rtl)
             qc4.font = pal["data_font"]
             qc4.alignment = pal["align_center"]
             qc4.border = q_border
 
-            qc5 = ws.cell(row=q_row, column=5, value=msg_txt)
+            qc5 = ws.cell(row=q_row, column=5)
+            _set_safe_excel_text(qc5, msg_txt, is_rtl=is_rtl)
             qc5.font = pal["data_font"]
             qc5.alignment = reading_align
             qc5.border = q_border
@@ -1800,12 +1815,22 @@ def _populate_qto_detail_worksheet(
                     max_lines = max(max_lines, _estimate_wrapped_lines(s_val, assigned_widths[c_idx]))
         ws.row_dimensions[r_idx].height = 21.5 if max_lines <= 1 else round(max_lines * 15.0 + 7.0, 1)
 
+    merged_span_widths: dict[str, float] = {}
+    for rng in ws.merged_cells.ranges:
+        if rng.min_col != rng.max_col:
+            span_w = sum(assigned_widths.get(c, 12.0) for c in range(rng.min_col, rng.max_col + 1))
+            for mrow in ws[rng.coord]:
+                for mcell in mrow:
+                    merged_span_widths[mcell.coordinate] = span_w
+
     for er in sys_summary_rows + qa_section_rows:
         e_lines = 1
         for ci in range(1, sheet_col_count + 1):
-            ev = ws.cell(row=er, column=ci).value
+            ecell = ws.cell(row=er, column=ci)
+            ev = ecell.value
             if ev is not None and not str(ev).startswith("="):
-                e_lines = max(e_lines, _estimate_wrapped_lines(str(ev), assigned_widths[ci]))
+                eff_w = merged_span_widths.get(ecell.coordinate, assigned_widths[ci]) if ecell.coordinate in multi_col_merged else assigned_widths[ci]
+                e_lines = max(e_lines, _estimate_wrapped_lines(str(ev), eff_w))
         ws.row_dimensions[er].height = 22.0 if e_lines <= 1 else round(e_lines * 15.0 + 7.0, 1)
 
     if footer_notes:
@@ -1960,7 +1985,8 @@ def _populate_summary_worksheet(
 
     # Table 2: Clean Consolidated Rollup by Discipline & Unit (No Double Lines, No AI Fluff)
     rollup_title_row = cur_row + 2
-    rollup_end_row = last_data_row
+    disc_rollup_end_row = last_data_row
+    last_section_end_row = last_data_row
     if rollup_keys and cur_row > first_data_row:
         r_title_rng = f"A{rollup_title_row}:{last_col_letter}{rollup_title_row}"
         ws.merge_cells(r_title_rng)
@@ -1979,7 +2005,7 @@ def _populate_summary_worksheet(
             (1, 3, "التخصص" if is_rtl else "Discipline", "reading"),
             (4, 5, "الوحدة" if is_rtl else "Unit", "center"),
             (6, 7, "عدد البنود" if is_rtl else "Items", "center"),
-            (8, 9, "الإجمالي الكلي" if is_rtl else "Total Quantity", "right"),
+            (8, len(cols), "الإجمالي الكلي" if is_rtl else "Total Quantity", "right"),
         ]
         for c1, c2, lbl, al_kind in sub_cols_spec:
             rng = f"{get_column_letter(c1)}{sub_hdr_row}:{get_column_letter(c2)}{sub_hdr_row}"
@@ -2018,19 +2044,24 @@ def _populate_summary_worksheet(
             cnt_cell.number_format = "#,##0"
             _style_merged_range(ws, f"F{r_cur}:G{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=pal["align_center"], border=row_border)
 
-            ws.merge_cells(f"H{r_cur}:I{r_cur}")
+            tot_rng = f"H{r_cur}:{last_col_letter}{r_cur}"
+            ws.merge_cells(tot_rng)
             tot_cell = ws.cell(
                 row=r_cur,
                 column=8,
                 value=f"=ROUND(SUMIFS(${tot_let_s}${first_data_row}:${tot_let_s}${last_data_row},${disc_let}${first_data_row}:${disc_let}${last_data_row},A{r_cur},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},D{r_cur}),3)",
             )
             tot_cell.number_format = "#,##0.00"
-            _style_merged_range(ws, f"H{r_cur}:I{r_cur}", font=pal["group_font"], fill=pal["no_fill"], alignment=pal["align_num"], border=row_border)
+            _style_merged_range(ws, tot_rng, font=pal["group_font"], fill=pal["no_fill"], alignment=pal["align_num"], border=row_border)
 
-            rollup_end_row = r_cur
+            disc_rollup_end_row = r_cur
+            last_section_end_row = r_cur
             r_cur += 1
 
     # Consolidated Multi-Floor Electrical System Summary Blocks (Normal / Emergency / CBS) driven by =SUMIFS
+    elec_sys_title_rows: list[int] = []
+    elec_sys_hdr_rows: list[int] = []
+    elec_sys_data_rows: list[int] = []
     if has_sys_split and cur_row > first_data_row:
         sys_let_m = key_to_col_let["system"]
         cat_let_m = key_to_col_let["category"]
@@ -2047,7 +2078,7 @@ def _populate_summary_worksheet(
                     if (gc, grp.unit) not in lst:
                         lst.append((gc, grp.unit))
         if sys_pairs_m:
-            sr = rollup_end_row + 2
+            sr = last_section_end_row + 2
             st_rng = f"A{sr}:{last_col_letter}{sr}"
             ws.merge_cells(st_rng)
             ws[f"A{sr}"].value = (
@@ -2056,7 +2087,7 @@ def _populate_summary_worksheet(
                 else "Building Electrical System Summary - Normal, Emergency, CBS"
             )
             _style_merged_range(ws, st_rng, font=pal["section_font"], fill=pal["no_fill"], alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"), border=pal["notes_header_border"])
-            ws.row_dimensions[sr].height = 24
+            elec_sys_title_rows.append(sr)
             sr += 1
             for raw_sys in ("Normal", "Emergency", "CBS", "Uncategorized"):
                 pairs = sys_pairs_m.get(raw_sys)
@@ -2079,7 +2110,7 @@ def _populate_summary_worksheet(
                     ec = ws.cell(row=sr, column=ex_c, value=None)
                     ec.fill = pal["header_fill"]
                     ec.border = pal["header_border"]
-                ws.row_dimensions[sr].height = 24
+                elec_sys_hdr_rows.append(sr)
                 sr += 1
                 for p_idx, (raw_cat, u_str) in enumerate(sorted(pairs)):
                     rb = pal["rollup_last_border"] if p_idx == len(pairs) - 1 else pal["data_border"]
@@ -2113,8 +2144,8 @@ def _populate_summary_worksheet(
                     tc_m.border = rb
                     for ex_c in range(6, len(cols) + 1):
                         ws.cell(row=sr, column=ex_c, value=None).border = rb
-                    ws.row_dimensions[sr].height = 21.5
-                    rollup_end_row = sr
+                    elec_sys_data_rows.append(sr)
+                    last_section_end_row = sr
                     sr += 1
                 sr += 1
 
@@ -2173,7 +2204,7 @@ def _populate_summary_worksheet(
         lbl_exc = "طبقات رموز وملاحظات مستبعدة" if is_rtl else "Excluded annotation layers"
         summary_notes.append(_clean_display_text(f"{lbl_exc} ({len(result.excluded_layers)}): {', '.join(result.excluded_layers[:20])}.", is_rtl=is_rtl))
 
-    notes_start_row = rollup_end_row + 2
+    notes_start_row = last_section_end_row + 2
     notes_end_row = notes_start_row
     n_hdr_rng = f"A{notes_start_row}:{last_col_letter}{notes_start_row}"
     ws.merge_cells(n_hdr_rng)
@@ -2195,11 +2226,12 @@ def _populate_summary_worksheet(
         notes_end_row = nr
 
     # Generous Auto-Fit Column Widths & Comfortable Row Heights
+    width_scan_rows = list(range(first_data_row, last_data_row + 1)) + elec_sys_hdr_rows + elec_sys_data_rows
     assigned_widths: dict[int, float] = {}
     for c_idx, cm in enumerate(cols, start=1):
         col_let = get_column_letter(c_idx)
         max_chars = len(cm["label"])
-        for r_idx in range(first_data_row, last_data_row + 1):
+        for r_idx in width_scan_rows:
             val = ws.cell(row=r_idx, column=c_idx).value
             if val is None:
                 continue
@@ -2210,7 +2242,8 @@ def _populate_summary_worksheet(
                 max_chars = max(max_chars, 13)
             else:
                 max_chars = max(max_chars, len(s))
-        target_w = min(max(math.ceil(max_chars * 1.18) + 5, cm["min_w"]), cm["max_w"])
+        eff_max_w = max(cm["max_w"], 30) if (elec_sys_data_rows and c_idx <= 5) else cm["max_w"]
+        target_w = min(max(math.ceil(max_chars * 1.18) + 5, cm["min_w"]), eff_max_w)
         ws.column_dimensions[col_let].width = target_w
         assigned_widths[c_idx] = float(target_w)
 
@@ -2232,8 +2265,26 @@ def _populate_summary_worksheet(
     if rollup_keys and cur_row > first_data_row:
         ws.row_dimensions[rollup_title_row].height = 24
         ws.row_dimensions[rollup_title_row + 1].height = 25
-        for rr in range(rollup_title_row + 2, rollup_end_row + 1):
+        for rr in range(rollup_title_row + 2, disc_rollup_end_row + 1):
             ws.row_dimensions[rr].height = 21.5
+
+    for tr in elec_sys_title_rows:
+        t_txt = str(ws.cell(row=tr, column=1).value or "")
+        t_lines = _estimate_wrapped_lines(t_txt, total_w)
+        ws.row_dimensions[tr].height = 24.0 if t_lines <= 1 else round(t_lines * 15.0 + 9.0, 1)
+    for hr in elec_sys_hdr_rows:
+        h_lines = max(
+            _estimate_wrapped_lines(str(ws.cell(row=hr, column=ci).value or ""), assigned_widths[ci])
+            for ci in range(1, min(5, len(cols)) + 1)
+        )
+        ws.row_dimensions[hr].height = max(24.0, h_lines * 15.0 + 9.0)
+    for dr in elec_sys_data_rows:
+        d_lines = 1
+        for ci in range(1, min(5, len(cols)) + 1):
+            val = ws.cell(row=dr, column=ci).value
+            if val is not None and not str(val).startswith("="):
+                d_lines = max(d_lines, _estimate_wrapped_lines(str(val), assigned_widths[ci]))
+        ws.row_dimensions[dr].height = 21.5 if d_lines <= 1 else round(d_lines * 15.0 + 7.0, 1)
 
     ws.row_dimensions[notes_start_row].height = 22
     for nr in range(notes_start_row + 1, notes_end_row + 1):
