@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.5" src="assets/brand/svg/badge_release.svg"></a>
+  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.6" src="assets/brand/svg/badge_release.svg"></a>
   <a href="LICENSE"><img alt="License" src="assets/brand/svg/badge_license.svg"></a>
 </p>
 
@@ -36,6 +36,7 @@ Your agent reads [`llms.txt`](llms.txt) and [`skills/openqto/SKILL.md`](skills/o
 
 ### What It Does (Zero AI Guessing)
 
+- **2D Electrical Vertical Drops, Section Risers & DB Wire-Core Expansion (`v0.0.6`):** Pair a 2D electrical `DWG`/`DXF` plan with separate section and native `ACAD_TABLE` or PDF DB schedule files; calculates parametric device drops, section-delta risers, single-core conduit + wire + CPC expansion, and locked `1x` multi-core cable lengths with editable blue elevation inputs in Excel, while quarantining ambiguous specs and blocking NTS Single Line Diagrams.
 - **Native PDF Take-Off (`v0.0.5`):** Measures layered vector CAD exports, flattened layerless PDFs, multi-page mixed-scale tender packets, and skewed/red-stamped scanned blueprints while automatically blocking `94.5%` Fit-to-Page print shrinks and `>5%` X/Y scale distortion (`0.0%` silent hallucinations across 48 benchmark PDFs).
 - **Offline AutoCAD & 3D BIM (`DWG` / `DXF` / `IFC`):** Reads binary `.dwg` (`R14` to `2026`), `.dxf`, and 3D Revit/OpenBIM `.ifc` files locally inside your AI chat with zero cloud uploads, zero telemetry, and automatic opening deductions (`POMI` / `NRM2` / `CESMM4`).
 - **Audit-Ready Excel + Visual Proofs (`QTO_Package.zip`):** Delivers clean multi-tab workbooks with live `=ROUND`, `=SUBTOTAL`, and `=SUMIFS` formulas (`0` LibreOffice formula errors), clickable per-item proof overlays, and a built-in tamper-evident audit trail.
@@ -90,6 +91,7 @@ If your browser chat sandbox blocks outbound GitHub access, use this 2-step offl
 - `Take off this drawing`
 - `Take off this drawing using engineering best practices and give me the Excel package directly`
 - `Measure walls, doors, windows, and floor finishes using POMI`
+- `Take off this 2D electrical plan with the attached section and DB schedule, including vertical drops and wire cores`
 - `Take off all concrete volumes and walls by storey from this IFC model using NRM2`
 - `Check this drawing for scale mistakes, duplicate lines, or open polylines before taking off`
 
