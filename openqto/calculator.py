@@ -42,10 +42,191 @@ from .models import (
     QTOPlanSection,
     QTOResult,
     VisualProofMode,
+    build_quantity_provenance_summary,
+    classify_quantity_provenance,
 )
 from .mom_rules import resolve_mom_rules
 from .pdf_scale import ANISOTROPIC_DRIFT_BLOCK_PCT, resolve_manual_calibration_anchors
 from .visualizer import render_dxf_quantity_proofs, render_electrical_qa_proofs, render_ifc_quantity_proofs
+
+
+def _tag_scope_provenance(
+    groups: list[QTOGroupSummary],
+    ledger_rows: list[QTOEntityRow],
+) -> None:
+    """Deterministically tags quantity_provenance on every row and group (hard-locking Estimated to 0)."""
+    rows_by_group: dict[str, list[QTOEntityRow]] = defaultdict(list)
+    for row in ledger_rows:
+        rmeta = row.metadata or {}
+        row.quantity_provenance = classify_quantity_provenance(
+            row.measurement_mode,
+            is_unresolved=bool(rmeta.get("unresolved", False)),
+            metadata=rmeta,
+        )
+        rows_by_group[row.group_key].append(row)
+
+    for grp in groups:
+        gmeta = dict(grp.metadata or {})
+        g_rows = rows_by_group.get(grp.group_key, [])
+        has_linked_v = any(
+            str((r.metadata or {}).get("formula_kind") or "")
+            in ("linked_group_subtotal", "tail_param_ref", "wire_core_expansion", "device_drop", "section_riser")
+            for r in g_rows
+        )
+        gmeta["has_linked_verticals"] = has_linked_v
+        grp.quantity_provenance = classify_quantity_provenance(
+            grp.measurement_mode,
+            is_unresolved=bool(gmeta.get("unresolved", False)),
+            metadata=gmeta,
+        )
+
+
+def _append_unresolved_qa_rows(
+    *,
+    qa_report: dict[str, Any],
+    groups: list[QTOGroupSummary],
+    ledger_rows: list[QTOEntityRow],
+    row_seq: int,
+    group_prefix: str,
+    location_default: str,
+) -> int:
+    """Surfaces quarantined electrical QA defects explicitly as Unresolved rows with strictly 0.00 guessed quantity."""
+    if not qa_report.get("active"):
+        return row_seq
+    qa_flags = [f for f in (qa_report.get("flags") or []) if isinstance(f, dict)]
+    if not qa_flags:
+        return row_seq
+
+    overview_png = str(qa_report.get("overview_proof_image") or "").strip()
+    route_codes = {"INCOMPLETE_OR_ESTIMATED_ROUTE", "UNPARSED_CONDUCTOR_SPEC"}
+    for fl in qa_flags:
+        fid = str(fl.get("flag_id") or f"QA_{row_seq:03d}")
+        fcode = str(fl.get("code") or "UNRESOLVED_DEFECT")
+        fsub = str(fl.get("sub_code") or "")
+        eff_code = fsub or fcode
+        pid = str(fl.get("panel_id") or "")
+        cno = str(fl.get("circuit_no") or "")
+        lyr = str(fl.get("layer_or_class") or fl.get("schedule_id") or "")
+        ref_lbl = f"{pid}/{cno}" if (pid and cno) else (cno or pid or lyr or fid)
+        unit_str = "m" if fcode in route_codes else "No."
+        title_str = f"Unresolved - {eff_code} ({ref_lbl})"
+        gkey = f"{group_prefix}_UNRES_{fid}".strip("_")
+        proof_img = str(fl.get("proof_image") or overview_png or "").strip()
+        proof_rel = Path(proof_img).name if proof_img else ""
+        msg = str(fl.get("message") or f"Quarantined {eff_code} item (0.00 guessed quantity).")
+        u_meta = {
+            "unresolved": True,
+            "qa_flag_id": fid,
+            "qa_flag_code": fcode,
+            "qa_sub_code": fsub,
+            "sort_order": 950,
+        }
+        row_obj = QTOEntityRow(
+            row_id=f"R{row_seq:04d}",
+            group_key=gkey,
+            group_title=title_str,
+            code=fid,
+            discipline="Electrical",
+            location_storey=location_default,
+            grid_ref="",
+            room_ref="",
+            layer_or_class=lyr or fid,
+            entity_handle_or_id=fid,
+            entity_type=eff_code,
+            measurement_mode="unresolved_quarantine",
+            count=0.0,
+            length_m=0.0,
+            width_or_thk_m=0.0,
+            height_m=0.0,
+            gross_qty=0.0,
+            deduction_qty=0.0,
+            net_qty=0.0,
+            unit=unit_str,
+            dimension_source="Quarantined Pre-Delivery Audit (0.00 guessed)",
+            decision_source="Pre-Delivery Validation Soft Gate",
+            proof_image_rel=proof_rel,
+            notes=msg[:160],
+            metadata=dict(u_meta),
+            quantity_provenance="Unresolved",
+        )
+        ledger_rows.append(row_obj)
+        groups.append(
+            QTOGroupSummary(
+                group_key=gkey,
+                code=fid,
+                title=title_str,
+                discipline="Electrical",
+                location_storey=location_default,
+                layer_or_class=lyr or fid,
+                measurement_mode="unresolved_quarantine",
+                unit=unit_str,
+                item_count=1,
+                gross_total=0.0,
+                deduction_total=0.0,
+                net_total=0.0,
+                dimension_source="Quarantined Pre-Delivery Audit (0.00 guessed)",
+                decision_source="Pre-Delivery Validation Soft Gate",
+                proof_images=[proof_img] if proof_img else [],
+                metadata=dict(u_meta),
+                quantity_provenance="Unresolved",
+            )
+        )
+        row_seq += 1
+    return row_seq
+
+
+def _aggregate_pre_delivery_validation(
+    qa_audits: Sequence[dict[str, Any]],
+    provenance_summary: dict[str, Any],
+) -> dict[str, Any]:
+    """Aggregates 6-check Pre-Delivery Electrical Validation reports across 1 or more plan scopes."""
+    active_pdvs = [
+        qa["pre_delivery_validation"]
+        for qa in qa_audits
+        if isinstance(qa, dict)
+        and isinstance(qa.get("pre_delivery_validation"), dict)
+        and qa["pre_delivery_validation"].get("active")
+    ]
+    if not active_pdvs:
+        return {"active": False}
+    if len(active_pdvs) == 1:
+        out_single = dict(active_pdvs[0])
+        out_single["provenance_summary"] = provenance_summary
+        return out_single
+
+    base = active_pdvs[0]
+    merged_checks: list[dict[str, Any]] = []
+    for idx, chk_base in enumerate(base.get("checks") or []):
+        d_sum = sum(int(p["checks"][idx].get("defect_count", 0) or 0) for p in active_pdvs if idx < len(p.get("checks") or []))
+        proof_img = next(
+            (str(p["checks"][idx].get("proof_image") or "") for p in active_pdvs if idx < len(p.get("checks") or []) and p["checks"][idx].get("proof_image")),
+            "",
+        )
+        merged_checks.append(
+            {
+                **chk_base,
+                "defect_count": d_sum,
+                "status": "PASS" if d_sum == 0 else "ACTION REQUIRED",
+                "proof_image": proof_img,
+            }
+        )
+    passed = sum(1 for c in merged_checks if c["status"] == "PASS")
+    failed = len(merged_checks) - passed
+    sc_perm = sum(int(p.get("self_contained_emergency_permitted_count", 0) or 0) for p in active_pdvs)
+    return {
+        "active": True,
+        "gate_mode": "SOFT_GATE",
+        "overall_status": "PASS" if failed == 0 else "ACTION REQUIRED",
+        "passed_checks": passed,
+        "failed_checks": failed,
+        "total_checks": len(merged_checks),
+        "granularity_scope": base.get("granularity_scope", "PHASE_2A_MAPPED_AND_SCHEDULE_REFS"),
+        "granularity_disclosure": base.get("granularity_disclosure", ""),
+        "db_schedule_health": base.get("db_schedule_health", {}),
+        "self_contained_emergency_permitted_count": sc_perm,
+        "checks": merged_checks,
+        "provenance_summary": provenance_summary,
+    }
 
 
 def _discipline_sort_rank(discipline: str) -> int:
@@ -416,6 +597,7 @@ def _resolve_layer_electrical_system(
         layer_name=lname,
         title=str(dcfg.get("title") or ""),
         schedule_title=str(sched_obj.get("title") or "") if sched_obj else "",
+        self_contained_emergency=bool(dcfg.get("self_contained_emergency", False)),
     )
     if cls["system"] != "Uncategorized" or cls["source"] == "CONFLICT":
         return cls
@@ -3360,7 +3542,16 @@ def _calculate_dxf(
                     license_info=license_info,
                     pdf_backdrop_pages=pdf_backdrop_pages if is_pdf else None,
                 )
+            row_seq = _append_unresolved_qa_rows(
+                qa_report=qa_report,
+                groups=groups,
+                ledger_rows=ledger_rows,
+                row_seq=row_seq,
+                group_prefix=group_prefix,
+                location_default=location_default,
+            )
 
+        _tag_scope_provenance(groups, ledger_rows)
         return groups, ledger_rows, quarantined, row_seq, electrical_params, qa_report
 
     raw_plans = mapping.get("plans")
@@ -3454,12 +3645,15 @@ def _calculate_dxf(
             audit_meta["electrical_system_split_active"] = True
             audit_meta["electrical_systems_present"] = sys_present
             audit_meta["electrical_drawn_runs_disclosure"] = True
+        multi_prov_summary = build_quantity_provenance_summary(all_groups, all_rows)
+        audit_meta["quantity_provenance_summary"] = multi_prov_summary
         if qa_audits_by_plan:
             all_qa_flags = [fl for qa in qa_audits_by_plan.values() for fl in (qa.get("flags") or [])]
             all_qa_proofs = [p for qa in qa_audits_by_plan.values() for p in (qa.get("proof_images") or [])]
             by_code_agg: dict[str, int] = defaultdict(int)
             for fl in all_qa_flags:
                 by_code_agg[str(fl.get("code") or "")] += 1
+            agg_pdv = _aggregate_pre_delivery_validation(list(qa_audits_by_plan.values()), multi_prov_summary)
             audit_meta["electrical_qa_audit_by_plan"] = qa_audits_by_plan
             audit_meta["electrical_qa_audit"] = {
                 "active": True,
@@ -3467,10 +3661,13 @@ def _calculate_dxf(
                     "total_flags": len(all_qa_flags),
                     "by_code": dict(by_code_agg),
                     "added_estimated_route_m": 0.0,
+                    "overall_validation_status": agg_pdv.get("overall_status"),
                 },
+                "pre_delivery_validation": agg_pdv,
                 "flags": all_qa_flags,
                 "proof_images": all_qa_proofs,
             }
+            audit_meta["pre_delivery_validation"] = agg_pdv
             audit_meta["electrical_drawn_runs_disclosure"] = True
         if inspection_dict.get("reference_files"):
             audit_meta["reference_files"] = [
@@ -3524,8 +3721,13 @@ def _calculate_dxf(
         top_audit_meta["electrical_system_split_active"] = True
         top_audit_meta["electrical_systems_present"] = top_sys_present
         top_audit_meta["electrical_drawn_runs_disclosure"] = True
+    top_prov_summary = build_quantity_provenance_summary(groups, ledger_rows)
+    top_audit_meta["quantity_provenance_summary"] = top_prov_summary
     if top_qa.get("active"):
+        top_pdv = _aggregate_pre_delivery_validation([top_qa], top_prov_summary)
+        top_qa["pre_delivery_validation"] = top_pdv
         top_audit_meta["electrical_qa_audit"] = top_qa
+        top_audit_meta["pre_delivery_validation"] = top_pdv
         top_audit_meta["electrical_drawn_runs_disclosure"] = True
     if inspection_dict.get("reference_files"):
         top_audit_meta["reference_files"] = [
@@ -3776,6 +3978,8 @@ def _calculate_ifc(
             license_info=license_info,
         )
 
+    _tag_scope_provenance(groups, ledger_rows)
+    ifc_prov_summary = build_quantity_provenance_summary(groups, ledger_rows)
     return QTOResult(
         calculation_id=f"CALC-{uuid.uuid4().hex[:12].upper()}",
         source_files=inspection_dict.get("source_files", []),
@@ -3794,6 +3998,7 @@ def _calculate_ifc(
         audit_metadata={
             "visual_proof_mode": proof_mode,
             "multi_plan_count": len(plan_sections),
+            "quantity_provenance_summary": ifc_prov_summary,
         },
         plan_sections=plan_sections,
     )

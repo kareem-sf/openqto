@@ -7,6 +7,7 @@ import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from . import __version__
 from .adapters import create_adapter
@@ -247,7 +248,9 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         active_proof_files=active_proof_files,
     )
 
-    print(json.dumps({
+    pdv_meta = (qto_res.audit_metadata or {}).get("pre_delivery_validation") or {}
+    prov_meta = (qto_res.audit_metadata or {}).get("quantity_provenance_summary") or {}
+    cli_payload: dict[str, Any] = {
         "status": "OK",
         "calculation_id": qto_res.calculation_id,
         "mom_standard": qto_res.mom_standard,
@@ -256,11 +259,21 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         "groups_count": len(qto_res.groups),
         "ledger_rows_count": len(qto_res.ledger_rows),
         "quarantined_defects_count": len(qto_res.quarantined_defects),
+        "quantity_provenance_summary": prov_meta,
         "license": active_license.to_public_dict(),
         "qto_result_json": str(qto_json_path),
         "excel": excel_info,
         "package_zip": str(pkg_zip),
-    }, ensure_ascii=False, indent=2))
+    }
+    if isinstance(pdv_meta, dict) and pdv_meta.get("active"):
+        cli_payload["pre_delivery_validation"] = {
+            "overall_status": pdv_meta.get("overall_status"),
+            "gate_mode": pdv_meta.get("gate_mode"),
+            "passed_checks": pdv_meta.get("passed_checks"),
+            "failed_checks": pdv_meta.get("failed_checks"),
+            "total_checks": pdv_meta.get("total_checks"),
+        }
+    print(json.dumps(cli_payload, ensure_ascii=False, indent=2))
     return 0
 
 
