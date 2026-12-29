@@ -1269,3 +1269,624 @@ def test_negative_guards_non_elec_ref_schedule_ref_bbox_isolation_and_ar_self_co
     # --ref bbox [5,10,200,260] MUST NOT mask primary plan anchor 'NDB-G-1L' at (65, 220) -> HOMERUN_NOT_DRAWN detected!
     assert any(f["sub_code"] == "HOMERUN_NOT_DRAWN" for f in qa_rep["flags"])
 
+
+def test_review_fix_1_db_schedule_unextracted_ignores_legends_and_revision_blocks() -> None:
+    """Finding #1 regression: healthy DB + revision history table or lighting legend with WATT column MUST NOT trigger DB_SCHEDULE_UNEXTRACTED."""
+    line = LineString([(0.0, 0.0), (10.0, 0.0)])
+    fix_g = box(4.0, -1.0, 6.0, 1.0)
+    items_by_layer = {
+        "E-LTG-WIRE": [ExtractedGeomItem("W1", "W1", "E-LTG-WIRE", "PDF_LINE", "curve_or_line", line, 10.0, 0.0, False)],
+        "E-LTG-FIX": [ExtractedGeomItem("F1", "F1", "E-LTG-FIX", "PDF_FILL", "closed_poly", fix_g, fix_g.length, fix_g.area, True)],
+    }
+    disps = {
+        "E-LTG-FIX": {
+            "status": "MAPPED",
+            "discipline": "Electrical",
+            "measurement_mode": "entity_count",
+            "panel_id": "NDB-G-1L",
+            "circuit_no": "1 R",
+        },
+        "E-LTG-WIRE": {
+            "status": "MAPPED",
+            "discipline": "Electrical",
+            "measurement_mode": "electrical_circuit_wire",
+            "schedule_ref": "REF_1_DB",
+            "panel_id": "NDB-G-1L",
+            "circuit_no": "1 R",
+            "electrical_system": "Normal",
+            "linked_fixture_layers": ["E-LTG-FIX"],
+        },
+    }
+    insp_healthy = {
+        "reference_files": [{"ref_id": "REF_1", "file_name": "DB_Load_Schedule.pdf", "schedules_count": 2}],
+        "intelligence": {
+            "schedules": [
+                {
+                    "schedule_id": "REF_1_DB",
+                    "title": "NDB-G-1L LOAD SCHEDULE",
+                    "schedule_type": "ELECTRICAL_DB",
+                    "source_file": "DB_Load_Schedule.pdf",
+                    "ref_id": "REF_1",
+                    "electrical_circuits": [
+                        {
+                            "panel_id": "NDB-G-1L",
+                            "circuit_no": "1 R",
+                            "conductor_basis": "single_core_wire",
+                            "parse_status": "PARSED",
+                            "electrical_system": "Normal",
+                            "points_count": 1,
+                        }
+                    ],
+                },
+                # Trigger (a): GENERIC revision history table inside DB_Load_Schedule.pdf
+                {
+                    "schedule_id": "REF_1_REV",
+                    "title": "REVISION HISTORY",
+                    "schedule_type": "GENERIC",
+                    "headers": ["REV", "DATE", "DESCRIPTION", "BY"],
+                    "rows": [{"REV": "00", "DATE": "2026-01-01", "DESCRIPTION": "Issued", "BY": "KS"}],
+                    "source_file": "DB_Load_Schedule.pdf",
+                    "ref_id": "REF_1",
+                    "electrical_circuits": [],
+                },
+                # Trigger (b): GENERIC lighting legend table on Plan.pdf with a WATT column
+                {
+                    "schedule_id": "PLAN_LEGEND",
+                    "title": "LIGHTING LEGEND",
+                    "schedule_type": "GENERIC",
+                    "headers": ["SYMBOL", "DESCRIPTION", "WATT"],
+                    "rows": [{"SYMBOL": "L1", "DESCRIPTION": "LED Panel", "WATT": "40W"}],
+                    "source_file": "Plan.pdf",
+                    "ref_id": "",
+                    "electrical_circuits": [],
+                },
+            ]
+        },
+    }
+    qa_rep, _, _ = reconcile_plan_vs_db_schedules(
+        inspection_dict=insp_healthy,
+        dispositions=disps,
+        items_by_layer=items_by_layer,
+        brefs_by_layer={},
+        texts=[],
+        scope_unit_scale=1.0,
+    )
+    assert not any(f["code"] == "DB_SCHEDULE_UNEXTRACTED" for f in qa_rep["flags"])
+    assert qa_rep["pre_delivery_validation"]["overall_status"] == "PASS"
+
+
+def test_review_fix_2_system_mixing_catches_db_conflict_and_standalone_fixture_layers() -> None:
+    """Finding #2 regression: Check #6 catches unmapped DB-panel CONFLICT circuits and standalone fixture/drop mismatches."""
+    from openqto.electrical import extract_electrical_db_circuits
+    from openqto.models import ExtractedSchedule
+
+    # Trigger (a): NDB-G-1L with unmapped CBS circuit 1 Y -> extract_electrical_db_circuits marks CONFLICT -> Check #6 flags it
+    sc_conflict = ExtractedSchedule(
+        schedule_id="DB_CONFLICT_S1",
+        title="NDB-G-1L",
+        schedule_type="ELECTRICAL_DB",
+        headers=["CIR.", "PHASE", "RCBO 2P (AMPS)", "WIRE SIZE (mm2) CU/PVC", "DESCRIPTION"],
+        rows=[
+            {"CIR.": "1", "PHASE": "R", "RCBO 2P (AMPS)": "16", "WIRE SIZE (mm2) CU/PVC": "2.5mm2", "DESCRIPTION": "NORMAL OFFICE LIGHTING"},
+            {"CIR.": "1", "PHASE": "Y", "RCBO 2P (AMPS)": "16", "WIRE SIZE (mm2) CU/PVC": "2.5mm2", "DESCRIPTION": "CBS EXIT LIGHTING"},
+        ],
+        bbox=[0.0, 0.0, 10.0, 10.0],
+        source_kind="PDF_VECTOR_GRID",
+    )
+    ckts, _ = extract_electrical_db_circuits(sc_conflict)
+    by_c = {c["circuit_no"]: c for c in ckts}
+    assert by_c["1 Y"]["system_source"] == "CONFLICT"
+
+    line = LineString([(0.0, 0.0), (10.0, 0.0)])
+    qa_a, _, _ = reconcile_plan_vs_db_schedules(
+        inspection_dict={
+            "intelligence": {
+                "schedules": [
+                    {
+                        "schedule_id": sc_conflict.schedule_id,
+                        "title": sc_conflict.title,
+                        "schedule_type": "ELECTRICAL_DB",
+                        "electrical_circuits": ckts,
+                    }
+                ]
+            }
+        },
+        dispositions={
+            "E-NDB-1R": {
+                "status": "MAPPED",
+                "discipline": "Electrical",
+                "measurement_mode": "electrical_circuit_wire",
+                "panel_id": "NDB-G-1L",
+                "circuit_no": "1 R",
+                "electrical_system": "Normal",
+            }
+        },
+        items_by_layer={"E-NDB-1R": [ExtractedGeomItem("W1", "W1", "E-NDB-1R", "PDF_LINE", "curve_or_line", line, 10.0, 0.0, False)]},
+        brefs_by_layer={},
+        texts=[],
+        scope_unit_scale=1.0,
+    )
+    chk6_a = next(c for c in qa_a["pre_delivery_validation"]["checks"] if c["check_no"] == 6)
+    assert chk6_a["status"] == "ACTION REQUIRED"
+    assert any(f["code"] == "SYSTEM_TYPE_MIXING" and f["circuit_no"] == "1 Y" for f in qa_a["flags"])
+
+    # Trigger (b): Standalone fixture/drop layer (no circuit_wire_layers) tagged CBS on Emergency DB circuit EDB-G-1L/1 Y
+    fix_g = box(2.0, 2.0, 3.0, 3.0)
+    qa_b, _, _ = reconcile_plan_vs_db_schedules(
+        inspection_dict={
+            "intelligence": {
+                "schedules": [
+                    {
+                        "schedule_id": "EDB_S1",
+                        "title": "EDB-G-1L",
+                        "schedule_type": "ELECTRICAL_DB",
+                        "electrical_circuits": [
+                            {
+                                "panel_id": "EDB-G-1L",
+                                "circuit_no": "1 Y",
+                                "conductor_basis": "single_core_wire",
+                                "parse_status": "PARSED",
+                                "electrical_system": "Emergency",
+                                "system_source": "DETERMINISTIC_TAG",
+                                "points_count": 1,
+                            }
+                        ],
+                    }
+                ]
+            }
+        },
+        dispositions={
+            "E-CBS-STANDALONE": {
+                "status": "MAPPED",
+                "discipline": "Electrical",
+                "measurement_mode": "electrical_device_drop",
+                "panel_id": "EDB-G-1L",
+                "circuit_no": "1 Y",
+                "electrical_system": "CBS",
+            }
+        },
+        items_by_layer={"E-CBS-STANDALONE": [ExtractedGeomItem("F1", "F1", "E-CBS-STANDALONE", "PDF_FILL", "closed_poly", fix_g, fix_g.length, fix_g.area, True)]},
+        brefs_by_layer={},
+        texts=[],
+        scope_unit_scale=1.0,
+    )
+    chk6_b = next(c for c in qa_b["pre_delivery_validation"]["checks"] if c["check_no"] == 6)
+    assert chk6_b["status"] == "ACTION REQUIRED"
+    assert any(f["code"] == "SYSTEM_TYPE_MIXING" and f["layer_or_class"] == "E-CBS-STANDALONE" for f in qa_b["flags"])
+
+
+def test_review_fix_3_and_6_luminaire_dimensions_and_bare_mm2_pole_rules() -> None:
+    """Findings #3 & #6 regressions: reject dimension/cable misparses and enforce explicit pole/phase evidence for bare mm2."""
+    from openqto.electrical import extract_electrical_db_circuits, parse_conductor_spec
+    from openqto.models import ExtractedSchedule
+
+    # Finding #3: fixture dimensions, cable specs, and 3D room/mm dims MUST return None
+    for hostile in (
+        "LED PANEL 600x600x40W",
+        "TROFFER 1200 x 300 x 36W",
+        "4 x 1 x 2.5mm2",
+        "ROOM 3 x 4 x 3 m",
+        "3 x 1 x 400 mm",
+    ):
+        assert parse_compound_luminaire_count(hostile) is None, f"Unexpected parse for {hostile}"
+    assert parse_compound_luminaire_count("LED PANEL 600x600 8x40W") == 8
+    assert parse_compound_luminaire_count("LIGHT 8 x 1 x 40 + 6 x 1 x 25") == 14
+    assert parse_compound_luminaire_count("LED PANEL 600x600x40W 8x40W") == 8
+
+    # Finding #6: bare mm2 without phase or pole evidence MUST quarantine (zero silent core_count=2 guessing)
+    unpoled = parse_conductor_spec(
+        "16mm2",
+        header_hint="WIRE SIZE (mm2) CU/PVC",
+        breaker_hint="MCCB 63A",
+        phase_hint="",
+    )
+    assert unpoled["parse_status"] == "UNPARSED_CONDUCTOR_SPEC"
+    assert unpoled["core_count"] is None
+
+    # Combined header+row breaker string AND separate row vs header hints MUST let row 3P override header 2P
+    combined_3p = parse_conductor_spec(
+        "16mm2",
+        header_hint="WIRE SIZE (mm2) CU/PVC",
+        breaker_hint="RCBO 2P (AMPS) 3P 32A",
+        phase_hint="",
+    )
+    assert combined_3p["parse_status"] == "PARSED"
+    assert combined_3p["core_count"] == 3
+
+    sc_poles = ExtractedSchedule(
+        schedule_id="DB_POLES",
+        title="SMDB-01",
+        schedule_type="ELECTRICAL_DB",
+        headers=["CIR.", "RCBO 2P (AMPS)", "WIRE SIZE (mm2) CU/PVC", "DESCRIPTION"],
+        rows=[
+            {"CIR.": "F1", "RCBO 2P (AMPS)": "3P 32A", "WIRE SIZE (mm2) CU/PVC": "10mm2", "DESCRIPTION": "AHU FEEDER"},
+            {"CIR.": "F2", "RCBO 2P (AMPS)": "4P 63A", "WIRE SIZE (mm2) CU/PVC": "16mm2", "DESCRIPTION": "SUB-DB FEEDER"},
+        ],
+        bbox=[0.0, 0.0, 10.0, 10.0],
+        source_kind="PDF_VECTOR_GRID",
+    )
+    p_ckts, p_unp = extract_electrical_db_circuits(sc_poles)
+    assert not p_unp
+    by_f = {c["circuit_no"]: c for c in p_ckts}
+    assert by_f["F1"]["core_count"] == 3
+    assert by_f["F2"]["core_count"] == 4
+
+
+def test_review_fix_4_5_7_excel_formula_injection_unit_autoinsert_and_ar_unresolved(tmp_path: Path) -> None:
+    """Findings #4, #5, #7 regressions: neutralize BOQ formula injection, auto-insert unit for mixed-unit provenance, localize AR unresolved rows."""
+    from openqto.calculator import _append_unresolved_qa_rows
+    from openqto.excel_renderer import render_single_sheet_qto_excel
+    from openqto.models import QTOEntityRow, QTOGroupSummary, QTOPlanSection, QTOResult
+
+    # Finding #4: hostile QA flag rendered into BOQ detail sheet with layer_or_class and notes columns
+    groups: list[QTOGroupSummary] = []
+    rows: list[QTOEntityRow] = []
+    qa_hostile = {
+        "active": True,
+        "flags": [
+            {
+                "flag_id": "QA_001",
+                "code": "UNASSIGNED_SYMBOL",
+                "sub_code": "",
+                "layer_or_class": "=1+1|bad\u2014x",
+                "message": '=HYPERLINK("http://evil")|pipe\u2014dash',
+            },
+            {
+                "flag_id": "QA_002",
+                "code": "SYSTEM_TYPE_MIXING",
+                "sub_code": "",
+                "layer_or_class": "+SUM(A1:A2)",
+                "message": "\t@CMD('calc')\r\n-2+3",
+            },
+        ],
+        "pre_delivery_validation": {
+            "active": True,
+            "gate_mode": "SOFT_GATE",
+            "overall_status": "ACTION REQUIRED",
+            "passed_checks": 4,
+            "failed_checks": 2,
+            "total_checks": 6,
+            "checks": [
+                {"check_no": i, "name_en": f"Check {i}", "name_ar": f"فحص {i}", "defect_count": 1 if i in (1, 6) else 0, "status": "ACTION REQUIRED" if i in (1, 6) else "PASS", "granularity_note": "", "granularity_note_ar": ""}
+                for i in range(1, 7)
+            ],
+        },
+    }
+    _append_unresolved_qa_rows(
+        qa_report=qa_hostile,
+        groups=groups,
+        ledger_rows=rows,
+        row_seq=1,
+        group_prefix="P1",
+        location_default="Main Level",
+    )
+    res_inj = QTOResult(
+        calculation_id="CALC-INJ",
+        source_files=["Hostile.pdf"],
+        source_sha256="a" * 64,
+        inspection_sha256="b" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CSI",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=1.0,
+        groups=groups,
+        ledger_rows=rows,
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+        audit_metadata={"electrical_qa_audit": qa_hostile, "pre_delivery_validation": qa_hostile["pre_delivery_validation"]},
+    )
+    inj_xlsx = tmp_path / "Hostile_Unresolved.xlsx"
+    render_single_sheet_qto_excel(
+        res_inj,
+        inj_xlsx,
+        sheet_spec={
+            "rtl": False,
+            "columns": [
+                {"field": "group_title"},
+                {"field": "layer_or_class"},
+                {"field": "entity_handle_or_id"},
+                {"field": "net_qty"},
+                {"field": "notes"},
+            ],
+        },
+    )
+    wb_inj = openpyxl.load_workbook(str(inj_xlsx), data_only=False)
+    ws_boq = wb_inj.worksheets[0]
+    hdr_map = {str(ws_boq.cell(3, c).value or ""): c for c in range(1, ws_boq.max_column + 1)}
+    for r_i in range(4, ws_boq.max_row + 1):
+        for col_name in ("Description", "Layer / IFC Class", "Handle / GlobalId", "Notes"):
+            c_idx = hdr_map.get(col_name)
+            if not c_idx:
+                continue
+            cell = ws_boq.cell(r_i, c_idx)
+            if cell.value is not None:
+                assert cell.data_type == "s", f"Formula injection at R{r_i}C{c_idx}: {cell.value!r} ({cell.data_type})"
+                assert "|" not in str(cell.value)
+                assert "\u2014" not in str(cell.value)
+    if _has_libreoffice():
+        _recalc_libreoffice(inj_xlsx)
+
+    # Finding #5: custom sheet_spec omitting `unit` with mixed Measured m (20) and Measured No. (5) MUST NOT double-count!
+    g_m_len = QTOGroupSummary("G_LEN", "E1", "Drawn Circuit Wire", "Electrical", "GF", "E-WIRE", "raw_length", "m", 1, 20.0, 0.0, 20.0, "Direct", "EITL", quantity_provenance="Measured")
+    r_m_len = QTOEntityRow("R1", "G_LEN", "Drawn Circuit Wire", "E1", "Electrical", "GF", "", "", "E-WIRE", "#1", "PDF_LINE", "raw_length", 1.0, 20.0, 0.0, 0.0, 20.0, 0.0, 20.0, "m", "Direct", "EITL", quantity_provenance="Measured")
+    g_m_no = QTOGroupSummary("G_NO", "E2", "Luminaires", "Electrical", "GF", "E-FIX", "entity_count", "No.", 1, 5.0, 0.0, 5.0, "Direct", "EITL", quantity_provenance="Measured")
+    r_m_no = QTOEntityRow("R2", "G_NO", "Luminaires", "E2", "Electrical", "GF", "", "", "E-FIX", "#2", "PDF_FILL", "entity_count", 5.0, 0.0, 0.0, 0.0, 5.0, 0.0, 5.0, "No.", "Direct", "EITL", quantity_provenance="Measured")
+    pdv_clean = {
+        "active": True,
+        "gate_mode": "SOFT_GATE",
+        "overall_status": "PASS",
+        "passed_checks": 6,
+        "failed_checks": 0,
+        "total_checks": 6,
+        "checks": [
+            {"check_no": i, "name_en": f"Check {i}", "name_ar": f"فحص {i}", "defect_count": 0, "status": "PASS", "granularity_note": "", "granularity_note_ar": ""}
+            for i in range(1, 7)
+        ],
+    }
+    res_mix = QTOResult(
+        calculation_id="CALC-MIX-UNIT",
+        source_files=["Mix.pdf"],
+        source_sha256="a" * 64,
+        inspection_sha256="b" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CSI",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=1.0,
+        groups=[g_m_len, g_m_no],
+        ledger_rows=[r_m_len, r_m_no],
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+        audit_metadata={"pre_delivery_validation": pdv_clean},
+    )
+    mix_xlsx = tmp_path / "Mix_Unit_NoUnitSpec.xlsx"
+    info_mix = render_single_sheet_qto_excel(
+        res_mix,
+        mix_xlsx,
+        sheet_spec={"columns": [{"field": "group_title"}, {"field": "entity_handle_or_id"}, {"field": "net_qty"}]},
+    )
+    assert "unit" in info_mix["columns_rendered"]
+    if _has_libreoffice():
+        wb_mv = _recalc_libreoffice(mix_xlsx)
+        ws_pv = wb_mv["Pre-Delivery Validation"]
+        measured_by_u: dict[str, tuple[int, float]] = {}
+        for r_i in range(13, ws_pv.max_row + 1):
+            if str(ws_pv.cell(r_i, 1).value or "").strip() == "Measured":
+                u_v = str(ws_pv.cell(r_i, 2).value or "").strip()
+                measured_by_u[u_v] = (round(float(ws_pv.cell(r_i, 3).value or 0)), float(ws_pv.cell(r_i, 4).value or 0.0))
+        assert measured_by_u["m"] == (1, 20.0)
+        assert measured_by_u["No."] == (1, 5.0)
+
+    # Finding #7: Arabic RTL unresolved BOQ rows inherit Arabic discipline/location and never split Summary by EN "Electrical"
+    ar_groups = [
+        QTOGroupSummary("AR_G1", "26 51 01", "كشافات إنارة", "أعمال كهربائية", "الدور الأرضي", "E-FIX", "entity_count", "No.", 1, 4.0, 0.0, 4.0, "قياس مباشر", "EITL", metadata={"electrical_system": "Normal", "electrical_category": "Fixtures / Devices"}, quantity_provenance="Measured"),
+    ]
+    ar_rows = [
+        QTOEntityRow("R1", "AR_G1", "كشافات إنارة", "26 51 01", "أعمال كهربائية", "الدور الأرضي", "", "", "E-FIX", "#1", "PDF_FILL", "entity_count", 4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 4.0, "No.", "قياس مباشر", "EITL", metadata={"electrical_system": "Normal", "electrical_category": "Fixtures / Devices"}, quantity_provenance="Measured"),
+    ]
+    qa_ar = {
+        "active": True,
+        "flags": [{"flag_id": "QA_001", "code": "CIRCUIT_POINT_COUNT_MISMATCH", "sub_code": "", "panel_id": "NDB-GF", "circuit_no": "1 R", "layer_or_class": "E-FIX", "message": "Mismatch"}],
+    }
+    _append_unresolved_qa_rows(
+        qa_report=qa_ar,
+        groups=ar_groups,
+        ledger_rows=ar_rows,
+        row_seq=2,
+        group_prefix="GF",
+        location_default="Main Level",
+        mapping={"sheet_spec": {"rtl": True}},
+    )
+    unres_grp = next(g for g in ar_groups if g.measurement_mode == "unresolved_quarantine")
+    assert unres_grp.discipline == "أعمال كهربائية"
+    assert unres_grp.location_storey == "الدور الأرضي"
+    assert "CIRCUIT_POINT_COUNT_MISMATCH" not in unres_grp.title
+    assert "Quarantined Pre-Delivery Audit" not in unres_grp.dimension_source
+
+    # Also verify multi-floor Arabic Summary merges legacy English "Electrical" unresolved groups under "أعمال كهربائية"
+    p1 = QTOPlanSection("GF", "الدور الأرضي", "01_الأرضي", groups=ar_groups, ledger_rows=ar_rows)
+    legacy_en_unres_g = QTOGroupSummary("F1_U1", "QA_002", "Unresolved - CIRCUIT_POINT_COUNT_MISMATCH (NDB-F1/1 R)", "Electrical", "Main Level", "E-FIX", "unresolved_quarantine", "No.", 1, 0.0, 0.0, 0.0, "Quarantined Pre-Delivery Audit (0.00 guessed)", "Pre-Delivery Validation Soft Gate", metadata={"unresolved": True, "qa_flag_code": "CIRCUIT_POINT_COUNT_MISMATCH", "qa_ref_label": "NDB-F1/1 R"}, quantity_provenance="Unresolved")
+    legacy_en_unres_r = QTOEntityRow("R9", "F1_U1", "Unresolved - CIRCUIT_POINT_COUNT_MISMATCH (NDB-F1/1 R)", "QA_002", "Electrical", "Main Level", "", "", "E-FIX", "QA_002", "CIRCUIT_POINT_COUNT_MISMATCH", "unresolved_quarantine", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, "No.", "Quarantined Pre-Delivery Audit (0.00 guessed)", "Pre-Delivery Validation Soft Gate", metadata={"unresolved": True, "qa_flag_code": "CIRCUIT_POINT_COUNT_MISMATCH", "qa_ref_label": "NDB-F1/1 R"}, quantity_provenance="Unresolved")
+    p2 = QTOPlanSection("F1", "الدور الأول", "02_الأول", groups=[legacy_en_unres_g], ledger_rows=[legacy_en_unres_r])
+    res_ar_m = QTOResult(
+        calculation_id="CALC-AR-UNRES",
+        source_files=["AR.pdf"],
+        source_sha256="a" * 64,
+        inspection_sha256="b" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CSI",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=1.0,
+        groups=p1.groups + p2.groups,
+        ledger_rows=p1.ledger_rows + p2.ledger_rows,
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+        plan_sections=[p1, p2],
+        audit_metadata={"pre_delivery_validation": pdv_clean},
+    )
+    ar_m_xlsx = tmp_path / "AR_Multi_Unres.xlsx"
+    render_single_sheet_qto_excel(res_ar_m, ar_m_xlsx, sheet_spec={"rtl": True})
+    wb_am = openpyxl.load_workbook(str(ar_m_xlsx), data_only=False)
+    ws_sum = wb_am.worksheets[0]
+    sum_vals = [str(ws_sum.cell(r, c).value or "") for r in range(1, ws_sum.max_row + 1) for c in range(1, ws_sum.max_column + 1)]
+    assert "Electrical" not in sum_vals
+    assert "Main Level" not in sum_vals
+    assert not any("CIRCUIT_POINT_COUNT_MISMATCH" in v for v in sum_vals)
+    ws_f1 = wb_am["02_الأول"]
+    f1_vals = [str(ws_f1.cell(r, c).value or "") for r in range(1, ws_f1.max_row + 1) for c in range(1, ws_f1.max_column + 1)]
+    assert "Main Level" not in f1_vals
+    assert "Electrical" not in f1_vals
+    assert not any("Quarantined Pre-Delivery Audit" in v for v in f1_vals)
+
+
+def test_review_fix_8_and_9_finish_schedule_row1_and_multiplan_health_and_unextracted_callout(tmp_path: Path) -> None:
+    """Findings #8 & #9 regressions: Finish schedule row 1 preserved, multi-plan db_schedule_health aggregated, DB_SCHEDULE_UNEXTRACTED callout positioned."""
+    from openqto.calculator import _aggregate_pre_delivery_validation
+    from openqto.visualizer import render_electrical_qa_proofs
+
+    # Finding #8: Bordered non-numeric Finish schedule MUST keep Row 1 ("Lobby", "Marble Finish", ...) as data_rows[0]
+    xs = [15.0, 55.0, 105.0, 155.0, 205.0]
+    ys = [180.0, 168.0, 156.0, 144.0, 132.0]  # 4 rows: 1 header + 3 data rows
+    stream: list[str] = ["0 0 0 RG 0.5 w\n"]
+    for y in ys:
+        stream.append(_pdf_line(xs[0], y, xs[-1], y))
+    for x in xs:
+        stream.append(_pdf_line(x, ys[-1], x, ys[0]))
+    stream.append(_pdf_text(xs[0] + 2.0, ys[0] + 4.0, "FINISH SCHEDULE", size=9.0))
+    grid_rows = [
+        ["Room", "Floor Finish", "Wall Finish", "Ceiling Material"],
+        ["Lobby", "Marble Finish", "Paint Material", "Gypsum Finish"],
+        ["Corridor", "Porcelain Tile", "Acrylic Paint", "Acoustic Tile"],
+        ["Office", "Carpet Tile", "Emulsion Coat", "Suspended Grid"],
+    ]
+    for r_i, rv in enumerate(grid_rows):
+        cy = 0.5 * (ys[r_i] + ys[r_i + 1]) - 1.5
+        for c_i, txt in enumerate(rv):
+            stream.append(_pdf_text(xs[c_i] + 2.0, cy, txt, size=7.0))
+    fin_pdf = _write_vector_pdf(tmp_path / "Finish_Schedule.pdf", 220.0, 210.0, "".join(stream))
+    insp_fin = create_adapter([fin_pdf]).inspect()
+    assert len(insp_fin.intelligence.schedules) >= 1
+    sc_fin = insp_fin.intelligence.schedules[0]
+    assert len(sc_fin.rows) == 3, f"Expected 3 finish data rows, got {len(sc_fin.rows)}: {sc_fin.rows}"
+    assert sc_fin.rows[0][sc_fin.headers[0]] == "Lobby"
+
+    # Finding #9a: Multi-plan db_schedule_health aggregates across all active_pdvs (Floor 1=0 + Floor 2=1 -> 1)
+    def _mk_pdv(unex: int) -> dict[str, Any]:
+        return {
+            "active": True,
+            "gate_mode": "SOFT_GATE",
+            "overall_status": "PASS" if unex == 0 else "ACTION REQUIRED",
+            "passed_checks": 6 if unex == 0 else 3,
+            "failed_checks": 0 if unex == 0 else 3,
+            "total_checks": 6,
+            "db_schedule_health": {
+                "schedules_found": 1,
+                "electrical_db_schedules": 1 if unex == 0 else 0,
+                "active_circuits_extracted": 5 if unex == 0 else 0,
+                "spare_circuits_extracted": 2 if unex == 0 else 0,
+                "unextracted_db_schedules": unex,
+            },
+            "self_contained_emergency_permitted_count": 0,
+            "checks": [
+                {"check_no": i, "check_id": f"C{i}", "defect_count": unex if i in (2, 3, 5) else 0, "status": "ACTION REQUIRED" if (unex and i in (2, 3, 5)) else "PASS"}
+                for i in range(1, 7)
+            ],
+        }
+
+    agg = _aggregate_pre_delivery_validation(
+        [{"pre_delivery_validation": _mk_pdv(0)}, {"pre_delivery_validation": _mk_pdv(1)}],
+        {"Measured": {"groups": 1, "rows": 1}, "Calculated": {"groups": 0, "rows": 0}, "Estimated": {"groups": 0, "rows": 0}, "Unresolved": {"groups": 1, "rows": 1}},
+    )
+    assert agg["overall_status"] == "ACTION REQUIRED"
+    assert agg["db_schedule_health"]["unextracted_db_schedules"] == 1
+    assert agg["db_schedule_health"]["schedules_found"] == 2
+    assert agg["db_schedule_health"]["active_circuits_extracted"] == 5
+
+    # Finding #9b: DB_SCHEDULE_UNEXTRACTED carries fallback position_raw so visualizer renders its callout box
+    line = LineString([(10.0, 10.0), (50.0, 10.0)])
+    it_w = ExtractedGeomItem("W1", "W1", "E-LTG-WIRE", "PDF_LINE", "curve_or_line", line, 40.0, 0.0, False)
+    qa_unex, qa_geoms, _ = reconcile_plan_vs_db_schedules(
+        inspection_dict={
+            "reference_files": [{"ref_id": "REF_1", "file_name": "DB_Load_Schedule.pdf", "schedules_count": 1}],
+            "intelligence": {"schedules": []},
+        },
+        dispositions={"E-LTG-WIRE": {"status": "MAPPED", "discipline": "Electrical", "measurement_mode": "raw_length", "panel_id": "DB-1", "circuit_no": "1 R"}},
+        items_by_layer={"E-LTG-WIRE": [it_w]},
+        brefs_by_layer={},
+        texts=[],
+        scope_unit_scale=1.0,
+        mapping={"electrical_qa_audit": True},
+    )
+    unex_flag = next(f for f in qa_unex["flags"] if f["code"] == "DB_SCHEDULE_UNEXTRACTED")
+    assert isinstance(unex_flag["position_raw"], list) and len(unex_flag["position_raw"]) == 2
+    proof_out = tmp_path / "qa_unex_proofs"
+    render_electrical_qa_proofs(
+        all_items=[it_w],
+        qa_report=qa_unex,
+        flag_geoms_by_id=qa_geoms,
+        unit_scale_to_m=1.0,
+        out_dir=proof_out,
+    )
+    unex_png = proof_out / "proof_qa_db_schedule_unextracted.png"
+    assert unex_png.exists() and unex_png.stat().st_size > 2000
+    arr = np.array(Image.open(str(unex_png)).convert("RGB"))
+    # Verify non-white rendered ink pixels including colored callout/marker pixels
+    assert int(np.sum(np.any(arr < 245, axis=-1))) > 500
+
+
+def test_qa_fix_floorplan_grid_not_swallowed_as_schedule_and_ar_qa_details_localized(tmp_path: Path) -> None:
+    """QA Tester regressions: (a) floor-plan walls + dim chains MUST NOT collapse into a spurious GENERIC schedule; (b) Arabic QA Flags Details column localized without English prose."""
+    from openqto.excel_renderer import render_single_sheet_qto_excel
+    from openqto.models import QTOEntityRow, QTOGroupSummary, QTOResult
+
+    # (a) Synthetic townhouse floor plan (100 mm wide x 200 mm tall) with closely spaced dimension bands at top & bottom,
+    # a 140 mm empty room interior (>60 mm), and short interior partition walls (<45% of total height).
+    stream: list[str] = ["0 0 0 RG 0.4 w\n"]
+    x0, x1 = 40.0, 140.0
+    # Top and bottom horizontal dimension/wall lines creating a 140 mm room bay in the middle
+    for y in (20.0, 28.0, 36.0, 176.0, 184.0, 192.0):
+        stream.append(_pdf_line(x0, y, x1, y))
+    # Outer left/right walls + short interior partitions (35% of height, < 45%)
+    stream.append(_pdf_line(x0, 20.0, x0, 192.0))
+    stream.append(_pdf_line(x1, 20.0, x1, 192.0))
+    stream.append(_pdf_line(75.0, 20.0, 75.0, 80.0))
+    stream.append(_pdf_line(105.0, 132.0, 105.0, 192.0))
+    # Dimension texts & room label inside the plan
+    stream.append(_pdf_text(82.0, 187.0, "4800", size=7.5))
+    stream.append(_pdf_text(82.0, 23.0, "4800", size=7.5))
+    stream.append(_pdf_text(78.0, 105.0, "LIVING ROOM 42 m2", size=8.0))
+    plan_pdf = _write_vector_pdf(tmp_path / "FloorPlan_Grid_Guard.pdf", 210.0, 230.0, "".join(stream))
+    insp = create_adapter([plan_pdf]).inspect()
+    # MUST NOT misclassify the floor plan as a GENERIC schedule table!
+    assert len(insp.intelligence.schedules) == 0, f"Spurious schedule created on floor plan: {insp.intelligence.schedules}"
+
+    # (b) Arabic RTL QA Flags 'التفاصيل' column renders crisp Arabic details (zero English QA prose) while escaping hostile payloads
+    g1 = QTOGroupSummary("G1", "26 51 01", "كشافات إنارة", "أعمال كهربائية", "الدور الأرضي", "E-FIX", "entity_count", "No.", 1, 4.0, 0.0, 4.0, "قياس مباشر", "EITL", quantity_provenance="Measured")
+    r1 = QTOEntityRow("R1", "G1", "كشافات إنارة", "26 51 01", "أعمال كهربائية", "الدور الأرضي", "", "", "E-FIX", "#1", "PDF_FILL", "entity_count", 4.0, 0.0, 0.0, 0.0, 4.0, 0.0, 4.0, "No.", "قياس مباشر", "EITL", quantity_provenance="Measured")
+    qa_ar = {
+        "active": True,
+        "flags": [
+            {"flag_id": "QA_001", "code": "CIRCUIT_POINT_COUNT_MISMATCH", "sub_code": "", "panel_id": "NDB-GF", "circuit_no": "1 R", "plan_count": 3, "schedule_count": 5, "message": "Circuit 'NDB-GF/1 R' has 3 discrete point(s) on plan vs 5 point(s) in DB schedule."},
+            {"flag_id": "QA_002", "code": "INCOMPLETE_OR_ESTIMATED_ROUTE", "sub_code": "HOMERUN_NOT_DRAWN", "panel_id": "NDB-GF", "circuit_no": "1 R", "message": "HOMERUN_NOT_DRAWN on circuit 'NDB-GF/1 R'. 0.00 m added to measured quantities."},
+            {"flag_id": "QA_003", "code": "UNLINKED_CIRCUIT_TO_DB", "sub_code": "", "layer_or_class": "E-UNLINKED", "message": "Mapped electrical circuit layer 'E-UNLINKED' has no parent DB panel or circuit binding."},
+            {"flag_id": "QA_004", "code": "SYSTEM_TYPE_MIXING", "sub_code": "", "panel_id": "NDB-GF", "circuit_no": "1 R", "electrical_system": "CBS", "layer_or_class": "E-CBS", "message": "SYSTEM_TYPE_MIXING: fixture/device layer 'E-CBS' (CBS) is cross-connected onto Normal circuit."},
+        ],
+    }
+    res_ar = QTOResult(
+        calculation_id="CALC-AR-QA",
+        source_files=["AR_Plan.pdf"],
+        source_sha256="a" * 64,
+        inspection_sha256="b" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CSI",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=1.0,
+        groups=[g1],
+        ledger_rows=[r1],
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+        audit_metadata={"electrical_qa_audit": qa_ar},
+    )
+    ar_qa_xlsx = tmp_path / "AR_QA_Localized.xlsx"
+    render_single_sheet_qto_excel(res_ar, ar_qa_xlsx, sheet_spec={"rtl": True})
+    wb = openpyxl.load_workbook(str(ar_qa_xlsx), data_only=False)
+    ws = wb.worksheets[0]
+    qa_details: list[str] = []
+    for r_i in range(1, ws.max_row + 1):
+        if str(ws.cell(r_i, 1).value or "").startswith("QA_"):
+            qa_details.append(str(ws.cell(r_i, 5).value or ""))
+    assert len(qa_details) == 4
+    for d_txt in qa_details:
+        assert any("\u0600" <= ch <= "\u06FF" for ch in d_txt), f"Expected Arabic QA detail, got: {d_txt!r}"
+        for banned_en in ("discrete point(s)", "HOMERUN_NOT_DRAWN on circuit", "has no parent DB", "is cross-connected"):
+            assert banned_en not in d_txt
+
+
+
