@@ -1036,6 +1036,46 @@ def attach_reference_inspections(
             )
         )
 
+        # Phase 2B Dual-Mode Legend Anchoring: if --ref supplies a Legend sheet/schedule or texts,
+        # extract legend symbol templates and enrich primary flattened-PDF electrical discovery immediately!
+        epd = primary.intelligence.electrical_pdf_discovery
+        if isinstance(epd, dict) and epd.get("active"):
+            from .electrical_pdf import extract_legend_symbol_templates
+
+            ref_texts: list[Any] = []
+            try:
+                if hasattr(ref_adapter, "extract_entities"):
+                    _, _, ref_texts = ref_adapter.extract_entities()
+            except Exception:
+                ref_texts = []
+            ref_tpls = extract_legend_symbol_templates(
+                legend_schedules=ref_insp.intelligence.schedules,
+                legend_texts=ref_texts,
+            )
+            if ref_tpls:
+                merged_tpls = dict(epd.get("legend_templates") or {})
+                merged_tpls.update(ref_tpls)
+                epd["legend_templates"] = merged_tpls
+                epd["discovery_mode"] = "LEGEND_ANCHORED"
+                l_refs = list(epd.get("legend_ref_ids") or [])
+                if ref_id not in l_refs:
+                    l_refs.append(ref_id)
+                epd["legend_ref_ids"] = l_refs
+                for cl in epd.get("symbol_clusters") or []:
+                    if not isinstance(cl, dict):
+                        continue
+                    tc = str(cl.get("type_code") or "").strip().upper()
+                    if tc and tc in merged_tpls:
+                        tpl = merged_tpls[tc]
+                        desc = str(tpl.get("description") or "")
+                        cl["legend_description"] = desc
+                        cl["label"] = f"{tc} - {desc}" if desc else cl.get("label", tc)
+                        if tpl.get("electrical_system_hint"):
+                            cl["electrical_system_hint"] = str(tpl["electrical_system_hint"])
+                        cl["self_contained_emergency"] = bool(tpl.get("self_contained_emergency", False))
+                        if tpl.get("is_switch"):
+                            cl["is_switch"] = True
+
     return primary
 
 
@@ -1117,6 +1157,7 @@ def reconcile_plan_vs_db_schedules(
     scope_unit_scale: float,
     crop_poly: Any = None,
     mapping: dict[str, Any] | None = None,
+    phase2b_discovery: Any = None,
 ) -> tuple[dict[str, Any], dict[str, list[Any]], list[DefectItem]]:
     """Runs automatic bidirectional Plan-vs-DB Load Schedule reconciliation and emits all 5 visual QA defect classes.
 
@@ -1212,10 +1253,11 @@ def reconcile_plan_vs_db_schedules(
     ]
 
     force_qa = bool((mapping or {}).get("electrical_qa_audit", False))
+    phase2b_active = bool(phase2b_discovery is not None and getattr(phase2b_discovery, "active", False))
     has_unextracted_db = bool(suspected_unextracted_scheds or suspected_unextracted_refs)
-    if not raw_scheds and not has_unextracted_db and not (has_elec_disp and force_qa):
+    if not raw_scheds and not has_unextracted_db and not phase2b_active and not (has_elec_disp and force_qa):
         return {"active": False, "summary": {}, "flags": [], "proof_images": [], "pre_delivery_validation": {"active": False}}, {}, []
-    if not has_elec_disp and not force_qa:
+    if not has_elec_disp and not force_qa and not phase2b_active:
         return {"active": False, "summary": {}, "flags": [], "proof_images": [], "pre_delivery_validation": {"active": False}}, {}, []
 
     # 1. Index DB circuits from referenced ELECTRICAL_DB schedules (or all ELECTRICAL_DB schedules if none explicitly referenced)
@@ -1662,6 +1704,186 @@ def reconcile_plan_vs_db_schedules(
                         ),
                     )
 
+    # --- PHASE 2B PLUG-IN: Traced Flattened-PDF Circuit Graph, Ambiguity Quarantine, Homeruns & Style Checks ---
+    p2b_fixture_counts_by_db_key: dict[tuple[str, str], tuple[int, list[Any], list[str]]] = {}
+    p2b_sc_permitted = 0
+    p2b_mixing_flags: list[tuple[str, str, str, str, list[float] | None, list[Any], str]] = []
+    if phase2b_active:
+        p2b_inst_by_id = {s.instance_id: s for s in getattr(phase2b_discovery, "symbol_instances", [])}
+        p2b_edge_by_id = {e.edge_id: e for e in getattr(phase2b_discovery, "wire_edges", [])}
+        p2b_traced = list(getattr(phase2b_discovery, "traced_circuits", []))
+        sheet_has_dashed_emerg = any(tc.wire_style == "DASHED" for tc in p2b_traced)
+
+        for tc in p2b_traced:
+            w_geoms = [p2b_edge_by_id[eid].to_linestring() for eid in tc.edge_ids if eid in p2b_edge_by_id]
+            f_geoms = [
+                Point(p2b_inst_by_id[fid].centroid_mm[0], p2b_inst_by_id[fid].centroid_mm[1])
+                for fid in tc.fixture_ids
+                if fid in p2b_inst_by_id
+            ]
+            pos_tc = (
+                list(tc.junction_pos_mm)
+                if tc.junction_pos_mm
+                else (list(tc.homerun_pos_mm) if tc.homerun_pos_mm else (_geom_centroid_raw(w_geoms[0]) if w_geoms else None))
+            )
+
+            # Ambiguous shared-trunk / crossing / boundary-straddling circuit -> AMBIGUOUS_CIRCUIT_ASSIGNMENT (0.00 m guessed!)
+            if tc.is_ambiguous:
+                _add_flag(
+                    code="AMBIGUOUS_CIRCUIT_ASSIGNMENT",
+                    severity="HIGH",
+                    panel_id=tc.panel_id,
+                    circuit_no=tc.circuit_no or tc.raw_tag,
+                    electrical_system="Uncategorized",
+                    layer_or_class=tc.circuit_id,
+                    position_raw=pos_tc,
+                    geoms=(w_geoms[:25] + f_geoms[:15]),
+                    extra_metrics={
+                        "conflicting_tags": list(tc.conflicting_tags),
+                        "wire_style": tc.wire_style,
+                        "added_estimated_route_m": 0.0,
+                    },
+                    message=tc.ambiguity_reason
+                    or f"AMBIGUOUS_CIRCUIT_ASSIGNMENT on traced circuit '{tc.circuit_id}' ({tc.raw_tag}); quarantined at 0.00 m guessed.",
+                )
+            elif tc.binding_status in ("UNLINKED", "ZONE_PROPOSED_UNCONFIRMED") or not tc.circuit_no:
+                ul_key = (_norm_ckt_token(tc.panel_id), _norm_ckt_token(tc.circuit_no), tc.circuit_id)
+                if ul_key not in reported_unlinked_db:
+                    reported_unlinked_db.add(ul_key)
+                    reason_u = (
+                        f"short circuit tag '{tc.raw_tag}' in {tc.zone_id} requires engineer zone-to-DB confirmation"
+                        if tc.binding_status == "ZONE_PROPOSED_UNCONFIRMED"
+                        else "traced wire subgraph has no bound circuit/DB tag"
+                    )
+                    _add_flag(
+                        code="UNLINKED_CIRCUIT_TO_DB",
+                        severity="HIGH",
+                        panel_id=tc.panel_id,
+                        circuit_no=tc.circuit_no or tc.raw_tag,
+                        electrical_system=tc.electrical_system_hint,
+                        layer_or_class=tc.circuit_id,
+                        position_raw=pos_tc,
+                        geoms=(w_geoms[:25] + f_geoms[:15]),
+                        message=f"Traced circuit '{tc.circuit_id}' ({tc.raw_tag or 'untagged'}) is unlinked to a parent DB ({reason_u}).",
+                    )
+            else:
+                pid_n = _norm_ckt_token(tc.panel_id)
+                cno_n = _norm_ckt_token(tc.circuit_no)
+                db_m = _lookup_db_circuit(pid_n, cno_n)
+                if db_m is not None:
+                    dkey_m = (db_m["norm_panel"], db_m["norm_circuit"])
+                    matched_db_keys.add(dkey_m)
+                    prev_cnt, prev_g, prev_ids = p2b_fixture_counts_by_db_key.get(dkey_m, (0, [], []))
+                    p2b_fixture_counts_by_db_key[dkey_m] = (
+                        prev_cnt + int(tc.fixture_count),
+                        prev_g + f_geoms,
+                        prev_ids + [tc.circuit_id],
+                    )
+                    # Check #6: wire style + fixture system consistency vs DB schedule (self-contained emergency on Normal permitted!)
+                    db_sys_m = str(db_m.get("electrical_system") or "Uncategorized")
+                    all_sc_on_norm = True
+                    for fid in tc.fixture_ids:
+                        sym_f = p2b_inst_by_id.get(fid)
+                        if sym_f is None:
+                            continue
+                        if sym_f.self_contained_emergency and db_sys_m == "Normal" and sym_f.electrical_system_hint != "CBS":
+                            p2b_sc_permitted += 1
+                            continue
+                        all_sc_on_norm = False
+                        if (
+                            sym_f.electrical_system_hint in VALID_ELECTRICAL_SYSTEMS
+                            and db_sys_m in VALID_ELECTRICAL_SYSTEMS
+                            and sym_f.electrical_system_hint != db_sys_m
+                        ):
+                            p2b_mixing_flags.append(
+                                (
+                                    db_m["norm_panel"],
+                                    db_m["norm_circuit"],
+                                    f"{sym_f.electrical_system_hint} on {db_sys_m}",
+                                    tc.circuit_id,
+                                    list(sym_f.centroid_mm),
+                                    [Point(sym_f.centroid_mm[0], sym_f.centroid_mm[1])] + w_geoms[:15],
+                                    f"SYSTEM_TYPE_MIXING: fixture '{sym_f.label}' ({sym_f.electrical_system_hint}) connected to '{db_sys_m}' circuit '{db_m.get('panel_id')}/{db_m.get('circuit_no')}'.",
+                                )
+                            )
+                    if db_sys_m == "Normal" and tc.wire_style == "DASHED" and not (tc.fixture_ids and all_sc_on_norm):
+                        p2b_mixing_flags.append(
+                            (
+                                db_m["norm_panel"],
+                                db_m["norm_circuit"],
+                                "Emergency (DASHED) on Normal",
+                                tc.circuit_id,
+                                pos_tc,
+                                w_geoms[:20],
+                                f"SYSTEM_TYPE_MIXING: dashed emergency wire style traced on Normal DB circuit '{db_m.get('panel_id')}/{db_m.get('circuit_no')}'.",
+                            )
+                        )
+                    elif db_sys_m == "Emergency" and tc.wire_style == "SOLID" and sheet_has_dashed_emerg:
+                        p2b_mixing_flags.append(
+                            (
+                                db_m["norm_panel"],
+                                db_m["norm_circuit"],
+                                "Normal (SOLID) on Emergency",
+                                tc.circuit_id,
+                                pos_tc,
+                                w_geoms[:20],
+                                f"SYSTEM_TYPE_MIXING: solid normal wire style traced on Emergency DB circuit '{db_m.get('panel_id')}/{db_m.get('circuit_no')}'.",
+                            )
+                        )
+                elif db_circuits_active:
+                    ukey = (pid_n, cno_n)
+                    if ukey not in reported_unmatched:
+                        reported_unmatched.add(ukey)
+                        _add_flag(
+                            code="UNMATCHED_PLAN_CIRCUIT",
+                            severity="HIGH",
+                            panel_id=tc.panel_id,
+                            circuit_no=tc.circuit_no,
+                            electrical_system=tc.electrical_system_hint,
+                            layer_or_class=tc.circuit_id,
+                            position_raw=pos_tc,
+                            geoms=(w_geoms[:25] + f_geoms[:15]),
+                            message=f"Traced plan circuit '{tc.panel_id}/{tc.circuit_no}' ({tc.circuit_id}) does not match any active circuit in the DB load schedule.",
+                        )
+
+            # Check #4: Terminal schematic homerun arrows (LOCKED: HOMERUN_NOT_DRAWN, 0.00 m added, NO ESTIMATED_ROUTE!)
+            if tc.has_homerun_arrow and not tc.is_ambiguous:
+                hr_anchor = list(tc.homerun_pos_mm) if tc.homerun_pos_mm else pos_tc
+                _add_flag(
+                    code="INCOMPLETE_OR_ESTIMATED_ROUTE",
+                    sub_code="HOMERUN_NOT_DRAWN",
+                    severity="HIGH",
+                    panel_id=tc.panel_id,
+                    circuit_no=tc.circuit_no or tc.raw_tag,
+                    electrical_system=tc.electrical_system_hint,
+                    layer_or_class=tc.circuit_id,
+                    position_raw=hr_anchor,
+                    geoms=([Point(hr_anchor[0], hr_anchor[1])] if hr_anchor else []) + w_geoms[:12],
+                    extra_metrics={"homerun_policy": "STRICT_FLAG_ONLY", "added_estimated_route_m": 0.0},
+                    message=(
+                        f"HOMERUN_NOT_DRAWN on traced circuit '{(tc.panel_id + '/' if tc.panel_id else '') + (tc.circuit_no or tc.circuit_id)}': "
+                        "terminal schematic homerun arrow detected; 0.00 m added (drawn inter-fixture runs only)."
+                    ),
+                )
+            if tc.has_conduit_up_stub and not tc.is_ambiguous:
+                cu_anchor = list(tc.conduit_up_pos_mm) if tc.conduit_up_pos_mm else pos_tc
+                _add_flag(
+                    code="INCOMPLETE_OR_ESTIMATED_ROUTE",
+                    sub_code="CONDUIT_UP_STUB",
+                    severity="MEDIUM",
+                    panel_id=tc.panel_id,
+                    circuit_no=tc.circuit_no or tc.raw_tag,
+                    electrical_system=tc.electrical_system_hint,
+                    layer_or_class=tc.circuit_id,
+                    position_raw=cu_anchor,
+                    geoms=([Point(cu_anchor[0], cu_anchor[1])] if cu_anchor else []) + w_geoms[:10],
+                    extra_metrics={"homerun_policy": "STRICT_FLAG_ONLY", "added_estimated_route_m": 0.0},
+                    message=(
+                        f"CONDUIT_UP_STUB on traced circuit '{(tc.panel_id + '/' if tc.panel_id else '') + (tc.circuit_no or tc.circuit_id)}': "
+                        "cross-floor continuation stub not drawn; 0.00 m added."
+                    ),
+                )
+
     # --- CHECK 2: MISSING_PLAN_CIRCUIT (active non-SPARE DB circuits absent from plan) ---
     missing_idx = 0
     for rec in db_circuits_active:
@@ -1712,6 +1934,32 @@ def reconcile_plan_vs_db_schedules(
             if not cand_layers and is_unique_ckt:
                 cand_layers = list(dict.fromkeys(drop_layers_by_circuit.get(("", rec["norm_circuit"]), [])))
         if not cand_layers:
+            if dkey in p2b_fixture_counts_by_db_key:
+                plan_cnt, counted_geoms, tc_ids = p2b_fixture_counts_by_db_key[dkey]
+                if plan_cnt != int(sched_pts):
+                    b_all = [g.bounds for g in counted_geoms]
+                    bbox_r = [min(b[0] for b in b_all), min(b[1] for b in b_all), max(b[2] for b in b_all), max(b[3] for b in b_all)] if b_all else None
+                    pos = [(bbox_r[0] + bbox_r[2]) * 0.5, (bbox_r[1] + bbox_r[3]) * 0.5] if bbox_r else None
+                    delta = plan_cnt - int(sched_pts)
+                    _add_flag(
+                        code="CIRCUIT_POINT_COUNT_MISMATCH",
+                        severity="HIGH",
+                        panel_id=str(rec.get("panel_id") or ""),
+                        circuit_no=str(rec.get("circuit_no") or ""),
+                        electrical_system=str(rec.get("electrical_system") or ""),
+                        layer_or_class=",".join(tc_ids),
+                        schedule_id=str(rec.get("schedule_id") or ""),
+                        plan_count=plan_cnt,
+                        schedule_count=int(sched_pts),
+                        position_raw=pos,
+                        bbox_raw=bbox_r,
+                        geoms=counted_geoms[:40],
+                        extra_metrics={"delta": delta},
+                        message=(
+                            f"Traced circuit '{rec.get('panel_id')}/{rec.get('circuit_no')}' has {plan_cnt} discrete point(s) on plan "
+                            f"vs {sched_pts} point(s) in DB schedule '{rec.get('schedule_id')}' (delta {delta:+d})."
+                        ),
+                    )
             continue
 
         counted_geoms: list[Any] = []
@@ -1818,6 +2066,34 @@ def reconcile_plan_vs_db_schedules(
                         f"more than {orphan_dist_m:.2f} m away from any drawn circuit path."
                     ),
                 )
+
+    # 4C. Phase 2B discovered flattened-PDF luminaire instances with zero connected circuit edges (Check #1!)
+    if phase2b_active and getattr(phase2b_discovery, "unassigned_symbol_ids", None):
+        p2b_inst_by_id = {s.instance_id: s for s in getattr(phase2b_discovery, "symbol_instances", [])}
+        unass_by_cluster: dict[str, list[Any]] = defaultdict(list)
+        for uid in phase2b_discovery.unassigned_symbol_ids:
+            sym_u = p2b_inst_by_id.get(uid)
+            if sym_u is not None:
+                unass_by_cluster[sym_u.cluster_id].append(sym_u)
+        for cid_u, sym_list in sorted(unass_by_cluster.items()):
+            pts_u = [Point(s.centroid_mm[0], s.centroid_mm[1]) for s in sym_list]
+            xs_u = [s.centroid_mm[0] for s in sym_list]
+            ys_u = [s.centroid_mm[1] for s in sym_list]
+            bbox_u = [min(xs_u), min(ys_u), max(xs_u), max(ys_u)]
+            pos_u = [0.5 * (bbox_u[0] + bbox_u[2]), 0.5 * (bbox_u[1] + bbox_u[3])]
+            _add_flag(
+                code="UNASSIGNED_SYMBOL",
+                severity="MEDIUM",
+                layer_or_class=cid_u,
+                plan_count=len(sym_list),
+                position_raw=pos_u,
+                bbox_raw=bbox_u,
+                geoms=pts_u[:40],
+                message=(
+                    f"Found {len(sym_list)} unassigned discovered electrical symbol(s) in cluster '{cid_u}' "
+                    f"({sym_list[0].label}) with no connected drawn circuit."
+                ),
+            )
 
     # --- CHECK 5: INCOMPLETE_OR_ESTIMATED_ROUTE (HOMERUN_NOT_DRAWN & BROKEN_DRAWN_ROUTE; STRICT FLAG ONLY, 0.00 m ADDED) ---
     db_conn_tol_m = float((mapping or {}).get("db_connection_tolerance_m", 2.5) or 2.5)
@@ -1966,8 +2242,23 @@ def reconcile_plan_vs_db_schedules(
                     )
 
     # --- CHECK 6: SYSTEM_TYPE_MIXING (Normal / Emergency / CBS cross-contamination; self-contained emergency on Normal permitted) ---
-    self_contained_permitted_count = 0
+    self_contained_permitted_count = p2b_sc_permitted
     reported_mixing: set[tuple[str, str, str]] = set()
+    for mp_id, mc_no, m_sys, m_lyr, m_pos, m_geoms, m_msg in p2b_mixing_flags:
+        mkey = (mp_id, mc_no, m_lyr)
+        if mkey not in reported_mixing:
+            reported_mixing.add(mkey)
+            _add_flag(
+                code="SYSTEM_TYPE_MIXING",
+                severity="HIGH",
+                panel_id=mp_id,
+                circuit_no=mc_no,
+                electrical_system=m_sys,
+                layer_or_class=m_lyr,
+                position_raw=m_pos,
+                geoms=m_geoms,
+                message=m_msg,
+            )
     flagged_conflict_ckts: set[tuple[str, str]] = set()
     checked_fl_keys: set[tuple[str, str, str]] = set()
 
@@ -2104,7 +2395,12 @@ def reconcile_plan_vs_db_schedules(
         r_src = str(rec.get("system_source") or "")
         if r_src == "CONFLICT":
             rec_desc = str(rec.get("description") or "")
-            if is_self_contained_emergency_fixture(description=rec_desc) and not _CBS_MARKER_RE.search(rec_desc) and not _EMERGENCY_MARKER_RE.search(p_tok):
+            if (
+                is_self_contained_emergency_fixture(description=rec_desc)
+                and not _CBS_MARKER_RE.search(rec_desc)
+                and not _CBS_MARKER_RE.search(p_tok)
+                and not _EMERGENCY_MARKER_RE.search(p_tok)
+            ):
                 self_contained_permitted_count += 1
                 continue
             if (p_tok, c_tok) not in flagged_conflict_ckts:
@@ -2207,6 +2503,7 @@ def reconcile_plan_vs_db_schedules(
     by_code: dict[str, int] = {
         "UNMATCHED_PLAN_CIRCUIT": 0,
         "UNLINKED_CIRCUIT_TO_DB": 0,
+        "AMBIGUOUS_CIRCUIT_ASSIGNMENT": 0,
         "MISSING_PLAN_CIRCUIT": 0,
         "CIRCUIT_POINT_COUNT_MISMATCH": 0,
         "UNASSIGNED_SYMBOL": 0,
@@ -2223,8 +2520,29 @@ def reconcile_plan_vs_db_schedules(
         elif fl["sub_code"] == "BROKEN_DRAWN_ROUTE":
             broken_cnt += 1
 
-    # Unified 6-Check Pre-Delivery Electrical Validation Gate (SIG-OQ-003, Soft Gate Option A)
+    # Unified 6-Check Pre-Delivery Electrical Validation Gate (SIG-OQ-003, Soft Gate Option A; Phase 2B enhanced)
     unex_cnt = by_code["DB_SCHEDULE_UNEXTRACTED"]
+    amb_cnt = by_code["AMBIGUOUS_CIRCUIT_ASSIGNMENT"]
+    chk1_note_en = (
+        "Validates per-instance flattened-PDF discovered symbols and mapped fixture layers against traced circuits (Phase 2B)."
+        if phase2b_active
+        else "Validates mapped/tagged fixture layers, blocks, and orphan distance (Phase 2A scope)."
+    )
+    chk1_note_ar = (
+        "يراجع كل رمز كهربائي مكتشف على مخطط PDF المسطّح والطبقات المربوطة مقابل الدوائر المتتبَّعة (المرحلة 2B)."
+        if phase2b_active
+        else "يراجع الطبقات والبلوكات المربوطة صراحةً ومسافة الرموز المعزولة (نطاق المرحلة 2A)."
+    )
+    chk4_note_en = (
+        "Validates traced inter-fixture solid and stitched-dashed paths, terminal homerun arrows, and CONDUIT UP stubs (0.00 m added; Phase 2B)."
+        if phase2b_active
+        else "Validates drawn circuit paths reach DB anchors without breaks (0.00 m added on flags; Phase 2A scope)."
+    )
+    chk4_note_ar = (
+        "يفحص المسارات المتتبَّعة بين الكشافات (المتصلة والمتقطعة) وأسهم الهوم ران ووصلات CONDUIT UP (0.00 م مضافة، المرحلة 2B)."
+        if phase2b_active
+        else "يتحقق من وصول المسارات المرسومة للوحة التوزيع دون انقطاع (0.00 م مضافة للتنبيهات، نطاق المرحلة 2A)."
+    )
     check_specs = [
         (
             1,
@@ -2233,18 +2551,18 @@ def reconcile_plan_vs_db_schedules(
             "ربط كل كشاف وجهاز بدائرة",
             ("UNASSIGNED_SYMBOL",),
             by_code["UNASSIGNED_SYMBOL"],
-            "Validates mapped/tagged fixture layers, blocks, and orphan distance (Phase 2A scope).",
-            "يراجع الطبقات والبلوكات المربوطة صراحةً ومسافة الرموز المعزولة (نطاق المرحلة 2A).",
+            chk1_note_en,
+            chk1_note_ar,
         ),
         (
             2,
             "CHECK_2_CIRCUIT_DB_LINK",
             "Every circuit linked to a parent DB",
             "ربط كل دائرة بلوحة توزيع",
-            ("UNLINKED_CIRCUIT_TO_DB", "UNMATCHED_PLAN_CIRCUIT", "DB_SCHEDULE_UNEXTRACTED"),
-            by_code["UNLINKED_CIRCUIT_TO_DB"] + by_code["UNMATCHED_PLAN_CIRCUIT"] + unex_cnt,
-            "Verifies every plan circuit binds cleanly to a parsed DB panel and circuit way.",
-            "يتحقق من ربط كل دائرة على المخطط بلوحة توزيع ومسار دائرة مستخرج من الجدول.",
+            ("UNLINKED_CIRCUIT_TO_DB", "UNMATCHED_PLAN_CIRCUIT", "AMBIGUOUS_CIRCUIT_ASSIGNMENT", "DB_SCHEDULE_UNEXTRACTED"),
+            by_code["UNLINKED_CIRCUIT_TO_DB"] + by_code["UNMATCHED_PLAN_CIRCUIT"] + amb_cnt + unex_cnt,
+            "Verifies every plan circuit binds cleanly to a parsed DB panel and circuit way without shared-trunk ambiguity.",
+            "يتحقق من ربط كل دائرة على المخطط بلوحة توزيع ومسار دائرة مستخرج دون التباس مسار مشترك.",
         ),
         (
             3,
@@ -2263,8 +2581,8 @@ def reconcile_plan_vs_db_schedules(
             "اكتمال المسارات المرسومة (دون هوم ران ناقص أو انقطاع)",
             ("INCOMPLETE_OR_ESTIMATED_ROUTE",),
             by_code["INCOMPLETE_OR_ESTIMATED_ROUTE"],
-            "Validates drawn circuit paths reach DB anchors without breaks (0.00 m added on flags; Phase 2A scope).",
-            "يتحقق من وصول المسارات المرسومة للوحة التوزيع دون انقطاع (0.00 م مضافة للتنبيهات، نطاق المرحلة 2A).",
+            chk4_note_en,
+            chk4_note_ar,
         ),
         (
             5,
@@ -2312,9 +2630,15 @@ def reconcile_plan_vs_db_schedules(
         "passed_checks": passed_checks,
         "failed_checks": failed_checks,
         "total_checks": len(checks_list),
-        "granularity_scope": "PHASE_2A_MAPPED_AND_SCHEDULE_REFS",
+        "granularity_scope": (
+            "PHASE_2B_FLATTENED_SYMBOLS_AND_CIRCUIT_GRAPH" if phase2b_active else "PHASE_2A_MAPPED_AND_SCHEDULE_REFS"
+        ),
         "granularity_disclosure": (
-            "Checks #1 (fixture-to-circuit) and #4 (route completeness) validate explicitly mapped/tagged rules, "
+            "Phase 2B flattened-PDF rotation-invariant symbol discovery, type-tag fusion, exploded-dash stitching, "
+            "and drawn circuit graph tracing are active across all 6 checks. Undrawn schematic homeruns and shared-trunk "
+            "ambiguities stay quarantined at 0.00 m (Estimated = 0 rows locked)."
+            if phase2b_active
+            else "Checks #1 (fixture-to-circuit) and #4 (route completeness) validate explicitly mapped/tagged rules, "
             "layers, blocks, and DB schedule references (Phase 2A scope). Flattened-PDF per-instance symbol "
             "matching and single-layer circuit graph tracing arrive in Phase 2B."
         ),

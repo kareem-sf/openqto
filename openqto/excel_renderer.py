@@ -160,10 +160,12 @@ def _localize_qa_flag_label(code: str, sub_code: str, *, is_rtl: bool) -> str:
         return {
             "UNMATCHED_PLAN_CIRCUIT": "دائرة بالمخطط غير موجودة بجدول الأحمال",
             "UNLINKED_CIRCUIT_TO_DB": "دائرة غير مربوطة بلوحة توزيع",
+            "AMBIGUOUS_CIRCUIT_ASSIGNMENT": "التباس ربط دائرة أو مسار مشترك (0.00 م مخمنة)",
             "MISSING_PLAN_CIRCUIT": "دائرة بجدول الأحمال مفقودة من المخطط",
             "CIRCUIT_POINT_COUNT_MISMATCH": "اختلاف عدد النقاط بين المخطط وجدول الأحمال",
             "UNASSIGNED_SYMBOL": "رمز كهربائي غير مربوط بدائرة",
             "HOMERUN_NOT_DRAWN": "هوم ران غير مرسوم (0.00 م مضافة)",
+            "CONDUIT_UP_STUB": "توصيلة صاعدة غير مرسومة بين الأدوار (0.00 م مضافة)",
             "BROKEN_DRAWN_ROUTE": "انقطاع في المسار المرسوم",
             "INCOMPLETE_OR_ESTIMATED_ROUTE": "مسار غير مكتمل (0.00 م مضافة)",
             "SYSTEM_TYPE_MIXING": "خلط بين أنظمة العادي والطوارئ والبطارية المركزية",
@@ -172,10 +174,12 @@ def _localize_qa_flag_label(code: str, sub_code: str, *, is_rtl: bool) -> str:
     return {
         "UNMATCHED_PLAN_CIRCUIT": "Unmatched Plan Circuit",
         "UNLINKED_CIRCUIT_TO_DB": "Unlinked Circuit (No Parent DB)",
+        "AMBIGUOUS_CIRCUIT_ASSIGNMENT": "Ambiguous Circuit / Shared Trunk (0.00 m)",
         "MISSING_PLAN_CIRCUIT": "Missing Plan Circuit (In DB)",
         "CIRCUIT_POINT_COUNT_MISMATCH": "Circuit Point Count Mismatch",
         "UNASSIGNED_SYMBOL": "Unassigned Symbol",
         "HOMERUN_NOT_DRAWN": "Homerun Not Drawn (0.00 m added)",
+        "CONDUIT_UP_STUB": "Conduit Up Continuation Stub (0.00 m added)",
         "BROKEN_DRAWN_ROUTE": "Broken Drawn Route",
         "INCOMPLETE_OR_ESTIMATED_ROUTE": "Incomplete Route (0.00 m added)",
         "SYSTEM_TYPE_MIXING": "System Type Mixing (N/E/CBS)",
@@ -213,6 +217,8 @@ def _localize_qa_flag_detail(fl: dict[str, Any], *, is_rtl: bool) -> str:
         return f"رمز كهربائي غير مربوط بدائرة على الطبقة {lyr or ref_txt} (كمية مخمنة 0.00)."
     if eff == "UNLINKED_CIRCUIT_TO_DB":
         return f"الدائرة الكهربائية {ref_txt} غير مربوطة بلوحة توزيع أو رقم دائرة في جدول الأحمال."
+    if eff == "AMBIGUOUS_CIRCUIT_ASSIGNMENT":
+        return f"التباس ربط أو مسار مشترك على الدائرة {ref_txt}؛ محجورة للمراجعة الهندسية بكمية مخمنة 0.00 م."
     if eff == "UNMATCHED_PLAN_CIRCUIT":
         return f"الدائرة {ref_txt} على المخطط غير موجودة في جدول أحمال اللوحة."
     if eff == "MISSING_PLAN_CIRCUIT":
@@ -222,6 +228,8 @@ def _localize_qa_flag_detail(fl: dict[str, Any], *, is_rtl: bool) -> str:
         return f"الدائرة {ref_txt}: عدد النقاط على المخطط ({p_cnt}) يختلف عن جدول الأحمال ({s_cnt})."
     if eff == "HOMERUN_NOT_DRAWN":
         return f"الدائرة {ref_txt}: مسار الهوم ران إلى اللوحة غير مرسوم (0.00 م مضافة للكميات المقاسة)."
+    if eff == "CONDUIT_UP_STUB":
+        return f"الدائرة {ref_txt}: نهاية مسار صاعد بين الأدوار (CONDUIT UP) غير مرسومة (0.00 م مضافة)."
     if eff == "BROKEN_DRAWN_ROUTE":
         return f"الدائرة {ref_txt}: يوجد انقطاع في المسار المرسوم على اللوحة (0.00 م مضافة للكميات المقاسة)."
     if eff == "INCOMPLETE_OR_ESTIMATED_ROUTE":
@@ -376,6 +384,34 @@ def _format_audit_note_clean(qd: DefectItem, *, is_rtl: bool) -> str:
             return "تم حصر لوحة ممسوحة ضوئياً بعد تصحيح الميل والمعايرة على مقياس الرسم مع هامش دقة محدد."
         if code == "PDF_OUTLINED_TEXT_DETECTED":
             return "اللوحة تحتوي على نصوص محوّلة إلى خطوط متجهة وتمت قراءتها تلقائياً."
+        if code in (
+            "UNMATCHED_PLAN_CIRCUIT",
+            "UNLINKED_CIRCUIT_TO_DB",
+            "AMBIGUOUS_CIRCUIT_ASSIGNMENT",
+            "MISSING_PLAN_CIRCUIT",
+            "CIRCUIT_POINT_COUNT_MISMATCH",
+            "UNASSIGNED_SYMBOL",
+            "INCOMPLETE_OR_ESTIMATED_ROUTE",
+            "HOMERUN_NOT_DRAWN",
+            "CONDUIT_UP_STUB",
+            "BROKEN_DRAWN_ROUTE",
+            "SYSTEM_TYPE_MIXING",
+            "DB_SCHEDULE_UNEXTRACTED",
+        ):
+            m_dict = qd.metrics if isinstance(qd.metrics, dict) else {}
+            fl_proxy = {
+                "code": code,
+                "sub_code": str(m_dict.get("sub_code") or ""),
+                "panel_id": str(m_dict.get("panel_id") or ""),
+                "circuit_no": str(m_dict.get("circuit_no") or ""),
+                "layer_or_class": str(qd.layer_or_class or ""),
+                "schedule_id": str(m_dict.get("schedule_id") or ""),
+                "electrical_system": str(m_dict.get("electrical_system") or ""),
+                "plan_count": m_dict.get("plan_count"),
+                "schedule_count": m_dict.get("schedule_count"),
+                "message": msg,
+            }
+            return _localize_qa_flag_detail(fl_proxy, is_rtl=True)
     return msg
 
 
@@ -2649,15 +2685,25 @@ def _populate_pre_delivery_validation_worksheet(
         border=pal["header_border"],
     )
 
-    # Row 3: Honest Phase 2A Granularity & Drawn-Runs-Only Disclosure
+    # Row 3: Honest Granularity & Drawn-Runs-Only Disclosure (dynamically reflects Phase 2B vs Phase 2A scope)
     ws.merge_cells(f"A3:{last_col_let}3")
-    disc_txt = (
-        "نطاق التحقق: الفحصان #1 و#4 يراجعان القواعد والطبقات والرموز وجداول الأحمال المربوطة صراحةً (المرحلة 2A)، "
-        "وتُحفظ المسارات التخطيطية غير المرسومة (HOMERUN_NOT_DRAWN) بقيمة 0.00 م دون أي تخمين، مع السماح بكشافات الطوارئ ذات البطارية المدمجة على الدوائر العادية."
-        if is_rtl
-        else "Validation Scope: Checks #1 and #4 validate explicitly mapped/tagged rules, layers, blocks, and DB schedule references (Phase 2A scope). "
-        "Undrawn schematic homeruns stay at 0.00 m (Estimated = 0 rows locked); self-contained battery-pack emergency luminaires on Normal circuits are permitted."
-    )
+    is_phase2b_scope = str(pre_delivery_validation.get("granularity_scope") or "").startswith("PHASE_2B")
+    if is_phase2b_scope:
+        disc_txt = (
+            "نطاق التحقق (المرحلة 2B): اكتشاف الرموز المسطّحة المقاوم للدوران ودمج كود الكشاف وتتبع مسارات الدوائر المرسومة (المتصلة والمتقطعة). "
+            "تُحفظ المسارات التخطيطية غير المرسومة (HOMERUN_NOT_DRAWN) والالتباسات (AMBIGUOUS_CIRCUIT_ASSIGNMENT) بقيمة 0.00 م دون تخمين، مع السماح بكشافات الطوارئ المدمجة على الدوائر العادية."
+            if is_rtl
+            else "Validation Scope (Phase 2B): Flattened-PDF rotation-invariant symbol discovery, type-tag fusion, exploded-dash stitching, and drawn circuit graph tracing active. "
+            "Undrawn schematic homeruns and shared-trunk ambiguities stay at 0.00 m (Estimated = 0 rows locked); self-contained battery-pack emergency luminaires on Normal circuits are permitted."
+        )
+    else:
+        disc_txt = (
+            "نطاق التحقق: الفحصان #1 و#4 يراجعان القواعد والطبقات والرموز وجداول الأحمال المربوطة صراحةً (المرحلة 2A)، "
+            "وتُحفظ المسارات التخطيطية غير المرسومة (HOMERUN_NOT_DRAWN) بقيمة 0.00 م دون أي تخمين، مع السماح بكشافات الطوارئ ذات البطارية المدمجة على الدوائر العادية."
+            if is_rtl
+            else "Validation Scope: Checks #1 and #4 validate explicitly mapped/tagged rules, layers, blocks, and DB schedule references (Phase 2A scope). "
+            "Undrawn schematic homeruns stay at 0.00 m (Estimated = 0 rows locked); self-contained battery-pack emergency luminaires on Normal circuits are permitted."
+        )
     ws["A3"].value = disc_txt
     _style_merged_range(ws, f"A3:{last_col_let}3", font=pal["note_font"], fill=pal["no_fill"], alignment=reading_align)
 
@@ -2684,6 +2730,7 @@ def _populate_pre_delivery_validation_worksheet(
         2: [
             _localize_qa_flag_label("UNLINKED_CIRCUIT_TO_DB", "", is_rtl=is_rtl),
             _localize_qa_flag_label("UNMATCHED_PLAN_CIRCUIT", "", is_rtl=is_rtl),
+            _localize_qa_flag_label("AMBIGUOUS_CIRCUIT_ASSIGNMENT", "", is_rtl=is_rtl),
             _localize_qa_flag_label("DB_SCHEDULE_UNEXTRACTED", "", is_rtl=is_rtl),
         ],
         3: [
@@ -2692,6 +2739,7 @@ def _populate_pre_delivery_validation_worksheet(
         ],
         4: [
             _localize_qa_flag_label("INCOMPLETE_OR_ESTIMATED_ROUTE", "HOMERUN_NOT_DRAWN", is_rtl=is_rtl),
+            _localize_qa_flag_label("INCOMPLETE_OR_ESTIMATED_ROUTE", "CONDUIT_UP_STUB", is_rtl=is_rtl),
             _localize_qa_flag_label("INCOMPLETE_OR_ESTIMATED_ROUTE", "BROKEN_DRAWN_ROUTE", is_rtl=is_rtl),
             _localize_qa_flag_label("INCOMPLETE_OR_ESTIMATED_ROUTE", "", is_rtl=is_rtl),
         ],

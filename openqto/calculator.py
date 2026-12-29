@@ -24,6 +24,7 @@ from .electrical import (
     normalize_electrical_system_override,
     reconcile_plan_vs_db_schedules,
 )
+from .electrical_pdf import analyze_flattened_electrical_pdf
 from .geometry_ops import (
     ExtractedGeomItem,
     analyze_and_deduplicate_lines,
@@ -47,7 +48,12 @@ from .models import (
 )
 from .mom_rules import resolve_mom_rules
 from .pdf_scale import ANISOTROPIC_DRIFT_BLOCK_PCT, resolve_manual_calibration_anchors
-from .visualizer import render_dxf_quantity_proofs, render_electrical_qa_proofs, render_ifc_quantity_proofs
+from .visualizer import (
+    render_dxf_quantity_proofs,
+    render_electrical_qa_proofs,
+    render_flattened_electrical_proofs,
+    render_ifc_quantity_proofs,
+)
 
 
 def _tag_scope_provenance(
@@ -88,10 +94,12 @@ def _localized_unresolved_flag_label(eff_code: str, *, is_rtl: bool) -> str:
         return {
             "UNMATCHED_PLAN_CIRCUIT": "دائرة بالمخطط غير موجودة بجدول الأحمال",
             "UNLINKED_CIRCUIT_TO_DB": "دائرة غير مربوطة بلوحة توزيع",
+            "AMBIGUOUS_CIRCUIT_ASSIGNMENT": "تعارض ربط دائرة بمفترق مشترك (0.00 م)",
             "MISSING_PLAN_CIRCUIT": "دائرة بجدول الأحمال مفقودة من المخطط",
             "CIRCUIT_POINT_COUNT_MISMATCH": "اختلاف عدد النقاط بين المخطط وجدول الأحمال",
             "UNASSIGNED_SYMBOL": "رمز كهربائي غير مربوط بدائرة",
             "HOMERUN_NOT_DRAWN": "هوم ران غير مرسوم (0.00 م مضافة)",
+            "CONDUIT_UP_STUB": "ماسورة صاعدة للدور العلوي (0.00 م مضافة)",
             "BROKEN_DRAWN_ROUTE": "انقطاع في المسار المرسوم",
             "INCOMPLETE_OR_ESTIMATED_ROUTE": "مسار غير مكتمل (0.00 م مضافة)",
             "SYSTEM_TYPE_MIXING": "خلط بين أنظمة العادي والطوارئ والبطارية المركزية",
@@ -101,10 +109,12 @@ def _localized_unresolved_flag_label(eff_code: str, *, is_rtl: bool) -> str:
     return {
         "UNMATCHED_PLAN_CIRCUIT": "Unmatched Plan Circuit",
         "UNLINKED_CIRCUIT_TO_DB": "Unlinked Circuit (No Parent DB)",
+        "AMBIGUOUS_CIRCUIT_ASSIGNMENT": "Ambiguous Circuit Assignment (0.00 m)",
         "MISSING_PLAN_CIRCUIT": "Missing Plan Circuit (In DB)",
         "CIRCUIT_POINT_COUNT_MISMATCH": "Circuit Point Count Mismatch",
         "UNASSIGNED_SYMBOL": "Unassigned Symbol",
         "HOMERUN_NOT_DRAWN": "Homerun Not Drawn (0.00 m added)",
+        "CONDUIT_UP_STUB": "Conduit Up Stub (0.00 m added)",
         "BROKEN_DRAWN_ROUTE": "Broken Drawn Route",
         "INCOMPLETE_OR_ESTIMATED_ROUTE": "Incomplete Route (0.00 m added)",
         "SYSTEM_TYPE_MIXING": "System Type Mixing (N/E/CBS)",
@@ -175,7 +185,7 @@ def _append_unresolved_qa_rows(
     dec_src_txt = "بوابة التحقق قبل التسليم" if is_rtl_hint else "Pre-Delivery Validation Soft Gate"
 
     overview_png = str(qa_report.get("overview_proof_image") or "").strip()
-    route_codes = {"INCOMPLETE_OR_ESTIMATED_ROUTE", "UNPARSED_CONDUCTOR_SPEC"}
+    route_codes = {"INCOMPLETE_OR_ESTIMATED_ROUTE", "UNPARSED_CONDUCTOR_SPEC", "AMBIGUOUS_CIRCUIT_ASSIGNMENT"}
     for fl in qa_flags:
         fid = str(fl.get("flag_id") or f"QA_{row_seq:03d}")
         fcode = str(fl.get("code") or "UNRESOLVED_DEFECT")
@@ -792,8 +802,27 @@ def _validate_dispositions_block(
             )
             continue
 
-        # Phase 2A Verified PDF Vertical Device Drops hard gate: allow clean vector discrete point symbols,
-        # strictly block scanned rasters and shattered flattened multi-stroke symbols without silent guessing.
+        # Phase 2A / 2B Verified PDF Vertical Device Drops hard gate:
+        # - Scanned rasters remain permanently blocked.
+        # - Clean OCG discrete vector point symbols remain allowed.
+        # - Flattened PDF style clusters unlock ONLY via Phase 2B discovered symbol_cluster_id (with either
+        #   Legend-Anchored matching or visual proof gallery confirmation under STRICT_EITL), or closed/filled
+        #   discrete clusters confirmed under STRICT_EITL. Unconfirmed shattered open-stroke layers stay blocked.
+        p2b_insp_disc = (inspection_dict.get("intelligence") or {}).get("electrical_pdf_discovery") or {}
+        p2b_clusters_by_id = {
+            str(c.get("cluster_id") or ""): c
+            for c in (p2b_insp_disc.get("symbol_clusters") or [])
+            if isinstance(c, dict) and c.get("cluster_id")
+        }
+        if mode == "entity_count" and is_pdf_src and dcfg.get("symbol_cluster_id"):
+            req_cid = str(dcfg.get("symbol_cluster_id") or "").strip()
+            if req_cid not in p2b_clusters_by_id:
+                violations.append(
+                    f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: Layer '{lname}' references unknown flattened "
+                    f"symbol_cluster_id '{req_cid}'. Available clusters: {sorted(p2b_clusters_by_id.keys())}."
+                )
+                continue
+
         if mode == "electrical_device_drop" and is_pdf_src:
             lprof = layer_profiles.get(lname) or {}
             src_kind = str(lprof.get("source_kind") or "")
@@ -802,6 +831,7 @@ def _validate_dispositions_block(
             open_stroke_cnt = int(etypes.get("PDF_LINE", 0)) + int(etypes.get("PDF_PATH", 0))
             discrete_closed_cnt = int(etypes.get("PDF_POLY", 0)) + int(etypes.get("PDF_FILL", 0))
             sym_confirmed = bool(dcfg.get("pdf_symbol_count_confirmed", False))
+            req_cid = str(dcfg.get("symbol_cluster_id") or "").strip()
 
             if src_kind == "PDF_RASTER_CLASS" or conf_tier == "RASTER_CALIBRATED":
                 violations.append(
@@ -809,12 +839,32 @@ def _validate_dispositions_block(
                     "PDF 'electrical_device_drop' requires verified discrete vector point symbols."
                 )
                 continue
-            if src_kind == "PDF_STYLE_CLUSTER":
+            if req_cid:
+                cl_rec = p2b_clusters_by_id.get(req_cid)
+                if cl_rec is None:
+                    violations.append(
+                        f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: Layer '{lname}' references unknown flattened "
+                        f"symbol_cluster_id '{req_cid}'."
+                    )
+                    continue
+                is_legend_anchored = (
+                    str(p2b_insp_disc.get("discovery_mode") or "") == "LEGEND_ANCHORED"
+                    and bool(cl_rec.get("legend_description"))
+                )
+                if not is_legend_anchored and not (sym_confirmed and approval_mode == "STRICT_EITL"):
+                    violations.append(
+                        f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: Flattened PDF symbol cluster '{req_cid}' "
+                        f"({int(cl_rec.get('count', 0))} instances) requires either a --ref Legend "
+                        "matching this type code OR visual proof gallery confirmation (pdf_symbol_count_confirmed=true under approval.mode='STRICT_EITL')."
+                    )
+                    continue
+            elif src_kind == "PDF_STYLE_CLUSTER":
                 if open_stroke_cnt > 0 or discrete_closed_cnt == 0:
                     violations.append(
                         f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: Flattened PDF style cluster '{lname}' contains "
                         f"{open_stroke_cnt} open vector stroke(s) and cannot be safely counted as discrete point symbols "
-                        "without flattened symbol matching. Use a clean vector OCG symbol layer or CAD DWG/DXF plan."
+                        "without flattened symbol matching (specify symbol_cluster_id with Legend or visual gallery confirmation). "
+                        "Use a clean vector OCG symbol layer, Phase 2B symbol_cluster_id, or CAD DWG/DXF plan."
                     )
                     continue
                 if not (sym_confirmed and approval_mode == "STRICT_EITL"):
@@ -1241,6 +1291,10 @@ def validate_mapping_contract(
             for d in eff_disps.values()
             if isinstance(d, dict) and str(d.get("status", "")).upper() == "MAPPED"
         }
+        p2b_cfg = scope_cfg.get("flattened_pdf_electrical")
+        if p2b_cfg is None:
+            p2b_cfg = mapping.get("flattened_pdf_electrical")
+        p2b_enabled = isinstance(p2b_cfg, dict) and bool(p2b_cfg.get("enabled", False))
         has_scaled_geom = bool(
             mapped_geom_modes
             & {
@@ -1254,7 +1308,19 @@ def validate_mapping_contract(
                 "electrical_section_riser",
                 "electrical_circuit_wire",
             }
-        )
+        ) or (p2b_enabled and bool(p2b_cfg.get("auto_emit_traced_circuits", True)))
+
+        if p2b_enabled and isinstance(p2b_cfg, dict):
+            p2b_disc_meta = (inspection_dict.get("intelligence") or {}).get("electrical_pdf_discovery") or {}
+            p2b_mode = str(p2b_disc_meta.get("discovery_mode") or "VISUAL_GALLERY")
+            if bool(p2b_cfg.get("auto_emit_symbol_counts", True)) and p2b_mode != "LEGEND_ANCHORED":
+                has_gallery_ok = bool(p2b_cfg.get("gallery_confirmed", False)) or bool(p2b_cfg.get("confirmed_clusters"))
+                if not has_gallery_ok or (approval_mode != "STRICT_EITL" and not bool(p2b_cfg.get("gallery_confirmed", False))):
+                    violations.append(
+                        f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: flattened_pdf_electrical symbol discovery in "
+                        "Legend-Less VISUAL_GALLERY mode requires either attaching a --ref Legend OR confirming the "
+                        "numbered visual proof gallery (gallery_confirmed=true / confirmed_clusters under approval.mode='STRICT_EITL')."
+                    )
 
         # Smart-Balance Guard 1: >35% unpaired wall-segment contamination check (prevents 2x-3x over-counts on mixed layers)
         for lname, dcfg in eff_disps.items():
@@ -1302,6 +1368,19 @@ def validate_mapping_contract(
                 v for v in views if str(v.get("sheet_role") or "") in ("PLAN", "DETAIL_OR_NTS", "QUARANTINED_SCAN")
             ]
             selected_views = drawing_views if drawing_views else list(views)
+
+        if p2b_enabled:
+            raster_pages = [
+                int(v["page_index"])
+                for v in selected_views
+                if v.get("page_index") is not None
+                and str((pdf_cal_pages.get(int(v["page_index"])) or {}).get("page_mode") or "") == "SCANNED_RASTER"
+            ]
+            if raster_pages and len(raster_pages) == len(selected_views):
+                violations.append(
+                    f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: flattened_pdf_electrical requires vector PDF geometry "
+                    f"and is blocked on scanned raster page(s) {raster_pages}."
+                )
 
         # Smart-Balance Guard 2: Ambiguous sheet role vertical-extrusion lock (requires visual confirmation confirmed_view_type='PLAN')
         has_vertical_extrusion = bool(mapped_geom_modes & {"vertical_wall_area", "volume_extruded"})
@@ -1800,7 +1879,7 @@ def _calculate_dxf(
                     readers_by_src[sf] = PdfReader(sf)
                 except Exception:
                     continue
-            if int(prec.get("raw_path_op_count", 0)) > 120_000 and str(prec.get("page_mode", "")) == "TRUE_VECTOR":
+            if int(prec.get("raw_path_op_count", 0)) > 120_000 and str(prec.get("page_mode", "")) != "SCANNED_RASTER":
                 continue
             rgb = render_pdf_page_rgb(Path(sf), readers_by_src[sf], int(prec.get("local_page_index", 1)), dpi=140)
             if rgb is not None:
@@ -1915,7 +1994,17 @@ def _calculate_dxf(
         scope_unit_scale: float,
         scope_anchors: list[dict[str, Any]] | None = None,
         used_rule_ids: set[str] | None = None,
-    ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int, list[dict[str, Any]], dict[str, Any]]:
+        scope_p2b_cfg: dict[str, Any] | None = None,
+    ) -> tuple[
+        list[QTOGroupSummary],
+        list[QTOEntityRow],
+        list[DefectItem],
+        int,
+        list[dict[str, Any]],
+        dict[str, Any],
+        dict[str, Any],
+        list[str],
+    ]:
         collinear_tol_raw = max(1e-4, 0.001 / scope_unit_scale)
         # True geometric clipping on region_bbox / view_id crop_poly (prevents boundary-straddling elements from leaking!)
         filtered_items: list[ExtractedGeomItem] = []
@@ -2025,6 +2114,57 @@ def _calculate_dxf(
             return cand
 
         row_seq = row_seq_start
+
+        # Phase 2B Flattened-PDF Electrical Symbol Discovery & Drawn Circuit Graph Tracing
+        eff_p2b_cfg: dict[str, Any] = {}
+        if isinstance(mapping.get("flattened_pdf_electrical"), dict):
+            eff_p2b_cfg.update(mapping["flattened_pdf_electrical"])
+        if isinstance(scope_p2b_cfg, dict):
+            eff_p2b_cfg.update(scope_p2b_cfg)
+        p2b_enabled = bool(eff_p2b_cfg.get("enabled", False))
+        p2b_zone_bindings: dict[str, str] | None = None
+        raw_zb = eff_p2b_cfg.get("zone_db_bindings") or mapping.get("electrical_pdf_zone_bindings")
+        if isinstance(raw_zb, dict) and raw_zb:
+            p2b_zone_bindings = {str(k): str(v) for k, v in raw_zb.items() if k and v}
+        insp_p2b_raw = intel.get("electrical_pdf_discovery") if isinstance(intel.get("electrical_pdf_discovery"), dict) else {}
+        has_sym_cid_disp = any(
+            isinstance(d, dict) and str(d.get("status", "")).upper() == "MAPPED" and bool(d.get("symbol_cluster_id"))
+            for d in dispositions.values()
+        )
+        phase2b_disc: Any = None
+        if is_pdf and (p2b_enabled or has_sym_cid_disp or bool(insp_p2b_raw.get("active", False))):
+            scope_texts = (
+                [t for t in texts if crop_poly.intersects(Point(float(t.x), float(t.y)))]
+                if crop_poly is not None
+                else list(texts)
+            )
+            style_sigs = adapter.get_style_signatures() if hasattr(adapter, "get_style_signatures") else {}
+            insp_scheds = intel.get("schedules") or []
+            insp_leg_tpls = insp_p2b_raw.get("legend_templates") if isinstance(insp_p2b_raw.get("legend_templates"), dict) else None
+            cached_disc = adapter.get_electrical_pdf_discovery() if hasattr(adapter, "get_electrical_pdf_discovery") else None
+            if (
+                cached_disc is not None
+                and getattr(cached_disc, "active", False)
+                and crop_poly is None
+                and not p2b_zone_bindings
+                and not insp_leg_tpls
+                and not insp_scheds
+                and abs(float(getattr(cached_disc, "unit_scale_to_m", 0.0)) - scope_unit_scale) < 1e-9
+            ):
+                phase2b_disc = cached_disc
+            else:
+                phase2b_disc = analyze_flattened_electrical_pdf(
+                    items=filtered_items,
+                    texts=scope_texts,
+                    style_signatures=style_sigs,
+                    schedules=insp_scheds,
+                    legend_schedules=insp_scheds,
+                    legend_templates_override=insp_leg_tpls,
+                    unit_scale_to_m=scope_unit_scale,
+                    confirmed_zone_bindings=p2b_zone_bindings,
+                    force_active=p2b_enabled or has_sym_cid_disp,
+                )
+        explicitly_mapped_sym_clusters: set[str] = set()
 
         # Precompute Normal / Emergency / CBS electrical system assignments across this scope
         scope_layer_systems: dict[str, dict[str, str]] = {}
@@ -2174,41 +2314,90 @@ def _calculate_dxf(
 
             elif mode == "entity_count":
                 unit_str = "No."
-                count_targets = list(l_items) + list(l_brefs)
-                for it in count_targets:
-                    if it.geom is None or it.geom.is_empty:
-                        continue
-                    raw_b = list(it.geom.bounds)
-                    measured_geoms_by_group[group_key].append(it.geom)
-                    group_rows.append(
-                        QTOEntityRow(
-                            row_id=f"R{row_seq:04d}",
-                            group_key=group_key,
-                            group_title=group_title,
-                            code=code,
-                            discipline=discipline,
-                            location_storey=location,
-                            grid_ref=locate_on_grid(grid_sys, raw_b),
-                            room_ref=_find_room(it.geom),
-                            layer_or_class=lname,
-                            entity_handle_or_id=it.root_handle,
-                            entity_type=it.dxftype,
-                            measurement_mode=mode,
-                            count=1.0,
-                            length_m=0.0,
-                            width_or_thk_m=0.0,
-                            height_m=0.0,
-                            gross_qty=1.0,
-                            deduction_qty=0.0,
-                            net_qty=1.0,
-                            unit=unit_str,
-                            dimension_source=dim_source,
-                            decision_source=dec_source,
-                            bbox_m=_bbox_m(it.geom, scope_unit_scale),
-                            notes=f"Entity count ({it.dxftype})",
+                req_cid = str(cfg.get("symbol_cluster_id") or "").strip() if is_pdf else ""
+                if req_cid and phase2b_disc is not None and getattr(phase2b_disc, "active", False):
+                    explicitly_mapped_sym_clusters.add(req_cid)
+                    sym_insts = [s for s in phase2b_disc.symbol_instances if s.cluster_id == req_cid]
+                    if cfg.get("confirmed_symbol_count") is not None:
+                        exp_cnt = int(cfg["confirmed_symbol_count"])
+                        if len(sym_insts) != exp_cnt:
+                            raise EITLGateError(
+                                "E_PDF_SHATTERED_SYMBOL_BLOCKED",
+                                f"Flattened PDF symbol cluster '{req_cid}' counted {len(sym_insts)} instance(s), "
+                                f"which disagrees with confirmed_symbol_count={exp_cnt}.",
+                                [
+                                    f"E_PDF_SHATTERED_SYMBOL_BLOCKED: Cluster '{req_cid}' counted {len(sym_insts)} vs confirmed_symbol_count={exp_cnt}."
+                                ],
+                            )
+                    for inst in sym_insts:
+                        ib = list(inst.bbox_mm)
+                        ig = box(ib[0], ib[1], ib[2], ib[3]) if (ib[2] > ib[0] and ib[3] > ib[1]) else Point(inst.centroid_mm[0], inst.centroid_mm[1])
+                        measured_geoms_by_group[group_key].append(ig)
+                        group_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=group_key,
+                                group_title=group_title,
+                                code=code,
+                                discipline=discipline,
+                                location_storey=location,
+                                grid_ref=locate_on_grid(grid_sys, ib),
+                                room_ref=_find_room(ig),
+                                layer_or_class=lname,
+                                entity_handle_or_id=inst.instance_id,
+                                entity_type=f"PDF_SYMBOL:{req_cid}",
+                                measurement_mode=mode,
+                                count=1.0,
+                                length_m=0.0,
+                                width_or_thk_m=0.0,
+                                height_m=0.0,
+                                gross_qty=1.0,
+                                deduction_qty=0.0,
+                                net_qty=1.0,
+                                unit=unit_str,
+                                dimension_source=dim_source,
+                                decision_source=dec_source,
+                                bbox_m=[round(v * scope_unit_scale, 4) for v in ib],
+                                notes=f"Flattened PDF Symbol {inst.label} (rot {inst.rotation_deg:.0f} deg)",
+                            )
                         )
-                    )
-                    row_seq += 1
+                        row_seq += 1
+                else:
+                    count_targets = list(l_items) + list(l_brefs)
+                    for it in count_targets:
+                        if it.geom is None or it.geom.is_empty:
+                            continue
+                        raw_b = list(it.geom.bounds)
+                        measured_geoms_by_group[group_key].append(it.geom)
+                        group_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=group_key,
+                                group_title=group_title,
+                                code=code,
+                                discipline=discipline,
+                                location_storey=location,
+                                grid_ref=locate_on_grid(grid_sys, raw_b),
+                                room_ref=_find_room(it.geom),
+                                layer_or_class=lname,
+                                entity_handle_or_id=it.root_handle,
+                                entity_type=it.dxftype,
+                                measurement_mode=mode,
+                                count=1.0,
+                                length_m=0.0,
+                                width_or_thk_m=0.0,
+                                height_m=0.0,
+                                gross_qty=1.0,
+                                deduction_qty=0.0,
+                                net_qty=1.0,
+                                unit=unit_str,
+                                dimension_source=dim_source,
+                                decision_source=dec_source,
+                                bbox_m=_bbox_m(it.geom, scope_unit_scale),
+                                notes=f"Entity count ({it.dxftype})",
+                            )
+                        )
+                        row_seq += 1
 
             elif mode in ("raw_length", "paired_centerline_length", "vertical_wall_area"):
                 line_candidates = [x for x in l_items if x.geom_kind in ("curve_or_line", "open_poly", "closed_poly")]
@@ -2694,67 +2883,123 @@ def _calculate_dxf(
                     }
                 )
                 if is_pdf:
-                    # Phase 2A Verified PDF Vertical Device Drops anchored to discrete vector point symbols
-                    discrete_closed = [
-                        it
-                        for it in l_items
-                        if it.geom is not None and not it.geom.is_empty and it.geom_kind in ("closed_poly", "hatch")
-                    ]
-                    pdf_sym_items = (
-                        discrete_closed
-                        if discrete_closed
-                        else [it for it in l_items if it.geom is not None and not it.geom.is_empty]
-                    )
-                    if cfg.get("confirmed_symbol_count") is not None:
-                        exp_cnt = int(cfg["confirmed_symbol_count"])
-                        if len(pdf_sym_items) != exp_cnt:
-                            raise EITLGateError(
-                                "E_PDF_SHATTERED_SYMBOL_BLOCKED",
-                                f"PDF layer '{lname}' counted {len(pdf_sym_items)} discrete symbol(s), "
-                                f"which disagrees with confirmed_symbol_count={exp_cnt}.",
-                                [
-                                    f"E_PDF_SHATTERED_SYMBOL_BLOCKED: Layer '{lname}' counted {len(pdf_sym_items)} vs confirmed_symbol_count={exp_cnt}."
-                                ],
+                    req_cid = str(cfg.get("symbol_cluster_id") or "").strip()
+                    if req_cid and phase2b_disc is not None and getattr(phase2b_disc, "active", False):
+                        explicitly_mapped_sym_clusters.add(req_cid)
+                        sym_insts = [s for s in phase2b_disc.symbol_instances if s.cluster_id == req_cid]
+                        if cfg.get("confirmed_symbol_count") is not None:
+                            exp_cnt = int(cfg["confirmed_symbol_count"])
+                            if len(sym_insts) != exp_cnt:
+                                raise EITLGateError(
+                                    "E_PDF_SHATTERED_SYMBOL_BLOCKED",
+                                    f"Flattened PDF symbol cluster '{req_cid}' counted {len(sym_insts)} discrete symbol(s), "
+                                    f"which disagrees with confirmed_symbol_count={exp_cnt}.",
+                                    [
+                                        f"E_PDF_SHATTERED_SYMBOL_BLOCKED: Cluster '{req_cid}' counted {len(sym_insts)} vs confirmed_symbol_count={exp_cnt}."
+                                    ],
+                                )
+                        for inst in sym_insts:
+                            ib = list(inst.bbox_mm)
+                            ig = box(ib[0], ib[1], ib[2], ib[3]) if (ib[2] > ib[0] and ib[3] > ib[1]) else Point(inst.centroid_mm[0], inst.centroid_mm[1])
+                            measured_geoms_by_group[group_key].append(ig)
+                            group_rows.append(
+                                QTOEntityRow(
+                                    row_id=f"R{row_seq:04d}",
+                                    group_key=group_key,
+                                    group_title=group_title,
+                                    code=code,
+                                    discipline=discipline,
+                                    location_storey=location,
+                                    grid_ref=locate_on_grid(grid_sys, ib),
+                                    room_ref=_find_room(ig),
+                                    layer_or_class=lname,
+                                    entity_handle_or_id=inst.instance_id,
+                                    entity_type=f"PDF_SYMBOL:{req_cid}",
+                                    measurement_mode=mode,
+                                    count=1.0,
+                                    length_m=0.0,
+                                    width_or_thk_m=0.0,
+                                    height_m=drop_per_pt,
+                                    gross_qty=per_pt_total,
+                                    deduction_qty=0.0,
+                                    net_qty=per_pt_total,
+                                    unit=unit_str,
+                                    dimension_source=dim_source,
+                                    decision_source=dec_source,
+                                    bbox_m=[round(v * scope_unit_scale, 4) for v in ib],
+                                    notes=f"Routing {r_elev:.2f} m to Mounting {m_elev:.2f} m (Flattened PDF Symbol {req_cid})",
+                                    metadata={
+                                        "formula_kind": "device_drop",
+                                        "param_rule_id": rule_id,
+                                        "include_tail": inc_tail and tail_m > 0,
+                                        "tail_m": tail_m,
+                                        "symbol_cluster_id": req_cid,
+                                    },
+                                )
                             )
-                    for sym in pdf_sym_items:
-                        raw_b = list(sym.geom.bounds) if sym.geom else [0.0, 0.0, 0.0, 0.0]
-                        if sym.geom is not None:
-                            measured_geoms_by_group[group_key].append(sym.geom)
-                        group_rows.append(
-                            QTOEntityRow(
-                                row_id=f"R{row_seq:04d}",
-                                group_key=group_key,
-                                group_title=group_title,
-                                code=code,
-                                discipline=discipline,
-                                location_storey=location,
-                                grid_ref=locate_on_grid(grid_sys, raw_b),
-                                room_ref=_find_room(sym.geom),
-                                layer_or_class=lname,
-                                entity_handle_or_id=sym.root_handle,
-                                entity_type=f"PDF_SYMBOL:{sym.dxftype}",
-                                measurement_mode=mode,
-                                count=1.0,
-                                length_m=0.0,
-                                width_or_thk_m=0.0,
-                                height_m=drop_per_pt,
-                                gross_qty=per_pt_total,
-                                deduction_qty=0.0,
-                                net_qty=per_pt_total,
-                                unit=unit_str,
-                                dimension_source=dim_source,
-                                decision_source=dec_source,
-                                bbox_m=_bbox_m(sym.geom, scope_unit_scale),
-                                notes=f"Routing {r_elev:.2f} m to Mounting {m_elev:.2f} m (PDF Vector Symbol)",
-                                metadata={
-                                    "formula_kind": "device_drop",
-                                    "param_rule_id": rule_id,
-                                    "include_tail": inc_tail and tail_m > 0,
-                                    "tail_m": tail_m,
-                                },
-                            )
+                            row_seq += 1
+                    else:
+                        # Phase 2A Verified PDF Vertical Device Drops anchored to discrete vector point symbols
+                        discrete_closed = [
+                            it
+                            for it in l_items
+                            if it.geom is not None and not it.geom.is_empty and it.geom_kind in ("closed_poly", "hatch")
+                        ]
+                        pdf_sym_items = (
+                            discrete_closed
+                            if discrete_closed
+                            else [it for it in l_items if it.geom is not None and not it.geom.is_empty]
                         )
-                        row_seq += 1
+                        if cfg.get("confirmed_symbol_count") is not None:
+                            exp_cnt = int(cfg["confirmed_symbol_count"])
+                            if len(pdf_sym_items) != exp_cnt:
+                                raise EITLGateError(
+                                    "E_PDF_SHATTERED_SYMBOL_BLOCKED",
+                                    f"PDF layer '{lname}' counted {len(pdf_sym_items)} discrete symbol(s), "
+                                    f"which disagrees with confirmed_symbol_count={exp_cnt}.",
+                                    [
+                                        f"E_PDF_SHATTERED_SYMBOL_BLOCKED: Layer '{lname}' counted {len(pdf_sym_items)} vs confirmed_symbol_count={exp_cnt}."
+                                    ],
+                                )
+                        for sym in pdf_sym_items:
+                            raw_b = list(sym.geom.bounds) if sym.geom else [0.0, 0.0, 0.0, 0.0]
+                            if sym.geom is not None:
+                                measured_geoms_by_group[group_key].append(sym.geom)
+                            group_rows.append(
+                                QTOEntityRow(
+                                    row_id=f"R{row_seq:04d}",
+                                    group_key=group_key,
+                                    group_title=group_title,
+                                    code=code,
+                                    discipline=discipline,
+                                    location_storey=location,
+                                    grid_ref=locate_on_grid(grid_sys, raw_b),
+                                    room_ref=_find_room(sym.geom),
+                                    layer_or_class=lname,
+                                    entity_handle_or_id=sym.root_handle,
+                                    entity_type=f"PDF_SYMBOL:{sym.dxftype}",
+                                    measurement_mode=mode,
+                                    count=1.0,
+                                    length_m=0.0,
+                                    width_or_thk_m=0.0,
+                                    height_m=drop_per_pt,
+                                    gross_qty=per_pt_total,
+                                    deduction_qty=0.0,
+                                    net_qty=per_pt_total,
+                                    unit=unit_str,
+                                    dimension_source=dim_source,
+                                    decision_source=dec_source,
+                                    bbox_m=_bbox_m(sym.geom, scope_unit_scale),
+                                    notes=f"Routing {r_elev:.2f} m to Mounting {m_elev:.2f} m (PDF Vector Symbol)",
+                                    metadata={
+                                        "formula_kind": "device_drop",
+                                        "param_rule_id": rule_id,
+                                        "include_tail": inc_tail and tail_m > 0,
+                                        "tail_m": tail_m,
+                                    },
+                                )
+                            )
+                            row_seq += 1
                 else:
                     target_blocks = cfg.get("block_filter")
                     for br in l_brefs:
@@ -3593,12 +3838,477 @@ def _calculate_dxf(
                     )
                 )
 
+        # Phase 2B Flattened-PDF Auto-Emitted Symbol Counts & Drawn Inter-Fixture Circuit Runs
+        phase2b_sym_groups: list[QTOGroupSummary] = []
+        phase2b_ckt_groups: list[QTOGroupSummary] = []
+        if phase2b_disc is not None and getattr(phase2b_disc, "active", False) and p2b_enabled:
+            is_rtl_p2b = bool((mapping.get("sheet_spec") or {}).get("rtl", False))
+            p2b_disc_lbl = str(eff_p2b_cfg.get("discipline") or ("أعمال كهربائية" if is_rtl_p2b else "Electrical"))
+            p2b_loc_lbl = str(
+                eff_p2b_cfg.get("location")
+                or (location_default if location_default != "Main Level" else ("المستوى الرئيسي" if is_rtl_p2b else "Main Level"))
+            )
+            p2b_dec_src = (
+                "Legend-Anchored Flattened PDF Discovery"
+                if phase2b_disc.discovery_mode == "LEGEND_ANCHORED"
+                else ("مؤكد عبر معرض الرموز (EITL)" if is_rtl_p2b else "Confirmed Visual Symbol Gallery (EITL)")
+            )
+
+            # A. Confirmed Symbol Counts (Measured, No.)
+            if bool(eff_p2b_cfg.get("auto_emit_symbol_counts", True)):
+                conf_cl = eff_p2b_cfg.get("confirmed_clusters")
+                insts_by_cid: dict[str, list[Any]] = defaultdict(list)
+                for inst in phase2b_disc.symbol_instances:
+                    insts_by_cid[inst.cluster_id].append(inst)
+                for cl in phase2b_disc.symbol_clusters:
+                    if cl.is_panel or cl.cluster_id in explicitly_mapped_sym_clusters:
+                        continue
+                    cl_override: dict[str, Any] = {}
+                    if isinstance(conf_cl, dict):
+                        if cl.cluster_id not in conf_cl or conf_cl[cl.cluster_id] is False:
+                            continue
+                        if isinstance(conf_cl[cl.cluster_id], dict):
+                            cl_override = conf_cl[cl.cluster_id]
+                    elif isinstance(conf_cl, list) and cl.cluster_id not in conf_cl:
+                        continue
+                    cl_insts = insts_by_cid.get(cl.cluster_id, [])
+                    if not cl_insts:
+                        continue
+                    g_code = str(cl_override.get("code") or (f"26 51 {cl.type_code}" if cl.type_code else f"26 51 {cl.cluster_id}"))
+                    g_title = str(
+                        cl_override.get("title")
+                        or (
+                            f"كشاف {cl.type_code}" + (f" - {cl.legend_description}" if cl.legend_description else "")
+                            if (is_rtl_p2b and cl.type_code and not cl.is_switch)
+                            else cl.label
+                        )
+                    )
+                    g_sys = str(cl_override.get("electrical_system") or cl.electrical_system_hint or "Normal")
+                    if g_sys not in ("Normal", "Emergency", "CBS"):
+                        g_sys = "Normal"
+                    g_key = f"{group_prefix}_P2B_SYM_{cl.cluster_id}".strip("_")
+                    c_rows: list[QTOEntityRow] = []
+                    for inst in cl_insts:
+                        ib = list(inst.bbox_mm)
+                        ig = box(ib[0], ib[1], ib[2], ib[3]) if (ib[2] > ib[0] and ib[3] > ib[1]) else Point(inst.centroid_mm[0], inst.centroid_mm[1])
+                        c_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=g_key,
+                                group_title=g_title,
+                                code=g_code,
+                                discipline=p2b_disc_lbl,
+                                location_storey=p2b_loc_lbl,
+                                grid_ref=locate_on_grid(grid_sys, ib),
+                                room_ref=_find_room(ig),
+                                layer_or_class=f"PDF_CLUSTER:{cl.cluster_id}",
+                                entity_handle_or_id=inst.instance_id,
+                                entity_type=f"PDF_SYMBOL:{cl.type_code or cl.cluster_id}",
+                                measurement_mode="entity_count",
+                                count=1.0,
+                                length_m=0.0,
+                                width_or_thk_m=0.0,
+                                height_m=0.0,
+                                gross_qty=1.0,
+                                deduction_qty=0.0,
+                                net_qty=1.0,
+                                unit="No.",
+                                dimension_source=(
+                                    "تطابق رموز المخطط المسطح" if is_rtl_p2b else "Flattened PDF Symbol Discovery"
+                                ),
+                                decision_source=p2b_dec_src,
+                                bbox_m=[round(v * scope_unit_scale, 4) for v in ib],
+                                proof_image_rel="proof_symbol_gallery.png",
+                                notes=f"Cluster {cl.cluster_id} ({inst.bound_circuit_id or 'Unbound'})",
+                                metadata={"phase2b_cluster_id": cl.cluster_id},
+                            )
+                        )
+                        row_seq += 1
+                    ledger_rows.extend(c_rows)
+                    sym_grp = QTOGroupSummary(
+                        group_key=g_key,
+                        code=g_code,
+                        title=g_title,
+                        discipline=p2b_disc_lbl,
+                        location_storey=p2b_loc_lbl,
+                        layer_or_class=f"PDF_CLUSTER:{cl.cluster_id}",
+                        measurement_mode="entity_count",
+                        unit="No.",
+                        item_count=len(c_rows),
+                        gross_total=float(len(c_rows)),
+                        deduction_total=0.0,
+                        net_total=float(len(c_rows)),
+                        dimension_source=(
+                            "تطابق رموز المخطط المسطح" if is_rtl_p2b else "Flattened PDF Symbol Discovery"
+                        ),
+                        decision_source=p2b_dec_src,
+                        metadata={
+                            "phase2b_auto_group": True,
+                            "phase2b_kind": "symbol_cluster",
+                            "phase2b_cluster_id": cl.cluster_id,
+                            "electrical_system": g_sys,
+                            "electrical_category": "Fixtures / Devices",
+                            "self_contained_emergency": bool(cl_override.get("self_contained_emergency", cl.self_contained_emergency)),
+                        },
+                    )
+                    groups.append(sym_grp)
+                    phase2b_sym_groups.append(sym_grp)
+
+            # B. Traced Drawn Inter-Fixture Circuit Runs (Measured drawn run + Calculated DB-matched wire/CPC; 0.00 m for ambiguous/homeruns)
+            if bool(eff_p2b_cfg.get("auto_emit_traced_circuits", True)):
+                db_ckt_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+                db_ckt_by_cno: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                for sc in intel.get("schedules") or []:
+                    if not isinstance(sc, dict) or sc.get("schedule_type") != "ELECTRICAL_DB":
+                        continue
+                    sid = str(sc.get("schedule_id") or "")
+                    for ckt in sc.get("electrical_circuits") or []:
+                        if not isinstance(ckt, dict):
+                            continue
+                        if str(ckt.get("parse_status") or "").upper() == "SPARE":
+                            continue
+                        npid = re.sub(r"\s+", "", str(ckt.get("panel_id") or "")).upper()
+                        ncno = re.sub(r"\s+", "", str(ckt.get("circuit_no") or "")).upper()
+                        if not ncno:
+                            continue
+                        crec = {**ckt, "_schedule_id": sid}
+                        if npid:
+                            db_ckt_by_pair[(npid, ncno)] = crec
+                        db_ckt_by_cno[ncno].append(crec)
+
+                edge_by_id = {e.edge_id: e for e in phase2b_disc.wire_edges}
+                for tc in phase2b_disc.traced_circuits:
+                    # Strictly quarantine ambiguous shared-trunk/boundary circuits (0.00 m measured here; surfaced as Unresolved by Soft Gate)
+                    if tc.is_ambiguous or tc.drawn_length_m <= 1e-4:
+                        continue
+                    npid = re.sub(r"\s+", "", tc.panel_id or "").upper()
+                    ncno = re.sub(r"\s+", "", tc.circuit_no or "").upper()
+                    matched_db: dict[str, Any] | None = None
+                    if npid and ncno and (npid, ncno) in db_ckt_by_pair:
+                        matched_db = db_ckt_by_pair[(npid, ncno)]
+                    elif not npid and ncno and len(db_ckt_by_cno.get(ncno, [])) == 1:
+                        matched_db = db_ckt_by_cno[ncno][0]
+
+                    sys_lbl = str(
+                        (matched_db or {}).get("electrical_system")
+                        or tc.electrical_system_hint
+                        or ("Emergency" if tc.wire_style == "DASHED" else "Normal")
+                    )
+                    if sys_lbl not in ("Normal", "Emergency", "CBS"):
+                        sys_lbl = "Emergency" if tc.wire_style == "DASHED" else "Normal"
+
+                    ckt_ref_lbl = (
+                        f"{tc.panel_id}/{tc.circuit_no}"
+                        if (tc.panel_id and tc.circuit_no)
+                        else (tc.raw_tag or tc.circuit_id)
+                    )
+                    db_basis = str((matched_db or {}).get("conductor_basis") or "").strip().lower()
+                    db_status = str((matched_db or {}).get("parse_status") or "").upper()
+                    db_cores = int((matched_db or {}).get("core_count") or 0) if db_status == "PARSED" else 0
+                    db_spec = str((matched_db or {}).get("conductor_spec_raw") or "").strip()
+                    db_cpc_cores = int((matched_db or {}).get("cpc_core_count") or 0) if db_status == "PARSED" else 0
+                    db_cpc_spec = str((matched_db or {}).get("cpc_spec") or "").strip()
+                    db_sid = str((matched_db or {}).get("_schedule_id") or "")
+
+                    is_multicore = db_basis == "multicore_cable"
+                    run_cat = "Cable" if is_multicore else "Conduit"
+                    style_lbl = ("طوارئ متقطع" if is_rtl_p2b else "Emergency Dashed") if tc.wire_style == "DASHED" else ("عادي متصل" if is_rtl_p2b else "Normal Solid")
+                    run_title = (
+                        f"مسار دائرة {ckt_ref_lbl} ({style_lbl} - بين الكشافات فقط)"
+                        if is_rtl_p2b
+                        else f"Circuit {ckt_ref_lbl} - Drawn Inter-Fixture {run_cat} ({style_lbl})"
+                    )
+                    run_code = f"26 05 {tc.circuit_id}"
+                    run_gkey = f"{group_prefix}_P2B_{tc.circuit_id}_run".strip("_")
+
+                    tc_pts_x: list[float] = []
+                    tc_pts_y: list[float] = []
+                    for eid in tc.edge_ids:
+                        eo = edge_by_id.get(eid)
+                        if eo and eo.points_mm:
+                            for px, py in eo.points_mm:
+                                tc_pts_x.append(px)
+                                tc_pts_y.append(py)
+                    tc_raw_b = (
+                        [min(tc_pts_x), min(tc_pts_y), max(tc_pts_x), max(tc_pts_y)]
+                        if tc_pts_x
+                        else [0.0, 0.0, 0.0, 0.0]
+                    )
+                    hr_note = (
+                        "; هوم ران غير مرسوم (+0.00 م)"
+                        if (is_rtl_p2b and tc.has_homerun_arrow)
+                        else ("; HOMERUN_NOT_DRAWN (+0.00 m)" if tc.has_homerun_arrow else "")
+                    )
+                    run_row = QTOEntityRow(
+                        row_id=f"R{row_seq:04d}",
+                        group_key=run_gkey,
+                        group_title=run_title,
+                        code=run_code,
+                        discipline=p2b_disc_lbl,
+                        location_storey=p2b_loc_lbl,
+                        grid_ref=locate_on_grid(grid_sys, tc_raw_b),
+                        room_ref="",
+                        layer_or_class=f"PDF_CIRCUIT:{tc.wire_style}",
+                        entity_handle_or_id=tc.circuit_id,
+                        entity_type=f"TRACED_CIRCUIT_{tc.wire_style}",
+                        measurement_mode="electrical_circuit_wire",
+                        count=float(tc.fixture_count),
+                        length_m=tc.drawn_length_m,
+                        width_or_thk_m=0.0,
+                        height_m=0.0,
+                        gross_qty=tc.drawn_length_m,
+                        deduction_qty=0.0,
+                        net_qty=tc.drawn_length_m,
+                        unit="m",
+                        dimension_source=(
+                            "تتبع المسارات المرسومة بين الكشافات فقط"
+                            if is_rtl_p2b
+                            else "Drawn Inter-Fixture Runs Only (Phase 2B)"
+                        ),
+                        decision_source=p2b_dec_src,
+                        bbox_m=[round(v * scope_unit_scale, 4) for v in tc_raw_b],
+                        proof_image_rel="proof_traced_circuits_overview.png",
+                        notes=f"{tc.fixture_count} fixtures, {len(tc.edge_ids)} segments, binding={tc.binding_status}{hr_note}",
+                        metadata={
+                            "phase2b_circuit_id": tc.circuit_id,
+                            "electrical_category": run_cat,
+                            "electrical_system": sys_lbl,
+                        },
+                    )
+                    row_seq += 1
+                    ledger_rows.append(run_row)
+                    run_grp = QTOGroupSummary(
+                        group_key=run_gkey,
+                        code=run_code,
+                        title=run_title,
+                        discipline=p2b_disc_lbl,
+                        location_storey=p2b_loc_lbl,
+                        layer_or_class=f"PDF_CIRCUIT:{tc.wire_style}",
+                        measurement_mode="electrical_circuit_wire",
+                        unit="m",
+                        item_count=1,
+                        gross_total=tc.drawn_length_m,
+                        deduction_total=0.0,
+                        net_total=tc.drawn_length_m,
+                        dimension_source=run_row.dimension_source,
+                        decision_source=p2b_dec_src,
+                        metadata={
+                            "phase2b_auto_group": True,
+                            "phase2b_kind": "traced_circuit",
+                            "phase2b_circuit_id": tc.circuit_id,
+                            "electrical_system": sys_lbl,
+                            "electrical_category": run_cat,
+                            "conductor_basis": db_basis or ("multicore_cable" if is_multicore else "single_core_wire"),
+                            "core_multiplier": 1,
+                            "horiz_row_count": 1,
+                            "schedule_ref": db_sid,
+                            "panel_id": tc.panel_id,
+                            "circuit_no": tc.circuit_no,
+                            "sort_order": 0,
+                        },
+                    )
+                    groups.append(run_grp)
+                    phase2b_ckt_groups.append(run_grp)
+
+                    # Expand single-core wire & separate CPC deterministically ONLY when matched to a parsed DB circuit
+                    if db_basis == "single_core_wire" and db_cores >= 1:
+                        w_rule_id = _alloc_rule_id(f"P2B_{tc.circuit_id}")
+                        electrical_params.append(
+                            {
+                                "rule_id": w_rule_id,
+                                "kind": "conductor_multiplier",
+                                "label": f"{ckt_ref_lbl} ({db_spec or f'{db_cores}x1C'})",
+                                "layer": f"PDF_CIRCUIT:{tc.wire_style}",
+                                "group_key": run_gkey,
+                                "conductor_basis": "single_core_wire",
+                                "core_multiplier": db_cores,
+                                "include_termination_tail": False,
+                                "termination_tail_m": 0.0,
+                                "evidence_basis": f"SCHEDULE:{db_sid}:{ckt_ref_lbl}",
+                            }
+                        )
+                        w_gkey = f"{group_prefix}_P2B_{tc.circuit_id}_wire".strip("_")
+                        w_title = (
+                            f"أسلاك دائرة {ckt_ref_lbl} ({db_spec or f'{db_cores}x1C'})"
+                            if is_rtl_p2b
+                            else f"Circuit {ckt_ref_lbl} - Single-Core Wire ({db_spec or f'{db_cores}x1C'})"
+                        )
+                        w_total = round(tc.drawn_length_m * db_cores, 4)
+                        w_row = QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=w_gkey,
+                            group_title=w_title,
+                            code=run_code,
+                            discipline=p2b_disc_lbl,
+                            location_storey=p2b_loc_lbl,
+                            grid_ref=run_row.grid_ref,
+                            room_ref="",
+                            layer_or_class=f"PDF_CIRCUIT:{tc.wire_style}",
+                            entity_handle_or_id=f"WIRE:{tc.circuit_id}",
+                            entity_type="SINGLE_CORE_WIRE_EXPANSION",
+                            measurement_mode="electrical_circuit_wire",
+                            count=float(db_cores),
+                            length_m=tc.drawn_length_m,
+                            width_or_thk_m=0.0,
+                            height_m=0.0,
+                            gross_qty=w_total,
+                            deduction_qty=0.0,
+                            net_qty=w_total,
+                            unit="m",
+                            dimension_source=f"DB Schedule {db_sid} ({db_spec or f'{db_cores}x1C'})",
+                            decision_source=p2b_dec_src,
+                            bbox_m=run_row.bbox_m,
+                            proof_image_rel="proof_traced_circuits_overview.png",
+                            notes=f"Drawn {tc.drawn_length_m:.2f} m x {db_cores} cores (inter-fixture only)",
+                            metadata={
+                                "formula_kind": "wire_core_expansion",
+                                "param_rule_id": w_rule_id,
+                                "horiz_group_key": run_gkey,
+                                "horiz_row_count": 1,
+                                "vert_group_keys": [],
+                                "core_multiplier": db_cores,
+                                "include_tail": False,
+                                "electrical_category": "Wire",
+                                "electrical_system": sys_lbl,
+                            },
+                        )
+                        row_seq += 1
+                        ledger_rows.append(w_row)
+                        w_grp = QTOGroupSummary(
+                            group_key=w_gkey,
+                            code=run_code,
+                            title=w_title,
+                            discipline=p2b_disc_lbl,
+                            location_storey=p2b_loc_lbl,
+                            layer_or_class=f"PDF_CIRCUIT:{tc.wire_style}",
+                            measurement_mode="electrical_circuit_wire",
+                            unit="m",
+                            item_count=1,
+                            gross_total=w_total,
+                            deduction_total=0.0,
+                            net_total=w_total,
+                            dimension_source=w_row.dimension_source,
+                            decision_source=p2b_dec_src,
+                            metadata={
+                                "phase2b_auto_group": True,
+                                "phase2b_kind": "traced_circuit",
+                                "phase2b_circuit_id": tc.circuit_id,
+                                "electrical_system": sys_lbl,
+                                "electrical_category": "Wire",
+                                "conductor_basis": "single_core_wire",
+                                "core_multiplier": db_cores,
+                                "schedule_ref": db_sid,
+                                "panel_id": tc.panel_id,
+                                "circuit_no": tc.circuit_no,
+                                "sort_order": 1,
+                            },
+                        )
+                        groups.append(w_grp)
+                        phase2b_ckt_groups.append(w_grp)
+
+                    if db_cpc_cores > 0:
+                        cpc_rule_id = _alloc_rule_id(f"P2B_{tc.circuit_id}_CPC")
+                        electrical_params.append(
+                            {
+                                "rule_id": cpc_rule_id,
+                                "kind": "conductor_multiplier",
+                                "label": f"{ckt_ref_lbl} CPC ({db_cpc_spec or f'{db_cpc_cores}x'})",
+                                "layer": f"PDF_CIRCUIT:{tc.wire_style}",
+                                "group_key": f"{group_prefix}_P2B_{tc.circuit_id}_cpc".strip("_"),
+                                "conductor_basis": "cpc_earth",
+                                "core_multiplier": db_cpc_cores,
+                                "include_termination_tail": False,
+                                "termination_tail_m": 0.0,
+                                "evidence_basis": f"SCHEDULE:{db_sid}:{ckt_ref_lbl}",
+                            }
+                        )
+                        cpc_gkey = f"{group_prefix}_P2B_{tc.circuit_id}_cpc".strip("_")
+                        cpc_title = (
+                            f"سلك تأريض دائرة {ckt_ref_lbl} ({db_cpc_spec or f'{db_cpc_cores}x'})"
+                            if is_rtl_p2b
+                            else f"Circuit {ckt_ref_lbl} - CPC Earth ({db_cpc_spec or f'{db_cpc_cores}x'})"
+                        )
+                        cpc_total = round(tc.drawn_length_m * db_cpc_cores, 4)
+                        cpc_row = QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=cpc_gkey,
+                            group_title=cpc_title,
+                            code=run_code,
+                            discipline=p2b_disc_lbl,
+                            location_storey=p2b_loc_lbl,
+                            grid_ref=run_row.grid_ref,
+                            room_ref="",
+                            layer_or_class=f"PDF_CIRCUIT:{tc.wire_style}",
+                            entity_handle_or_id=f"CPC:{tc.circuit_id}",
+                            entity_type="CPC_EARTH_CONDUCTOR",
+                            measurement_mode="electrical_circuit_wire",
+                            count=float(db_cpc_cores),
+                            length_m=tc.drawn_length_m,
+                            width_or_thk_m=0.0,
+                            height_m=0.0,
+                            gross_qty=cpc_total,
+                            deduction_qty=0.0,
+                            net_qty=cpc_total,
+                            unit="m",
+                            dimension_source=f"DB Schedule {db_sid} (CPC {db_cpc_spec or f'{db_cpc_cores}x'})",
+                            decision_source=p2b_dec_src,
+                            bbox_m=run_row.bbox_m,
+                            proof_image_rel="proof_traced_circuits_overview.png",
+                            notes=f"Separate CPC earth: Drawn {tc.drawn_length_m:.2f} m x {db_cpc_cores}",
+                            metadata={
+                                "formula_kind": "wire_core_expansion",
+                                "param_rule_id": cpc_rule_id,
+                                "horiz_group_key": run_gkey,
+                                "horiz_row_count": 1,
+                                "vert_group_keys": [],
+                                "core_multiplier": db_cpc_cores,
+                                "include_tail": False,
+                                "electrical_category": "CPC / Earth",
+                                "electrical_system": sys_lbl,
+                            },
+                        )
+                        row_seq += 1
+                        ledger_rows.append(cpc_row)
+                        cpc_grp = QTOGroupSummary(
+                            group_key=cpc_gkey,
+                            code=run_code,
+                            title=cpc_title,
+                            discipline=p2b_disc_lbl,
+                            location_storey=p2b_loc_lbl,
+                            layer_or_class=f"PDF_CIRCUIT:{tc.wire_style}",
+                            measurement_mode="electrical_circuit_wire",
+                            unit="m",
+                            item_count=1,
+                            gross_total=cpc_total,
+                            deduction_total=0.0,
+                            net_total=cpc_total,
+                            dimension_source=cpc_row.dimension_source,
+                            decision_source=p2b_dec_src,
+                            metadata={
+                                "phase2b_auto_group": True,
+                                "phase2b_kind": "traced_circuit",
+                                "phase2b_circuit_id": tc.circuit_id,
+                                "electrical_system": sys_lbl,
+                                "electrical_category": "CPC / Earth",
+                                "conductor_basis": "cpc_earth",
+                                "core_multiplier": db_cpc_cores,
+                                "schedule_ref": db_sid,
+                                "panel_id": tc.panel_id,
+                                "circuit_no": tc.circuit_no,
+                                "sort_order": 2,
+                            },
+                        )
+                        groups.append(cpc_grp)
+                        phase2b_ckt_groups.append(cpc_grp)
+
         groups.sort(key=lambda g: (_discipline_sort_rank(g.discipline), g.code, int(g.metadata.get("sort_order", 0)), g.title))
-        if scope_proofs_dir is not None and groups:
+        non_p2b_groups = [g for g in groups if not (g.metadata or {}).get("phase2b_auto_group")]
+        if scope_proofs_dir is not None and non_p2b_groups:
+            non_p2b_gkeys = {g.group_key for g in non_p2b_groups}
             render_dxf_quantity_proofs(
                 all_items=filtered_items + filtered_brefs,
-                groups=groups,
-                ledger_rows=ledger_rows,
+                groups=non_p2b_groups,
+                ledger_rows=[r for r in ledger_rows if r.group_key in non_p2b_gkeys],
                 unit_scale_to_m=scope_unit_scale,
                 out_dir=scope_proofs_dir,
                 proof_mode=proof_mode,
@@ -3609,7 +4319,36 @@ def _calculate_dxf(
                 calibration_anchors=scope_anchors,
             )
 
-        # Automatic Bidirectional Plan-vs-DB Load Schedule Cross-Check & 5 Color-Coded Visual QA Proof Overlays
+        # Render Phase 2B Visual Proofs (proof_symbol_gallery.png + proof_traced_circuits_overview.png)
+        phase2b_proof_paths: list[str] = []
+        phase2b_summary: dict[str, Any] = {}
+        if phase2b_disc is not None and getattr(phase2b_disc, "active", False):
+            phase2b_summary = phase2b_disc.to_summary_dict()
+            if scope_proofs_dir is not None:
+                p2b_imgs = render_flattened_electrical_proofs(
+                    all_items=filtered_items,
+                    discovery=phase2b_disc,
+                    unit_scale_to_m=scope_unit_scale,
+                    out_dir=scope_proofs_dir,
+                    license_info=license_info,
+                )
+                gal_png = p2b_imgs.get("symbol_gallery")
+                ov_png = p2b_imgs.get("traced_circuits_overview")
+                if gal_png:
+                    phase2b_proof_paths.append(gal_png)
+                    for sg in phase2b_sym_groups:
+                        sg.proof_images = [gal_png]
+                if ov_png:
+                    phase2b_proof_paths.append(ov_png)
+                    for cg in phase2b_ckt_groups:
+                        cg.proof_images = [ov_png]
+                for r in ledger_rows:
+                    if r.proof_image_rel == "proof_symbol_gallery.png" and not gal_png:
+                        r.proof_image_rel = Path(ov_png).name if ov_png else ""
+                    elif r.proof_image_rel == "proof_traced_circuits_overview.png" and not ov_png:
+                        r.proof_image_rel = Path(gal_png).name if gal_png else ""
+
+        # Automatic Bidirectional Plan-vs-DB Load Schedule Cross-Check & Visual QA Proof Overlays
         qa_report, qa_flag_geoms, qa_defects = reconcile_plan_vs_db_schedules(
             inspection_dict=inspection_dict,
             dispositions=dispositions,
@@ -3619,6 +4358,7 @@ def _calculate_dxf(
             scope_unit_scale=scope_unit_scale,
             crop_poly=crop_poly,
             mapping=mapping,
+            phase2b_discovery=phase2b_disc,
         )
         if qa_report.get("active") and qa_report.get("flags"):
             quarantined.extend(qa_defects)
@@ -3641,9 +4381,15 @@ def _calculate_dxf(
                 location_default=location_default,
                 mapping=mapping,
             )
+        if phase2b_proof_paths and qa_report.get("active"):
+            qa_imgs = list(qa_report.get("proof_images") or [])
+            for pp in phase2b_proof_paths:
+                if pp not in qa_imgs:
+                    qa_imgs.append(pp)
+            qa_report["proof_images"] = qa_imgs
 
         _tag_scope_provenance(groups, ledger_rows)
-        return groups, ledger_rows, quarantined, row_seq, electrical_params, qa_report
+        return groups, ledger_rows, quarantined, row_seq, electrical_params, qa_report, phase2b_summary, phase2b_proof_paths
 
     raw_plans = mapping.get("plans")
     if isinstance(raw_plans, list) and len(raw_plans) > 0:
@@ -3657,6 +4403,8 @@ def _calculate_dxf(
         all_elec_params: list[dict[str, Any]] = []
         elec_params_by_plan: dict[str, list[dict[str, Any]]] = {}
         qa_audits_by_plan: dict[str, dict[str, Any]] = {}
+        p2b_summaries_by_plan: dict[str, dict[str, Any]] = {}
+        all_p2b_proofs: list[str] = []
         use_subdirs = len(raw_plans) >= 2
         row_seq = 1
         shared_rule_ids: set[str] = set()
@@ -3683,7 +4431,7 @@ def _calculate_dxf(
             g_prefix = _safe_plan_folder_name(idx, plan_id, plan_title) if use_subdirs else ""
             p_anchors = _collect_scope_anchors(p_cfg, p_crop)
 
-            p_groups, p_rows, p_quar, row_seq, p_elec, p_qa = _run_dxf_scope(
+            p_groups, p_rows, p_quar, row_seq, p_elec, p_qa, p_p2b, p_p2b_imgs = _run_dxf_scope(
                 dispositions=eff_disps,
                 crop_poly=p_crop,
                 location_default=plan_title,
@@ -3693,6 +4441,7 @@ def _calculate_dxf(
                 scope_unit_scale=p_scale,
                 scope_anchors=p_anchors,
                 used_rule_ids=shared_rule_ids,
+                scope_p2b_cfg=p_cfg.get("flattened_pdf_electrical") if isinstance(p_cfg.get("flattened_pdf_electrical"), dict) else None,
             )
             all_groups.extend(p_groups)
             all_rows.extend(p_rows)
@@ -3702,6 +4451,10 @@ def _calculate_dxf(
                 elec_params_by_plan[plan_id] = p_elec
             if p_qa.get("active"):
                 qa_audits_by_plan[plan_id] = p_qa
+            if p_p2b.get("active"):
+                p2b_summaries_by_plan[plan_id] = p_p2b
+            if p_p2b_imgs:
+                all_p2b_proofs.extend(p_p2b_imgs)
             plan_sections.append(
                 QTOPlanSection(
                     plan_id=plan_id,
@@ -3760,6 +4513,12 @@ def _calculate_dxf(
             }
             audit_meta["pre_delivery_validation"] = agg_pdv
             audit_meta["electrical_drawn_runs_disclosure"] = True
+        if p2b_summaries_by_plan:
+            first_p2b = next(iter(p2b_summaries_by_plan.values()))
+            audit_meta["electrical_pdf_discovery"] = first_p2b
+            audit_meta["electrical_pdf_discovery_by_plan"] = p2b_summaries_by_plan
+        if all_p2b_proofs:
+            audit_meta["phase2b_proof_images"] = all_p2b_proofs
         if inspection_dict.get("reference_files"):
             audit_meta["reference_files"] = [
                 {"ref_id": r.get("ref_id"), "file_name": r.get("file_name"), "sha256": r.get("sha256")}
@@ -3788,7 +4547,7 @@ def _calculate_dxf(
 
     crop_poly, _, _, _ = _resolve_plan_crop_info(mapping, views)
     top_anchors = _collect_scope_anchors(mapping, crop_poly)
-    groups, ledger_rows, scope_quar, _, top_elec, top_qa = _run_dxf_scope(
+    groups, ledger_rows, scope_quar, _, top_elec, top_qa, top_p2b, top_p2b_imgs = _run_dxf_scope(
         dispositions=base_disps,
         crop_poly=crop_poly,
         location_default="Main Level",
@@ -3820,6 +4579,10 @@ def _calculate_dxf(
         top_audit_meta["electrical_qa_audit"] = top_qa
         top_audit_meta["pre_delivery_validation"] = top_pdv
         top_audit_meta["electrical_drawn_runs_disclosure"] = True
+    if top_p2b.get("active"):
+        top_audit_meta["electrical_pdf_discovery"] = top_p2b
+    if top_p2b_imgs:
+        top_audit_meta["phase2b_proof_images"] = top_p2b_imgs
     if inspection_dict.get("reference_files"):
         top_audit_meta["reference_files"] = [
             {"ref_id": r.get("ref_id"), "file_name": r.get("file_name"), "sha256": r.get("sha256")}

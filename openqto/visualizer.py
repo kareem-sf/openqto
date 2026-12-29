@@ -1234,6 +1234,13 @@ QA_FLAG_PALETTE: dict[str, dict[str, str]] = {
         "label": "Unlinked Circuit (No DB)",
         "slug": "unlinked_circuit_to_db",
     },
+    "AMBIGUOUS_CIRCUIT_ASSIGNMENT": {
+        "color": "#B45309",
+        "fill": "#FEF3C7",
+        "marker": "H",
+        "label": "Ambiguous Circuit / Shared Trunk",
+        "slug": "ambiguous_circuit_assignment",
+    },
     "MISSING_PLAN_CIRCUIT": {
         "color": "#7C3AED",
         "fill": "#F5F3FF",
@@ -1299,13 +1306,15 @@ def render_electrical_qa_proofs(
 
     bg_lines_m: list[list[tuple[float, float]]] = []
     all_bounds_m: list[tuple[float, float, float, float]] = []
-    for it in all_items:
+    bg_stride = max(1, len(all_items) // 16_000)
+    for idx_it, it in enumerate(all_items):
         if it.geom is None or it.geom.is_empty:
             continue
-        seqs = [[(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq] for seq in _iter_xy_lines(it.geom)]
-        bg_lines_m.extend(seqs)
         b = it.geom.bounds
         all_bounds_m.append((b[0] * unit_scale_to_m, b[1] * unit_scale_to_m, b[2] * unit_scale_to_m, b[3] * unit_scale_to_m))
+        if idx_it % bg_stride == 0 and len(bg_lines_m) < 22_000:
+            seqs = [[(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq] for seq in _iter_xy_lines(it.geom)]
+            bg_lines_m.extend(seqs)
 
     if all_bounds_m:
         c_bbox = [
@@ -1392,12 +1401,16 @@ def render_electrical_qa_proofs(
                     lbl = f"{fid} {ref_s}: Plan {fl['plan_count']} vs DB {fl['schedule_count']}"
                 elif sub_code == "HOMERUN_NOT_DRAWN":
                     lbl = f"{fid} {ref_s}: HOMERUN NOT DRAWN (0.00m)"
+                elif sub_code == "CONDUIT_UP_STUB":
+                    lbl = f"{fid} {ref_s}: CONDUIT UP STUB (0.00m)"
                 elif sub_code == "BROKEN_DRAWN_ROUTE":
                     lbl = f"{fid} {ref_s}: BROKEN ROUTE"
                 elif code == "UNASSIGNED_SYMBOL":
                     lbl = f"{fid} {tag_core}: {fl.get('plan_count') or ''} Unassigned".strip()
                 elif code == "UNLINKED_CIRCUIT_TO_DB":
                     lbl = f"{fid} {ref_s}: No Parent DB"
+                elif code == "AMBIGUOUS_CIRCUIT_ASSIGNMENT":
+                    lbl = f"{fid} {ref_s}: Ambiguous Junction (0.00m)"
                 elif code == "SYSTEM_TYPE_MIXING":
                     lbl = f"{fid} {ref_s}: System Mixing"
                 elif code == "DB_SCHEDULE_UNEXTRACTED":
@@ -1520,3 +1533,247 @@ def render_electrical_qa_proofs(
     qa_report["overview_proof_image"] = ov_path
     qa_report["proof_images"] = generated_paths
     return generated_paths
+
+
+def render_flattened_electrical_proofs(
+    *,
+    all_items: Sequence[ExtractedGeomItem],
+    discovery: Any,
+    unit_scale_to_m: float,
+    out_dir: Path,
+    license_info: LicenseInfo | None = None,
+    pdf_backdrop_pages: list[dict[str, Any]] | None = None,
+) -> dict[str, str]:
+    """Renders Phase 2B high-contrast numbered visual symbol gallery and color-coded traced circuit graph overlays.
+
+    Returns dict with keys 'symbol_gallery' and 'traced_circuits_overview' mapped to absolute PNG paths.
+    """
+    if discovery is None or not getattr(discovery, "active", False):
+        return {}
+    active_license = license_info if license_info is not None else resolve_active_license()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_paths: dict[str, str] = {}
+
+    inst_by_id: dict[str, Any] = {s.instance_id: s for s in getattr(discovery, "symbol_instances", [])}
+    edge_by_id: dict[str, Any] = {e.edge_id: e for e in getattr(discovery, "wire_edges", [])}
+
+    # 1. Numbered Visual Symbol Proof Gallery (up to 12 top clusters in a crisp 4x3 card grid for <=3-question check-in)
+    clusters = list(getattr(discovery, "symbol_clusters", []))[:12]
+    if clusters:
+        n_c = len(clusters)
+        ncols = min(4, max(1, n_c))
+        nrows = math.ceil(n_c / ncols)
+        fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.1 * nrows), dpi=170)
+        fig.patch.set_facecolor("#FFFFFF")
+        if nrows == 1 and ncols == 1:
+            ax_list = [axes]
+        elif nrows == 1 or ncols == 1:
+            ax_list = list(axes.flat)
+        else:
+            ax_list = list(axes.flat)
+
+        for ax in ax_list:
+            ax.set_facecolor("#F8FAFC")
+            ax.set_xticks([])
+            ax.set_yticks([])
+
+        for idx, cl in enumerate(clusters):
+            ax = ax_list[idx]
+            cl_insts = [inst_by_id[iid] for iid in cl.instance_ids if iid in inst_by_id]
+            rep_inst = None
+            if cl_insts:
+                cl_ranked = sorted(
+                    cl_insts,
+                    key=lambda s: (
+                        len(s.item_handles),
+                        (s.bbox_mm[2] - s.bbox_mm[0]) * (s.bbox_mm[3] - s.bbox_mm[1]),
+                    ),
+                )
+                rep_inst = cl_ranked[(len(cl_ranked) * 3) // 4]
+            if rep_inst is not None:
+                bx0, by0, bx1, by1 = rep_inst.bbox_mm
+                span = max(4.5, bx1 - bx0, by1 - by0)
+                cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                pad = span * 0.85
+                wx0, wy0, wx1, wy1 = cx - pad, cy - pad, cx + pad, cy + pad
+                sym_hset = set(rep_inst.item_handles)
+
+                bg_s: list[list[tuple[float, float]]] = []
+                fg_s: list[list[tuple[float, float]]] = []
+                fg_p: list[list[tuple[float, float]]] = []
+                for it in all_items:
+                    if it.geom is None or it.geom.is_empty:
+                        continue
+                    b = it.geom.bounds
+                    if b[2] < wx0 or b[0] > wx1 or b[3] < wy0 or b[1] > wy1:
+                        continue
+                    if it.handle in sym_hset:
+                        if it.geom.geom_type == "Polygon":
+                            fg_p.append(list(it.geom.exterior.coords))
+                        else:
+                            fg_s.extend(_iter_xy_lines(it.geom))
+                    else:
+                        bg_s.extend(_iter_xy_lines(it.geom))
+                if bg_s:
+                    ax.add_collection(LineCollection(bg_s, colors="#94A3B8", linewidths=0.5, alpha=0.35, zorder=1))
+                for ring in fg_p:
+                    ax.fill([p[0] for p in ring], [p[1] for p in ring], fc="#DC2626", ec="#991B1B", alpha=0.65, lw=1.2, zorder=3)
+                if fg_s:
+                    ax.add_collection(LineCollection(fg_s, colors="#DC2626", linewidths=1.8, alpha=0.95, zorder=4))
+                ax.set_xlim(wx0, wx1)
+                ax.set_ylim(wy0, wy1)
+                ax.set_aspect("equal", adjustable="box")
+            title_c = f"#{cl.cluster_no} {cl.type_code or cl.cluster_id} ({cl.count} nos)"
+            sub_lbl = _sanitize_mpl_text(cl.label.replace("\u2014", "-").replace("|", "-"))[:34]
+            ax.set_title(f"{title_c}\n{sub_lbl}", fontsize=7.6, fontweight="bold", color="#0F172A", pad=4)
+
+        for idx in range(n_c, len(ax_list)):
+            ax_list[idx].axis("off")
+
+        mode_lbl = "Legend-Anchored" if discovery.discovery_mode == "LEGEND_ANCHORED" else "Visual Proof Gallery"
+        fig.suptitle(
+            f"Discovered Electrical Symbol Clusters - {mode_lbl} ({len(getattr(discovery, 'symbol_clusters', []))} clusters)",
+            fontsize=10,
+            fontweight="bold",
+            color="#0F172A",
+        )
+        fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.94))
+        gal_png = out_dir / "proof_symbol_gallery.png"
+        png_meta = _apply_proof_attribution(fig, active_license, group_key="phase2b:symbol_gallery")
+        fig.savefig(str(gal_png), dpi=170, metadata=png_meta)
+        plt.close(fig)
+        out_paths["symbol_gallery"] = str(gal_png.resolve())
+
+    # 2. Color-Coded Traced Circuit Graph Overview (Normal solid, Emergency dashed, zone dividers, arrows & ambiguous junctions)
+    traced = list(getattr(discovery, "traced_circuits", []))
+    if traced or getattr(discovery, "homerun_arrowheads", []):
+        fig, ax = plt.subplots(figsize=(10.6, 7.6), dpi=180)
+        fig.patch.set_facecolor("#FFFFFF")
+        ax.set_facecolor("#FFFFFF")
+
+        if pdf_backdrop_pages:
+            for bd in pdf_backdrop_pages:
+                ex = bd["extent_raw"]
+                ax.imshow(
+                    bd["rgb"],
+                    extent=[ex[0] * unit_scale_to_m, ex[1] * unit_scale_to_m, ex[2] * unit_scale_to_m, ex[3] * unit_scale_to_m],
+                    origin="upper",
+                    alpha=0.22,
+                    zorder=1,
+                )
+
+        bg_lines_m: list[list[tuple[float, float]]] = []
+        bounds_m: list[tuple[float, float, float, float]] = []
+        tr_stride = max(1, len(all_items) // 18_000)
+        for idx_it, it in enumerate(all_items):
+            if it.geom is None or it.geom.is_empty:
+                continue
+            b = it.geom.bounds
+            bounds_m.append((b[0] * unit_scale_to_m, b[1] * unit_scale_to_m, b[2] * unit_scale_to_m, b[3] * unit_scale_to_m))
+            if idx_it % tr_stride == 0 and len(bg_lines_m) < 24_000:
+                bg_lines_m.extend(
+                    [[(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq] for seq in _iter_xy_lines(it.geom)]
+                )
+        if bg_lines_m:
+            ax.add_collection(LineCollection(bg_lines_m, colors="#94A3B8", linewidths=0.35, alpha=0.18, zorder=2))
+
+        # Thick DB zone dividers
+        div_lines_m = [
+            [(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in dl.coords]
+            for dl in getattr(discovery, "zone_divider_lines", [])
+        ]
+        if div_lines_m:
+            ax.add_collection(LineCollection(div_lines_m, colors="#7C3AED", linewidths=1.8, linestyles="-.", alpha=0.75, zorder=3))
+
+        # Traced circuits by category: Normal SOLID (blue/teal), Emergency DASHED (crimson), Ambiguous (amber)
+        norm_segs: list[list[tuple[float, float]]] = []
+        emerg_segs: list[list[tuple[float, float]]] = []
+        amb_segs: list[list[tuple[float, float]]] = []
+        hr_pts: list[tuple[float, float]] = []
+        amb_pts: list[tuple[float, float]] = []
+
+        for ckt in traced:
+            target_list = amb_segs if ckt.is_ambiguous else (emerg_segs if (ckt.wire_style == "DASHED" or ckt.electrical_system_hint == "Emergency") else norm_segs)
+            for eid in ckt.edge_ids:
+                e = edge_by_id.get(eid)
+                if e is not None:
+                    target_list.append([(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in e.points_mm])
+            if ckt.has_homerun_arrow and ckt.homerun_pos_mm:
+                hr_pts.append((ckt.homerun_pos_mm[0] * unit_scale_to_m, ckt.homerun_pos_mm[1] * unit_scale_to_m))
+            if ckt.is_ambiguous and ckt.junction_pos_mm:
+                amb_pts.append((ckt.junction_pos_mm[0] * unit_scale_to_m, ckt.junction_pos_mm[1] * unit_scale_to_m))
+
+        if norm_segs:
+            ax.add_collection(LineCollection(norm_segs, colors="#0284C7", linewidths=1.5, linestyles="-", alpha=0.90, zorder=4))
+        if emerg_segs:
+            ax.add_collection(LineCollection(emerg_segs, colors="#DC2626", linewidths=1.7, linestyles="--", alpha=0.92, zorder=5))
+        if amb_segs:
+            ax.add_collection(LineCollection(amb_segs, colors="#B45309", linewidths=2.2, linestyles="-", alpha=0.95, zorder=6))
+        if hr_pts:
+            ax.scatter([p[0] for p in hr_pts], [p[1] for p in hr_pts], c="#EA580C", edgecolors="#111827", linewidths=0.6, s=36, marker=">", zorder=7)
+        if amb_pts:
+            ax.scatter([p[0] for p in amb_pts], [p[1] for p in amb_pts], c="#F59E0B", edgecolors="#78350F", linewidths=1.1, s=95, marker="H", zorder=8)
+
+        if bounds_m:
+            x0 = min(b[0] for b in bounds_m)
+            y0 = min(b[1] for b in bounds_m)
+            x1 = max(b[2] for b in bounds_m)
+            y1 = max(b[3] for b in bounds_m)
+            span_x = max(1.0, x1 - x0)
+            span_y = max(1.0, y1 - y0)
+            pad_x, pad_y = max(1.0, span_x * 0.06), max(1.0, span_y * 0.08)
+            ax.set_xlim(x0 - pad_x, x1 + pad_x)
+            ax.set_ylim(y0 - pad_y, y1 + pad_y)
+        else:
+            span_x, span_y = 20.0, 20.0
+
+        # Zone labels with lightweight collision nudging so adjacent wing badges stay 100% readable
+        placed_z: list[tuple[float, float]] = []
+        for z in getattr(discovery, "proposed_db_zones", []):
+            zx, zy = z.centroid_mm[0] * unit_scale_to_m, z.centroid_mm[1] * unit_scale_to_m
+            for px_z, py_z in placed_z:
+                if abs(zx - px_z) < span_x * 0.45 and abs(zy - py_z) < span_y * 0.10:
+                    zy += span_y * 0.08
+                    if zx < px_z:
+                        zx -= span_x * 0.06
+                    else:
+                        zx += span_x * 0.06
+            placed_z.append((zx, zy))
+            ax.text(
+                zx,
+                zy,
+                _sanitize_mpl_text(f"{z.zone_id}: {z.label}")[:36],
+                fontsize=7.2,
+                fontweight="bold",
+                color="#4C1D95",
+                ha="center",
+                bbox={"facecolor": "#F5F3FF", "edgecolor": "#7C3AED", "alpha": 0.90, "pad": 2.0},
+                zorder=9,
+            )
+
+        ax.set_aspect("equal", adjustable="box")
+        handles_leg = [
+            mpatches.Patch(color="#0284C7", label="Traced Normal Circuit (Solid Drawn Run)"),
+            mpatches.Patch(color="#DC2626", label="Traced Emergency Circuit (Stitched Dashed)"),
+            mpatches.Patch(color="#EA580C", label="Terminal Homerun Arrow (0.00 m Added)"),
+            mpatches.Patch(color="#B45309", label="Ambiguous Junction / Shared Trunk (Quarantined)"),
+            mpatches.Patch(color="#7C3AED", label="Multi-DB Zone Divider"),
+        ]
+        ax.legend(handles=handles_leg, loc="upper center", bbox_to_anchor=(0.5, -0.09), ncol=3, fontsize=7.0, frameon=True, facecolor="#FFFFFF", edgecolor="#CBD5E1")
+        ax.set_xlabel("X (m)", fontsize=8)
+        ax.set_ylabel("Y (m)", fontsize=8)
+        ax.set_title(
+            f"Traced Drawn Electrical Circuits ({len(traced)} subgraphs, {len(hr_pts)} Homerun Flags, {len(amb_pts)} Ambiguous)",
+            fontsize=9.5,
+            fontweight="bold",
+            pad=10,
+        )
+        ax.grid(True, linestyle=":", alpha=0.25)
+        fig.subplots_adjust(top=0.92, bottom=0.16, left=0.08, right=0.97)
+        tr_png = out_dir / "proof_traced_circuits_overview.png"
+        png_meta = _apply_proof_attribution(fig, active_license, group_key="phase2b:traced_circuits")
+        fig.savefig(str(tr_png), dpi=180, metadata=png_meta)
+        plt.close(fig)
+        out_paths["traced_circuits_overview"] = str(tr_png.resolve())
+
+    return out_paths
