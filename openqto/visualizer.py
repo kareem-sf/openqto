@@ -780,11 +780,13 @@ def render_dxf_quantity_proofs(
                 or r.entity_type in ("PAIRED_WALL_CENTERLINE", "WALL_ELEVATION_EXTRUSION", "DEDUP_SEGMENT")
             ):
                 matched_items = line_items_by_layer.get(r.layer_or_class, [])
-            elif r.measurement_mode == "block_count":
+            elif r.measurement_mode in ("block_count", "electrical_device_drop", "electrical_section_riser"):
                 for raw_h in r.entity_handle_or_id.split(","):
                     h_key = raw_h.strip().lstrip("#")
                     if h_key:
-                        matched_items.extend(bref_item_by_handle.get(h_key, []))
+                        matched_items.extend(
+                            bref_item_by_handle.get(h_key) or geom_item_by_handle.get(h_key) or item_by_handle.get(h_key, [])
+                        )
             else:
                 for raw_h in r.entity_handle_or_id.split(","):
                     h_key = raw_h.strip().lstrip("#")
@@ -826,7 +828,16 @@ def render_dxf_quantity_proofs(
         if fg_lines:
             ax.add_collection(LineCollection(fg_lines, colors="#DC2626", linewidths=2.0, alpha=0.95, zorder=4))
         if fg_pts:
-            ax.scatter([p[0] for p in fg_pts], [p[1] for p in fg_pts], c="#DC2626", s=42, marker="o", zorder=5)
+            ax.scatter(
+                [p[0] for p in fg_pts],
+                [p[1] for p in fg_pts],
+                c="#DC2626",
+                edgecolors="#991B1B",
+                linewidths=0.9,
+                s=64,
+                marker="o",
+                zorder=6,
+            )
 
         # Deducted openings & overlapping polygon joint zones highlight in orange
         if deducted_geoms_by_group and grp.group_key in deducted_geoms_by_group:
@@ -1005,6 +1016,7 @@ def render_dxf_quantity_proofs(
                     break
                 chosen_idx.append(best_i)
             selected_callouts = [callouts[i] for i in chosen_idx]
+        is_point_group = bool(fg_pts and not fg_lines and not fg_polys)
         for cx, cy, lbl in selected_callouts:
             _place_non_overlapping_annotation(
                 ax,
@@ -1014,6 +1026,8 @@ def render_dxf_quantity_proofs(
                 xlim=(xlim_lo, xlim_hi),
                 ylim=(ylim_lo, ylim_hi),
                 placed_boxes=placed_label_boxes,
+                pref_dy=span_y * 0.055 if is_point_group else 0.0,
+                va="bottom" if is_point_group else "center",
                 fg_color="#1E293B",
                 fc_color="#FEF9C3",
                 ec_color="#CA8A04",

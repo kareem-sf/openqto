@@ -17,6 +17,10 @@ MeasurementMode = Literal[
     "vertical_wall_area",
     "volume_extruded",
     "block_count",
+    "entity_count",
+    "electrical_device_drop",
+    "electrical_section_riser",
+    "electrical_circuit_wire",
     "ifc_net_volume",
     "ifc_net_area",
     "ifc_length",
@@ -100,17 +104,37 @@ class SpotLevelItem:
     position: list[float]
     view_id: str = ""
     layer: str = ""
+    source_file: str = ""
+    ref_id: str = ""
 
 
 @dataclass
 class ExtractedSchedule:
     schedule_id: str
     title: str
-    schedule_type: str  # DOOR_WINDOW, FINISH, STRUCTURAL, MEP, GENERIC
+    schedule_type: str  # DOOR_WINDOW, FINISH, STRUCTURAL, ELECTRICAL_DB, MEP, GENERIC
     headers: list[str]
     rows: list[dict[str, str]]
     bbox: list[float]
-    source_kind: str  # ACAD_TABLE or GRID_LINES_TEXT
+    source_kind: str  # ACAD_TABLE, GRID_LINES_TEXT, PDF_VECTOR_GRID, PDF_BORDERLESS_TABLE
+    source_file: str = ""
+    ref_id: str = ""
+    electrical_circuits: list[dict[str, Any]] = field(default_factory=list)
+    unparsed_rows: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class ReferenceFileRecord:
+    ref_id: str
+    file_path: str
+    file_name: str
+    source_format: str
+    sha256: str
+    views: list[dict[str, Any]] = field(default_factory=list)
+    spot_levels_count: int = 0
+    level_deltas_count: int = 0
+    schedules_count: int = 0
+    defects: list[DefectItem] = field(default_factory=list)
 
 
 @dataclass
@@ -151,6 +175,7 @@ class DrawingIntelligence:
     dimension_checks: list[DimensionSanityItem] = field(default_factory=list)
     unit_evidence: dict[str, Any] = field(default_factory=dict)
     pdf_calibration: dict[str, Any] = field(default_factory=dict)
+    block_attributes: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -176,6 +201,7 @@ class LayerOrClassProfile:
     confidence_tier: str = ""
     tolerance_pct: float | None = None
     style_signature: str = ""
+    block_attribute_samples: dict[str, list[dict[str, str]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -195,6 +221,7 @@ class CanonicalInspection:
     defects: list[DefectItem]
     intelligence: DrawingIntelligence
     encoding_stats: dict[str, Any] = field(default_factory=dict)
+    reference_files: list[ReferenceFileRecord] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -227,6 +254,7 @@ class QTOEntityRow:
     bbox_m: list[float] = field(default_factory=list)
     proof_image_rel: str = ""
     notes: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -249,6 +277,7 @@ class QTOGroupSummary:
     dimension_source: str
     decision_source: str
     proof_images: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

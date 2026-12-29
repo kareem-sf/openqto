@@ -9,12 +9,12 @@
 
 <p align="center">
   <a href="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.5" src="assets/brand/svg/badge_release.svg"></a>
+  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.6" src="assets/brand/svg/badge_release.svg"></a>
   <a href="LICENSE"><img alt="License" src="assets/brand/svg/badge_license.svg"></a>
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>العربية</strong> · <a href="https://kareemsafwat.com/openqto"><strong>kareemsafwat.com/openqto</strong></a> · <a href="https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip"><strong>تحميل openqto-skill.zip (v0.0.5)</strong></a>
+  <a href="README.md">English</a> · <strong>العربية</strong> · <a href="https://kareemsafwat.com/openqto"><strong>kareemsafwat.com/openqto</strong></a> · <a href="https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip"><strong>تحميل openqto-skill.zip (v0.0.6)</strong></a>
 </p>
 
 > **نماذج الذكاء الاصطناعي العادية بتخمّن كميات اللوحات. OpenQTO بيقيس هندسة ملفات `DWG` و`DXF` و`PDF` و`IFC` بدقة حتمية 100% داخل ChatGPT أو Claude أو Gemini أوفلاين بالكامل.**
@@ -41,6 +41,7 @@
 
 ### أبرز القدرات (صفر تخمين هندسي)
 
+- **حصر الكهرباء 2D: النزولات الرأسية، الصواعد، وفرد الأسلاك من جدول اللوحات (`v0.0.6`):** ارفع لوحة الكهرباء `DWG`/`DXF` مع ملف القطاع وجدول لوحة التوزيع (`ACAD_TABLE` أو PDF)، ويحسب النزولات الرأسية للأجهزة والصواعد من فروق مناسيب القطاع وفرد الأسلاك المفردة والأرضي منفصلاً، مع تثبيت معامل `1x` للكابلات متعددة القلوب وخانات زرقاء قابلة للتعديل المباشر في الإكسيل، وحجر أي توصيف كابل مبهم وحظر مخططات الـ SLD بدون مقياس.
 - **حصر لوحات الـ PDF مباشرةً (`v0.0.5`):** يحصر لوحات الأوتوكاد المحوّلة لـ PDF بالطبقات، واللوحات المسطّحة بدون طبقات، والملفات متعددة الصفحات، واللوحات المسحوبة سكانر المائلة والمختومة، مع حظر تلقائي لفخ تصغير الطباعة (`94.5%` Fit-to-Page) وانحراف المقياس فوق `5%` (`0.0%` هلوسة صامتة عبر 48 لوحة اختبار).
 - **أوتوكاد وبيم ثلاثي الأبعاد أوفلاين (`DWG` / `DXF` / `IFC`):** يقرأ ملفات `.dwg` (`R14` حتى `2026`) و`.dxf` ونماذج الريفيت `IFC` محلياً داخل شات الذكاء الاصطناعي بدون رفع أي لوحة لسيرفرات خارجية، مع خصم الفتحات تلقائياً (`POMI` / `NRM2` / `CESMM4`).
 - **شيت إكسيل جاهز للمراجعة + إثباتات بصرية (`QTO_Package.zip`):** يخرج شيتات نظيفة متعددة التبويبات بمعادلات حية (`=ROUND` و`=SUBTOTAL` و`=SUMIFS` بصفر أخطاء معادلات)، وروابط صور إثبات لكل بند، وسجل تحقق مدمج ضد التلاعب.
@@ -102,6 +103,7 @@
 - `احصرلي اللوحة دي`
 - `احصر اللوحة دي بأفضل الممارسات الهندسية وطلعلي حزمة الإكسيل علطول`
 - `احصر المباني والأبواب والشبابيك والتشطيبات بطريقة POMI`
+- `احصر لوحة الكهرباء دي مع القطاع وجدول اللوحات المرفقين شاملة النزولات الرأسية وفرد الأسلاك`
 - `احصر الخرسانات والحوائط لكل دور من ملف الـ IFC ده بطريقة NRM2`
 - `افحص اللوحة دي وقولي لو فيها مشاكل في الاسكيل أو خطوط مكررة أو مفتوحة قبل ما تحصر`
 

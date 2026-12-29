@@ -2,6 +2,24 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.6] - 2026-12-29
+
+### Added
+- **Multi-File Reference Inspection (`--ref`) Without Coordinate Collisions**:
+  - Added read-only `--ref <file...>` support across `openqto inspect`, `openqto validate`, and `openqto calculate` so separate building section and DB schedule files (`.dwg`, `.dxf`, `.pdf`) supply verified `spot_levels`, `inferred_level_deltas`, `schedules`, and `inline_callouts` with SHA-256 provenance and zero CAD coordinate-space merging (`openqto/electrical.py`, `openqto/cli.py`, `openqto/models.py`).
+- **Native `ACAD_TABLE` Parser, CAD Block `ATTRIB` Exposure & Electrical DB Classifier**:
+  - Added direct unexploded AutoCAD `ACAD_TABLE` parsing in `openqto/intelligence.py` (supporting DXF R2004 and R2007+ tags, merged title banners, strict column alignment, and Arabic RTL / MTEXT decoding) alongside CAD line-grid and PDF tables.
+  - Exposed decoded CAD block `ATTRIB` tags in `inspection.json` (`intelligence.block_attributes` and `layers_or_classes[].block_attribute_samples`).
+  - Added deterministic electrical panel/DB schedule detection (English & Arabic headers) and conductor specification parsing (`single_core_wire` vs. `multicore_cable`, core count, cross-section mm2, separate CPC/earth, conduit size) with strict `UNPARSED_CONDUCTOR_SPEC` quarantine on ambiguous specs.
+- **Zero-Hallucination 2D Electrical Vertical Drops, Section-Delta Risers & Wire-Core Expansion**:
+  - Added three canonical CAD electrical modes in `openqto/calculator.py`: `electrical_device_drop` (`Count * ABS(routing_elevation_m - mounting_elevation_m)` anchored to counted block handles), `electrical_section_riser` (verified section `inferred_level_deltas` sum plus confirmed `termination_height_m`), and `electrical_circuit_wire` (dual Conduit/Circuit Run + Expanded Wire-Core + separate CPC for `single_core_wire`; strictly locked `1x` linear length for `multicore_cable`).
+  - Added hard locks for ungrounded elevations (`E_UNGROUNDED_DIMENSION_HALLUCINATION`), ambiguous/quarantined DB specs (`E_UNPARSED_CONDUCTOR_SPEC`), invalid multi-core multipliers (`E_MULTICORE_MULTIPLIER_VIOLATION`), unrequested termination tails (strictly `0.00 m` by default), and Not-To-Scale Single Line Diagrams / schematic risers (`E_NTS_SLD_BLOCKED` / `E_PDF_NTS_BLOCKED`).
+- **Live-Formula Excel Electrical Parameter Block & Scope Disclosure**:
+  - Added an editable institutional-blue **Electrical Elevations & Mounting Rules** parameter block in `openqto/excel_renderer.py` driving live `=ABS(Routing-Mounting)`, `=ROUND(Count*Drop,3)`, and `=ROUND((Horiz+Vert)*CoreCount,3)` formulas, clickable relative `proofs/...` snapshots, and an explicit **Drawn Horizontal Runs Only (Schematic Homeruns Excluded)** disclosure banner in both English and Arabic RTL.
+
+### Changed
+- Updated `skills/openqto/SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `skills/openqto/references/mapping_and_sheetspec.md`, `README.md`, `README.ar.md`, and `llms.txt` with `<= 3`-question plain-language electrical Technical Office check-in workflows and explicit drawn-runs-only disclosure.
+
 ## [0.0.5] - 2026-12-27
 
 ### Added

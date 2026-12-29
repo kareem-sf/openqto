@@ -47,7 +47,8 @@ INLINE_CALLOUT_RE = re.compile(
     r"(?:\b(?:t|thk|thickness|سمك|سماكة)\s*[:=]?\s*\d+(?:\.\d+)?\s*(?:mm|cm|m|سم|مم)?|"
     r"\b(?:[CBFWSD]\d+|ك\d+|ع\d+|ق\d+|ب\d+)\s*[\(\-]?\s*\d{2,4}\s*[xX×*]\s*\d{2,4}|"
     r"(?:Ø|DN|DIA)\s*\d{2,4}\s*(?:mm)?|"
-    r"\bH\s*=\s*\d+(?:\.\d+)?\s*(?:m|mm|cm)?)",
+    r"\b(?:H|MH|AFFL|MOUNTING|ROUTING|CEILING|SOFFIT)\s*(?:HEIGHT|ELEV(?:ATION)?)?\s*[:=]\s*[+\-]?\d+(?:\.\d+)?\s*(?:m|mm|cm)?|"
+    r"(?:ارتفاع\s*(?:التركيب|التمديد)|منسوب\s*(?:التركيب|التمديد))\s*[:=]?\s*[+\-]?\d+(?:\.\d+)?\s*(?:م|سم|مم|m|mm|cm)?)",
     re.IGNORECASE,
 )
 
@@ -75,8 +76,51 @@ SCHEDULE_TITLE_HINTS = {
     "DOOR_WINDOW": ("door", "window", "opening", "glazing", "أبواب", "ابواب", "شبابيك", "فتحات"),
     "FINISH": ("finish", "finishes", "flooring", "تشطيب", "تشطيبات"),
     "STRUCTURAL": ("column", "beam", "footing", "foundation", "slab", "أعمدة", "اعمدة", "كمرات", "قواعد", "بلاطات"),
+    "ELECTRICAL_DB": (
+        "panel",
+        "db",
+        "smdb",
+        "mdb",
+        "msb",
+        "distribution",
+        "circuit",
+        "breaker",
+        "feeder",
+        "لوحة",
+        "لوحه",
+        "توزيع",
+        "دوائر",
+        "دائرة",
+        "قاطع",
+        "مغذي",
+    ),
     "MEP": ("valve", "pipe", "fixture", "equipment", "luminaire", "مواسير", "محابس", "معدات"),
 }
+
+NTS_MARKER_RE = re.compile(
+    r"(?:\bN\.?\s*T\.?\s*S\.?\b|\bNOT\s+TO\s+SCALE\b|\bNO\s+SCALE\b|بدون\s+مقياس|غير\s+خاضع\s+للمقياس)",
+    re.IGNORECASE,
+)
+SLD_SCHEMATIC_TITLE_RE = re.compile(
+    r"(?:\bsingle[\s\-]+line\s+diagram\b|\bone[\s\-]+line\s+diagram\b|\bschematic\s+(?:riser|diagram)\b|"
+    r"\briser\s+(?:diagram|schematic)\b|\bSLD\b|"
+    r"مخطط\s+[أا]حادي\s+الخط|مخطط\s+صاعد|رسم\s+تخطيطي\s+كهرب)",
+    re.IGNORECASE,
+)
+SLD_CROSSREF_NOTE_RE = re.compile(r"^\s*(?:see|refer\s+to|per|note\s*\d*[:\.]|راجع|انظر)\b", re.IGNORECASE)
+
+
+def detect_nts_or_sld_texts(texts: list[str]) -> bool:
+    """Detects true NTS markers or Single Line Diagram / Schematic Riser titles without tripping on cross-ref notes."""
+    for raw in texts:
+        line = str(raw or "").strip()
+        if not line:
+            continue
+        if NTS_MARKER_RE.search(line):
+            return True
+        if len(line) <= 95 and not SLD_CROSSREF_NOTE_RE.match(line) and SLD_SCHEMATIC_TITLE_RE.search(line):
+            return True
+    return False
 
 
 @dataclass
@@ -229,10 +273,12 @@ def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]
     sched_re = re.compile(
         r"(?:\b(schedule\s+of|door\s+schedule|window\s+schedule|finish\s+schedule|column\s+schedule|beam\s+schedule|"
         r"footing\s+schedule|door\s+and\s+window\s+schedule|joist\s+(?:and|&)\s+girder\s+schedule|"
-        r"girder\s+schedule|joist\s+schedule|equipment\s+schedule|panel\s+schedule|fixture\s+schedule|"
+        r"girder\s+schedule|joist\s+schedule|equipment\s+schedule|panel(?:board)?\s+schedule|db\s+schedule|"
+        r"distribution\s+board\s+schedule|smdb\s+schedule|mdb\s+schedule|msb\s+schedule|feeder\s+schedule|"
+        r"cable\s+schedule|circuit\s+schedule|load\s+schedule|fixture\s+schedule|"
         r"slab\s+schedule|wall\s+schedule|pile\s+schedule|lintel\s+schedule|mechanical\s+schedule|air\s+handler\s+schedule)\b"
         r"|danh\s+mục\s+bản\s+vẽ|thống\s+kê\s+vật\s+liệu|bảng\s+khối\s+lượng|bảng\s+thống\s+kê"
-        r"|(?:ج?دول)\s*(?:نماذج|القواعد|الاعمد[ةه]|الأعمد[ةه]|السملات|الكمرات|ال:مرات|الأبواب|الابواب|الشبابيك|التشطيبات))",
+        r"|(?:ج?دول)\s*(?:نماذج|القواعد|الاعمد[ةه]|الأعمد[ةه]|السملات|الكمرات|ال:مرات|الأبواب|الابواب|الشبابيك|التشطيبات|لوح[ةه]|لوحات|توزيع|دوائر|أحمال|احمال|كابلات))",
         re.IGNORECASE,
     )
     det_re = re.compile(
@@ -339,6 +385,7 @@ def detect_views_and_clusters(
                         entity_count=ecount,
                         detected_from="viewport",
                         evidence_texts=ev,
+                        is_nts=detect_nts_or_sld_texts(vtexts),
                     )
                 )
     except Exception:
@@ -362,6 +409,7 @@ def detect_views_and_clusters(
                 entity_count=len(items),
                 detected_from="model_extents",
                 evidence_texts=ev,
+                is_nts=detect_nts_or_sld_texts(all_t),
             )
         ]
 
@@ -403,6 +451,7 @@ def detect_views_and_clusters(
                     entity_count=ecount,
                     detected_from="title_frame",
                     evidence_texts=ev,
+                    is_nts=detect_nts_or_sld_texts(vtexts),
                 )
             )
         return out_clusters
@@ -499,6 +548,7 @@ def detect_views_and_clusters(
                         entity_count=ecount,
                         detected_from="spatial_cluster",
                         evidence_texts=ev,
+                        is_nts=detect_nts_or_sld_texts(vtexts),
                     )
                 )
 
@@ -517,6 +567,7 @@ def detect_views_and_clusters(
             entity_count=len(items),
             detected_from="model_extents",
             evidence_texts=ev,
+            is_nts=detect_nts_or_sld_texts(all_t),
         )
     ]
 
@@ -585,20 +636,206 @@ def extract_spot_levels(texts: list[DecodedTextEntity], views: list[ViewCluster]
     return levels, deltas[:20]
 
 
+def _extract_native_acad_tables(
+    doc: ezdxf.document.Drawing,
+    start_idx: int,
+    classify_fn: Any,
+) -> tuple[list[ExtractedSchedule], int]:
+    """Parses unexploded AutoCAD ACAD_TABLE entities directly from AcDbTable DXF tags (R2004 & R2007+) with alignment validation."""
+    from ezdxf.lldxf.tags import Tags, group_tags
+
+    msp = doc.modelspace()
+    codepage = str(doc.header.get("$DWGCODEPAGE", "ANSI_1252"))
+    tables_out: list[ExtractedSchedule] = []
+    sched_idx = start_idx
+
+    def _decode_cell(raw_val: str) -> str:
+        if not raw_val or not str(raw_val).strip():
+            return ""
+        dec = decode_cad_text(str(raw_val), dwg_codepage=codepage)
+        cleaned = re.sub(r"\s+", " ", dec.text.replace("\n", " ")).strip()
+        return cleaned
+
+    def _extract_cell_text_from_tags(cell_tags: Tags) -> tuple[str, bool]:
+        merged = int(cell_tags.get_first_value(173, 0) or 0) != 0
+        # R2007+ format: prefer 302 (formatted/display string) or 300 (raw string) inside CELL_VALUE block
+        val_302 = [str(t.value) for t in cell_tags if t.code == 302 and str(t.value).strip()]
+        if val_302:
+            return _decode_cell(" ".join(val_302)), merged
+        val_300 = [str(t.value) for t in cell_tags if t.code == 300 and str(t.value).strip()]
+        if val_300:
+            return _decode_cell(" ".join(val_300)), merged
+        # R2004 / BricsCAD format: text chunks in group codes (2, ..., 1) or (3, ..., 1)
+        chunks = [str(t.value) for t in cell_tags if 1 <= t.code <= 3]
+        if chunks:
+            return _decode_cell("".join(chunks)), merged
+        return "", merged
+
+    for entity in msp:
+        if entity.dxftype() != "ACAD_TABLE":
+            continue
+
+        grid_matrix: list[list[str]] = []
+        bbox = [0.0, 0.0, 0.0, 0.0]
+
+        try:
+            xtags = getattr(entity, "xtags", None)
+            acdb_table = xtags.get_subclass("AcDbTable") if xtags is not None else None
+        except Exception:
+            acdb_table = None
+
+        if acdb_table is not None:
+            nrows = int(acdb_table.get_first_value(91, 0) or 0)
+            ncols = int(acdb_table.get_first_value(92, 0) or 0)
+            row_heights = [float(t.value) for t in acdb_table if t.code == 141]
+            col_widths = [float(t.value) for t in acdb_table if t.code == 142]
+            try:
+                ins = (
+                    entity.get_insert_location()
+                    if hasattr(entity, "get_insert_location")
+                    else entity.dxf.get("insert", (0.0, 0.0, 0.0))
+                )
+                ix, iy = float(ins[0]), float(ins[1])
+            except Exception:
+                ix, iy = 0.0, 0.0
+            total_w = sum(w for w in col_widths if w > 0)
+            total_h = sum(h for h in row_heights if h > 0)
+            if total_w > 0 and total_h > 0:
+                bbox = [round(ix, 3), round(iy - total_h, 3), round(ix + total_w, 3), round(iy, 3)]
+
+            # Split cells strictly by group code 171 (every ACAD_TABLE cell begins with 171=cell_type),
+            # preserving exact nrows*ncols alignment even when cells are empty or merged!
+            cell_groups_171 = [g for g in group_tags(acdb_table, splitcode=171) if g and g[0].code == 171]
+
+            chosen_groups = cell_groups_171
+            if not chosen_groups and acdb_table.has_tag(301):
+                g301 = [g for g in group_tags(acdb_table, splitcode=301) if g and g[0].code == 301]
+                if nrows > 0 and ncols > 0 and len(g301) == nrows * ncols:
+                    chosen_groups = g301
+
+            if nrows > 0 and ncols > 0 and len(chosen_groups) >= nrows * ncols:
+                flat_cells = [_extract_cell_text_from_tags(Tags(g)) for g in chosen_groups[: nrows * ncols]]
+                for r_i in range(nrows):
+                    slice_cells = flat_cells[r_i * ncols : (r_i + 1) * ncols]
+                    row_vals = [c[0] for c in slice_cells]
+                    if any(row_vals):
+                        grid_matrix.append(row_vals)
+
+        # Fallback: reconstruct from anonymous *T... virtual_entities if AcDbTable tags were empty
+        if len(grid_matrix) < 2 and hasattr(entity, "virtual_entities"):
+            try:
+                v_texts: list[tuple[float, float, str]] = []
+                for ve in entity.virtual_entities():
+                    vet = ve.dxftype()
+                    if vet == "TEXT":
+                        p = ve.dxf.get("insert", (0.0, 0.0, 0.0))
+                        txt = _decode_cell(ve.dxf.get("text", ""))
+                        if txt:
+                            v_texts.append((float(p[0]), float(p[1]), txt))
+                    elif vet == "MTEXT":
+                        p = ve.dxf.get("insert", (0.0, 0.0, 0.0))
+                        txt = _decode_cell(ve.text)
+                        if txt:
+                            v_texts.append((float(p[0]), float(p[1]), txt))
+                if len(v_texts) >= 4:
+                    xs_all = [t[0] for t in v_texts]
+                    ys_all = [t[1] for t in v_texts]
+                    bbox = [round(min(xs_all), 3), round(min(ys_all), 3), round(max(xs_all), 3), round(max(ys_all), 3)]
+                    v_texts.sort(key=lambda t: (-t[1], t[0]))
+                    row_buckets: list[list[tuple[float, float, str]]] = []
+                    y_span = max(1.0, max(ys_all) - min(ys_all))
+                    y_tol = max(0.05, y_span * 0.025)
+                    for vt in v_texts:
+                        if row_buckets and abs(vt[1] - row_buckets[-1][0][1]) <= y_tol:
+                            row_buckets[-1].append(vt)
+                        else:
+                            row_buckets.append([vt])
+                    anchor_row = max(row_buckets, key=len)
+                    col_xs = sorted(t[0] for t in anchor_row)
+                    if len(col_xs) >= 2:
+                        for rb in row_buckets:
+                            row_vals = [""] * len(col_xs)
+                            for tx, _ty, tval in sorted(rb, key=lambda t: t[0]):
+                                best_c = min(range(len(col_xs)), key=lambda ci: abs(tx - col_xs[ci]))
+                                row_vals[best_c] = (row_vals[best_c] + " " + tval).strip()
+                            if any(row_vals):
+                                grid_matrix.append(row_vals)
+            except Exception:
+                pass
+
+        if len(grid_matrix) < 2:
+            continue
+
+        # Detect up to 2 merged title banner rows at top (single non-empty cell)
+        title_parts: list[str] = []
+        start_row = 0
+        while start_row < min(2, len(grid_matrix) - 2):
+            non_empty = [v for v in grid_matrix[start_row] if v]
+            if len(non_empty) == 1:
+                title_parts.append(non_empty[0])
+                start_row += 1
+            else:
+                break
+        title = " - ".join(title_parts) if title_parts else ""
+
+        raw_headers = grid_matrix[start_row]
+        seen_h: dict[str, int] = {}
+        headers: list[str] = []
+        for c_i, h_val in enumerate(raw_headers):
+            base = h_val.strip() if h_val.strip() else f"Col_{c_i + 1}"
+            cnt = seen_h.get(base, 0) + 1
+            seen_h[base] = cnt
+            headers.append(base if cnt == 1 else f"{base}_{cnt}")
+
+        data_rows: list[dict[str, str]] = []
+        for r_vals in grid_matrix[start_row + 1 :]:
+            if len(r_vals) != len(headers):
+                r_vals = list(r_vals[: len(headers)]) + [""] * max(0, len(headers) - len(r_vals))
+            if any(r_vals):
+                data_rows.append({headers[i]: r_vals[i] for i in range(len(headers))})
+
+        if not data_rows:
+            continue
+
+        skind = classify_fn(f"{title} {' '.join(headers)}")
+        tables_out.append(
+            ExtractedSchedule(
+                schedule_id=f"ACAD_TABLE_{sched_idx}",
+                title=title or f"AutoCAD Table {sched_idx}",
+                schedule_type=skind,
+                headers=headers,
+                rows=data_rows,
+                bbox=bbox,
+                source_kind="ACAD_TABLE",
+            )
+        )
+        sched_idx += 1
+
+    return tables_out, sched_idx
+
+
 def reconstruct_cad_schedules(
     doc: ezdxf.document.Drawing,
     items: list[ExtractedGeomItem],
     texts: list[DecodedTextEntity],
 ) -> list[ExtractedSchedule]:
     """Reconstructs schedules from both native ACAD_TABLE and hand-drawn LINE/POLYLINE grids + TEXT cells."""
+    from .electrical import enrich_electrical_schedules, is_electrical_db_schedule
+
     schedules: list[ExtractedSchedule] = []
 
     def _classify_sched(title_and_headers: str) -> str:
+        if is_electrical_db_schedule(title_and_headers, []):
+            return "ELECTRICAL_DB"
         low = title_and_headers.lower()
         for skind, words in SCHEDULE_TITLE_HINTS.items():
             if any(w in low for w in words):
                 return skind
         return "GENERIC"
+
+    # 0. Parse native unexploded AutoCAD ACAD_TABLE entities first
+    acad_tables, sched_idx = _extract_native_acad_tables(doc, start_idx=1, classify_fn=_classify_sched)
+    schedules.extend(acad_tables)
 
     # 1. Reconstruct hand-drawn orthogonal line-grid tables
     horiz_segments: list[tuple[float, float, float]] = []  # (y, x_min, x_max)
@@ -630,7 +867,6 @@ def reconstruct_cad_schedules(
         key = (round(xmin / tol), round(xmax / tol))
         span_groups[key].append((y, xmin, xmax))
 
-    sched_idx = 1
     for entries in span_groups.values():
         if len(entries) < 4:
             continue
@@ -736,6 +972,7 @@ def reconstruct_cad_schedules(
         )
         sched_idx += 1
 
+    enrich_electrical_schedules(schedules)
     return schedules
 
 
