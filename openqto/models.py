@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -9,6 +10,13 @@ DefectSeverity = Literal["BLOCKER", "HIGH", "MEDIUM", "INFO"]
 LayerRoleHint = Literal["CANDIDATE_TAKEOFF", "CANDIDATE_ANNOTATION", "XREF_BACKGROUND", "AMBIGUOUS"]
 LayerDisposition = Literal["MAPPED", "EXCLUDED", "DEFERRED"]
 ViewType = Literal["PLAN", "ELEVATION", "SECTION", "DETAIL", "SCHEDULE", "MODEL_3D", "UNKNOWN"]
+QuantityProvenance = Literal["Measured", "Calculated", "Estimated", "Unresolved"]
+VALID_QUANTITY_PROVENANCES: tuple[QuantityProvenance, ...] = (
+    "Measured",
+    "Calculated",
+    "Estimated",
+    "Unresolved",
+)
 MeasurementMode = Literal[
     "raw_length",
     "paired_centerline_length",
@@ -21,6 +29,7 @@ MeasurementMode = Literal[
     "electrical_device_drop",
     "electrical_section_riser",
     "electrical_circuit_wire",
+    "unresolved_quarantine",
     "ifc_net_volume",
     "ifc_net_area",
     "ifc_length",
@@ -28,6 +37,100 @@ MeasurementMode = Literal[
 ]
 ApprovalMode = Literal["STRICT_EITL", "DELEGATED_BEST_PRACTICES"]
 VisualProofMode = Literal["embedded_summary", "per_zone_crops", "links_only"]
+
+_DIRECTLY_MEASURED_MODES = frozenset(
+    {
+        "raw_length",
+        "paired_centerline_length",
+        "closed_polygon_area",
+        "hatch_area",
+        "block_count",
+        "entity_count",
+        "ifc_net_volume",
+        "ifc_net_area",
+        "ifc_length",
+        "ifc_count",
+    }
+)
+_CALCULATED_MODES = frozenset(
+    {
+        "vertical_wall_area",
+        "volume_extruded",
+        "electrical_device_drop",
+        "electrical_section_riser",
+    }
+)
+
+
+def classify_quantity_provenance(
+    measurement_mode: str,
+    *,
+    is_unresolved: bool = False,
+    metadata: dict[str, Any] | None = None,
+) -> QuantityProvenance:
+    """Deterministically classifies a takeoff item into Measured, Calculated, or Unresolved.
+
+    Hard Policy Invariant (SIG-OQ-003 Decision #1 Option A): The engine NEVER emits 'Estimated'
+    rows (Estimated is hard-locked to 0 rows across all OpenQTO outputs).
+    """
+    meta = metadata or {}
+    mode = str(measurement_mode or "").strip()
+    if is_unresolved or bool(meta.get("unresolved", False)) or mode == "unresolved_quarantine":
+        return "Unresolved"
+    if mode in _DIRECTLY_MEASURED_MODES:
+        return "Measured"
+    if mode in _CALCULATED_MODES:
+        return "Calculated"
+    if mode == "electrical_circuit_wire":
+        cat = str(meta.get("electrical_category") or "").strip()
+        fkind = str(meta.get("formula_kind") or "").strip()
+        if (
+            cat in ("Wire", "CPC / Earth", "Vertical Drops", "Risers")
+            or fkind in ("wire_core_expansion", "linked_group_subtotal", "tail_param_ref", "device_drop", "section_riser")
+            or bool(meta.get("has_linked_verticals", False))
+            or bool(meta.get("include_tail", False))
+        ):
+            return "Calculated"
+        return "Measured"
+    return "Calculated"
+
+
+def assert_zero_estimated_provenance(provenances: Sequence[str]) -> None:
+    """Hard engine invariant proving 0 rows carry the 'Estimated' provenance tier."""
+    for p in provenances:
+        p_norm = str(p or "").strip()
+        if p_norm not in VALID_QUANTITY_PROVENANCES:
+            raise ValueError(f"Invalid quantity_provenance '{p_norm}'. Expected one of {VALID_QUANTITY_PROVENANCES}.")
+        if p_norm == "Estimated":
+            raise ValueError(
+                "Engine invariant violation: 'Estimated' quantity_provenance is hard-locked to 0 rows "
+                "(OpenQTO forbids silent estimation; flag missing geometry as 'Unresolved' with 0.00 quantity)."
+            )
+
+
+def build_quantity_provenance_summary(
+    groups: Sequence[QTOGroupSummary],
+    ledger_rows: Sequence[QTOEntityRow],
+) -> dict[str, Any]:
+    """Builds the canonical 4-tier provenance summary and enforces the zero-Estimated engine invariant."""
+    assert_zero_estimated_provenance([g.quantity_provenance for g in groups])
+    assert_zero_estimated_provenance([r.quantity_provenance for r in ledger_rows])
+
+    summary: dict[str, Any] = {
+        tier: {"groups": 0, "rows": 0, "net_qty_by_unit": {}}
+        for tier in VALID_QUANTITY_PROVENANCES
+    }
+    for grp in groups:
+        t = grp.quantity_provenance
+        entry = summary[t]
+        entry["groups"] += 1
+        u = str(grp.unit or "").strip()
+        if u:
+            prev = float(entry["net_qty_by_unit"].get(u, 0.0))
+            entry["net_qty_by_unit"][u] = round(prev + float(grp.net_total or 0.0), 4)
+    for row in ledger_rows:
+        summary[row.quantity_provenance]["rows"] += 1
+    return summary
 
 
 class EITLGateError(RuntimeError):
@@ -255,6 +358,7 @@ class QTOEntityRow:
     proof_image_rel: str = ""
     notes: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    quantity_provenance: QuantityProvenance = "Measured"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -278,6 +382,7 @@ class QTOGroupSummary:
     decision_source: str
     proof_images: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    quantity_provenance: QuantityProvenance = "Measured"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -1227,6 +1227,13 @@ QA_FLAG_PALETTE: dict[str, dict[str, str]] = {
         "label": "Unmatched Plan Circuit",
         "slug": "unmatched_plan_circuit",
     },
+    "UNLINKED_CIRCUIT_TO_DB": {
+        "color": "#EA580C",
+        "fill": "#FFF7ED",
+        "marker": "P",
+        "label": "Unlinked Circuit (No DB)",
+        "slug": "unlinked_circuit_to_db",
+    },
     "MISSING_PLAN_CIRCUIT": {
         "color": "#7C3AED",
         "fill": "#F5F3FF",
@@ -1254,6 +1261,20 @@ QA_FLAG_PALETTE: dict[str, dict[str, str]] = {
         "marker": "o",
         "label": "Incomplete Route / Homerun Not Drawn",
         "slug": "incomplete_or_estimated_route",
+    },
+    "SYSTEM_TYPE_MIXING": {
+        "color": "#881337",
+        "fill": "#FFF1F2",
+        "marker": "*",
+        "label": "System Type Mixing (N/E/CBS)",
+        "slug": "system_type_mixing",
+    },
+    "DB_SCHEDULE_UNEXTRACTED": {
+        "color": "#475569",
+        "fill": "#F8FAFC",
+        "marker": "v",
+        "label": "DB Schedule Unextracted",
+        "slug": "db_schedule_unextracted",
     },
 }
 
@@ -1375,6 +1396,12 @@ def render_electrical_qa_proofs(
                     lbl = f"{fid} {ref_s}: BROKEN ROUTE"
                 elif code == "UNASSIGNED_SYMBOL":
                     lbl = f"{fid} {tag_core}: {fl.get('plan_count') or ''} Unassigned".strip()
+                elif code == "UNLINKED_CIRCUIT_TO_DB":
+                    lbl = f"{fid} {ref_s}: No Parent DB"
+                elif code == "SYSTEM_TYPE_MIXING":
+                    lbl = f"{fid} {ref_s}: System Mixing"
+                elif code == "DB_SCHEDULE_UNEXTRACTED":
+                    lbl = f"{fid} DB Schedule Unextracted"
                 elif code == "MISSING_PLAN_CIRCUIT":
                     lbl = f"{fid} {ref_s}: Missing on Plan"
                 else:
@@ -1464,6 +1491,7 @@ def render_electrical_qa_proofs(
     for fl in flags:
         by_code.setdefault(str(fl.get("code") or ""), []).append(fl)
 
+    by_code_png: dict[str, str] = {}
     for code, code_flags in by_code.items():
         spec = QA_FLAG_PALETTE.get(code)
         if not spec:
@@ -1473,11 +1501,21 @@ def render_electrical_qa_proofs(
             code_flags,
             cls_png,
             f"Electrical QA - {spec['label']} ({len(code_flags)} Flag{'s' if len(code_flags) != 1 else ''})",
-            full_plan=(code == "MISSING_PLAN_CIRCUIT"),
+            full_plan=(code in ("MISSING_PLAN_CIRCUIT", "DB_SCHEDULE_UNEXTRACTED")),
         )
         generated_paths.append(cls_path)
+        by_code_png[code] = cls_path
         for fl in code_flags:
             fl["proof_image"] = cls_path
+
+    # Link per-check proof images in the 6-check Pre-Delivery Validation scorecard
+    pdv = qa_report.get("pre_delivery_validation")
+    if isinstance(pdv, dict):
+        for chk in pdv.get("checks") or []:
+            if not isinstance(chk, dict) or int(chk.get("defect_count", 0) or 0) <= 0:
+                continue
+            matched_png = next((by_code_png[fc] for fc in (chk.get("flag_codes") or []) if fc in by_code_png), "")
+            chk["proof_image"] = matched_png or ov_path
 
     qa_report["overview_proof_image"] = ov_path
     qa_report["proof_images"] = generated_paths

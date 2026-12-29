@@ -99,6 +99,7 @@ AVAILABLE_FIELD_META: dict[str, dict[str, Any]] = {
     "deduction_qty": {"default_label": "Deductions", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 13, "max_w": 16},
     "net_qty": {"default_label": "Net Qty", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 13, "max_w": 16},
     "unit": {"default_label": "Unit", "kind": "text", "align": "center", "min_w": 9, "max_w": 12},
+    "quantity_provenance": {"default_label": "Provenance", "kind": "text", "align": "center", "min_w": 13, "max_w": 18},
     "dimension_source": {"default_label": "Measurement Basis", "kind": "text", "align": "reading", "min_w": 18, "max_w": 38},
     "decision_source": {"default_label": "Source", "kind": "text", "align": "reading", "min_w": 16, "max_w": 28},
     "electrical_system": {"default_label": "System", "kind": "text", "align": "center", "min_w": 12, "max_w": 22},
@@ -139,27 +140,99 @@ def _localize_electrical_category(raw_cat: str, *, is_rtl: bool) -> str:
     }.get(c, c)
 
 
+def _localize_quantity_provenance(raw_prov: str, *, is_rtl: bool) -> str:
+    p = (raw_prov or "").strip()
+    if not p:
+        return ""
+    if not is_rtl:
+        return p
+    return {
+        "Measured": "مقاس",
+        "Calculated": "محسوب",
+        "Estimated": "تقديري",
+        "Unresolved": "غير محلول",
+    }.get(p, p)
+
+
 def _localize_qa_flag_label(code: str, sub_code: str, *, is_rtl: bool) -> str:
     eff = (sub_code or code or "").upper()
     if is_rtl:
         return {
             "UNMATCHED_PLAN_CIRCUIT": "دائرة بالمخطط غير موجودة بجدول الأحمال",
+            "UNLINKED_CIRCUIT_TO_DB": "دائرة غير مربوطة بلوحة توزيع",
             "MISSING_PLAN_CIRCUIT": "دائرة بجدول الأحمال مفقودة من المخطط",
             "CIRCUIT_POINT_COUNT_MISMATCH": "اختلاف عدد النقاط بين المخطط وجدول الأحمال",
             "UNASSIGNED_SYMBOL": "رمز كهربائي غير مربوط بدائرة",
             "HOMERUN_NOT_DRAWN": "هوم ران غير مرسوم (0.00 م مضافة)",
             "BROKEN_DRAWN_ROUTE": "انقطاع في المسار المرسوم",
             "INCOMPLETE_OR_ESTIMATED_ROUTE": "مسار غير مكتمل (0.00 م مضافة)",
+            "SYSTEM_TYPE_MIXING": "خلط بين أنظمة العادي والطوارئ والبطارية المركزية",
+            "DB_SCHEDULE_UNEXTRACTED": "تعذر استخراج دوائر جدول الأحمال",
         }.get(eff, eff)
     return {
         "UNMATCHED_PLAN_CIRCUIT": "Unmatched Plan Circuit",
+        "UNLINKED_CIRCUIT_TO_DB": "Unlinked Circuit (No Parent DB)",
         "MISSING_PLAN_CIRCUIT": "Missing Plan Circuit (In DB)",
         "CIRCUIT_POINT_COUNT_MISMATCH": "Circuit Point Count Mismatch",
         "UNASSIGNED_SYMBOL": "Unassigned Symbol",
         "HOMERUN_NOT_DRAWN": "Homerun Not Drawn (0.00 m added)",
         "BROKEN_DRAWN_ROUTE": "Broken Drawn Route",
         "INCOMPLETE_OR_ESTIMATED_ROUTE": "Incomplete Route (0.00 m added)",
+        "SYSTEM_TYPE_MIXING": "System Type Mixing (N/E/CBS)",
+        "DB_SCHEDULE_UNEXTRACTED": "DB Load Schedule Unextracted",
     }.get(eff, eff)
+
+def _localize_qa_flag_detail(fl: dict[str, Any], *, is_rtl: bool) -> str:
+    """Returns concise localized QA flag audit details in Arabic RTL while preserving custom/hostile payloads for safe escaping."""
+    raw_msg = str(fl.get("message") or "").strip()
+    if not is_rtl:
+        return raw_msg
+    # Keep already-Arabic text or formula-trigger strings intact so _set_safe_excel_text escapes them transparently
+    if raw_msg and (
+        re.search(r"[\u0600-\u06FF]", raw_msg)
+        or raw_msg[0] in ("=", "+", "@")
+        or (raw_msg[0] == "-" and len(raw_msg) > 1)
+    ):
+        return raw_msg
+    code = str(fl.get("code") or "").upper()
+    sub = str(fl.get("sub_code") or "").upper()
+    eff = sub or code
+    pid = str(fl.get("panel_id") or "")
+    cno = str(fl.get("circuit_no") or "")
+    lyr = str(fl.get("layer_or_class") or "")
+    sid = str(fl.get("schedule_id") or "")
+    ref_txt = f"{pid}/{cno}" if (pid and cno) else (cno or pid or lyr or sid or str(fl.get("flag_id") or ""))
+    sys_raw = str(fl.get("electrical_system") or "")
+    sys_loc = _localize_electrical_system(sys_raw, is_rtl=True) if sys_raw else ""
+    p_cnt = fl.get("plan_count")
+    s_cnt = fl.get("schedule_count")
+
+    if eff == "UNASSIGNED_SYMBOL":
+        if p_cnt is not None:
+            return f"رُصد {p_cnt} رمز كهربائي غير مربوط بدائرة على الطبقة {lyr or ref_txt} (كمية مخمنة 0.00)."
+        return f"رمز كهربائي غير مربوط بدائرة على الطبقة {lyr or ref_txt} (كمية مخمنة 0.00)."
+    if eff == "UNLINKED_CIRCUIT_TO_DB":
+        return f"الدائرة الكهربائية {ref_txt} غير مربوطة بلوحة توزيع أو رقم دائرة في جدول الأحمال."
+    if eff == "UNMATCHED_PLAN_CIRCUIT":
+        return f"الدائرة {ref_txt} على المخطط غير موجودة في جدول أحمال اللوحة."
+    if eff == "MISSING_PLAN_CIRCUIT":
+        sched_note = f" ({sid})" if sid else ""
+        return f"الدائرة الفعّالة {ref_txt} بجدول الأحمال{sched_note} غير مرسومة على مخطط الكهرباء."
+    if eff == "CIRCUIT_POINT_COUNT_MISMATCH" and p_cnt is not None and s_cnt is not None:
+        return f"الدائرة {ref_txt}: عدد النقاط على المخطط ({p_cnt}) يختلف عن جدول الأحمال ({s_cnt})."
+    if eff == "HOMERUN_NOT_DRAWN":
+        return f"الدائرة {ref_txt}: مسار الهوم ران إلى اللوحة غير مرسوم (0.00 م مضافة للكميات المقاسة)."
+    if eff == "BROKEN_DRAWN_ROUTE":
+        return f"الدائرة {ref_txt}: يوجد انقطاع في المسار المرسوم على اللوحة (0.00 م مضافة للكميات المقاسة)."
+    if eff == "INCOMPLETE_OR_ESTIMATED_ROUTE":
+        return f"الدائرة {ref_txt}: مسار غير مكتمل على اللوحة (0.00 م مضافة للكميات المقاسة)."
+    if eff == "SYSTEM_TYPE_MIXING":
+        sys_part = f" ({sys_loc})" if sys_loc else ""
+        return f"خلط بين أنظمة العادي والطوارئ والبطارية المركزية{sys_part} في {ref_txt}."
+    if eff == "DB_SCHEDULE_UNEXTRACTED":
+        return f"جدول الأحمال ({sid or ref_txt}) لم يُستخرج منه أي دوائر؛ الفحوص #2 و#3 و#5 تتطلب مراجعة المهندس."
+    return raw_msg
+
 
 MAX_DETAIL_ROWS_PER_GROUP = 120
 
@@ -175,14 +248,104 @@ def _set_safe_excel_text(cell: Any, text: str, *, is_rtl: bool = False) -> str:
 
 
 def _clean_display_text(text: str, *, is_rtl: bool = False) -> str:
-    """Strips em-dashes, pipe separators, and robotic AI-fluff qualifiers from any user-facing cell text."""
+    """Strips em-dashes, pipe separators, control whitespace, and robotic AI-fluff qualifiers from any user-facing cell text."""
     s = str(text or "")
+    s = re.sub(r"[\r\n\t]+", " ", s)
     s = s.replace("\u2014", " - ")
     sep = "، " if is_rtl else ", "
     s = re.sub(r"\s*\|\s*", sep, s)
     s = re.sub(r"\s*\((?:معادلات حية|Live Formulas)\)\s*", " ", s, flags=re.IGNORECASE)
     s = re.sub(r" {2,}", " ", s)
     return s.strip()
+
+
+def _write_safe_or_blank(cell: Any, text: Any, *, is_rtl: bool = False) -> str:
+    """Writes sanitized non-formula text into an openpyxl cell, or leaves it blank (None) when empty."""
+    cleaned = _clean_display_text(str(text or ""), is_rtl=is_rtl)
+    if not cleaned:
+        cell.value = None
+        return ""
+    return _set_safe_excel_text(cell, cleaned, is_rtl=is_rtl)
+
+
+def _infer_ar_electrical_discipline(groups: Sequence[QTOGroupSummary]) -> str:
+    """Finds the primary Arabic electrical discipline used by mapped groups so unresolved rows match Summary rollups."""
+    elec_modes = {"electrical_device_drop", "electrical_section_riser", "electrical_circuit_wire"}
+    counts: dict[str, int] = defaultdict(int)
+    for g in groups:
+        if g.measurement_mode == "unresolved_quarantine":
+            continue
+        d_txt = str(g.discipline or "").strip()
+        if not d_txt or not re.search(r"[\u0600-\u06FF]", d_txt):
+            continue
+        if (
+            g.measurement_mode in elec_modes
+            or any(k in d_txt for k in ("كهرب", "كهروميكانيك"))
+            or bool((g.metadata or {}).get("electrical_system"))
+        ):
+            counts[d_txt] += 1
+    if counts:
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+    return "أعمال كهربائية"
+
+
+def _infer_ar_location_fallback(groups: Sequence[QTOGroupSummary]) -> str:
+    """Finds the primary Arabic location/storey used by mapped groups on the current sheet."""
+    counts: dict[str, int] = defaultdict(int)
+    for g in groups:
+        if g.measurement_mode == "unresolved_quarantine":
+            continue
+        l_txt = str(g.location_storey or "").strip()
+        if l_txt and l_txt != "Main Level" and re.search(r"[\u0600-\u06FF]", l_txt):
+            counts[l_txt] += 1
+    if counts:
+        return max(counts.items(), key=lambda kv: kv[1])[0]
+    return "المستوى الرئيسي"
+
+
+def _unresolved_display_field(
+    obj: QTOGroupSummary | QTOEntityRow,
+    fld: str,
+    raw_val: str,
+    *,
+    is_rtl: bool,
+    fallback_ar_elec_disc: str,
+    fallback_ar_loc: str,
+) -> str:
+    """Localizes unresolved_quarantine fields cleanly on Arabic RTL workbooks without mutating hostile custom data."""
+    if not is_rtl or getattr(obj, "measurement_mode", "") != "unresolved_quarantine":
+        return raw_val
+    meta = getattr(obj, "metadata", None) or {}
+    has_ar = bool(re.search(r"[\u0600-\u06FF]", raw_val))
+    if fld == "discipline":
+        if raw_val.strip().lower() == "electrical" or not has_ar:
+            return fallback_ar_elec_disc
+        return raw_val
+    if fld == "location_storey":
+        if raw_val.strip().lower() == "main level":
+            return fallback_ar_loc
+        return raw_val
+    if fld in ("group_title", "title"):
+        if has_ar:
+            return raw_val
+        qa_code = str(meta.get("qa_flag_code") or getattr(obj, "entity_type", "") or "")
+        qa_sub = str(meta.get("qa_sub_code") or "")
+        if not qa_code:
+            m_raw = re.match(r"^\s*Unresolved\s*[-:]\s*([A-Z0-9_]+)\s*(?:\((.+)\))?\s*$", raw_val)
+            if m_raw:
+                qa_code = m_raw.group(1)
+        ref_lbl = str(meta.get("qa_ref_label") or getattr(obj, "layer_or_class", "") or getattr(obj, "code", "") or "")
+        loc_lbl = _localize_qa_flag_label(qa_code, qa_sub, is_rtl=True) if (qa_code or qa_sub) else "بند غير محلول"
+        return f"غير محلول - {loc_lbl} ({ref_lbl})" if ref_lbl else f"غير محلول - {loc_lbl}"
+    if fld == "dimension_source":
+        if not has_ar:
+            return "محجور بفحص ما قبل التسليم (كمية مخمنة 0.00)"
+        return raw_val
+    if fld == "decision_source":
+        if not has_ar:
+            return "بوابة التحقق قبل التسليم"
+        return raw_val
+    return raw_val
 
 
 def _num_format_for_value(val: float, default_fmt: str, *, integer_preferred: bool = False) -> str:
@@ -731,12 +894,13 @@ def _compact_high_density_rows(g_rows: list[QTOEntityRow]) -> list[QTOEntityRow]
                 proof_image_rel=first.proof_image_rel,
                 notes=f"{len(b_rows)} entities in {b_key}",
                 metadata=preserved_meta,
+                quantity_provenance=first.quantity_provenance,
             )
         )
     return compacted + special_rows
 
 
-def build_adaptive_default_sheet_spec(result: QTOResult) -> dict[str, Any]:
+def build_adaptive_default_sheet_spec(result: QTOResult, *, is_rtl: bool = False) -> dict[str, Any]:
     rows = result.ledger_rows
     has_code = any(bool(r.code.strip()) for r in rows)
     has_grid = any(bool(r.grid_ref.strip()) for r in rows)
@@ -749,35 +913,39 @@ def build_adaptive_default_sheet_spec(result: QTOResult) -> dict[str, Any]:
 
     cols: list[dict[str, str]] = []
     if has_code:
-        cols.append({"field": "code", "label": "Code"})
-    cols.append({"field": "location_storey", "label": "Storey / Location"})
+        cols.append({"field": "code", "label": "الكود" if is_rtl else "Code"})
+    cols.append({"field": "location_storey", "label": "الدور / الموقع" if is_rtl else "Storey / Location"})
     if has_grid:
-        cols.append({"field": "grid_ref", "label": "Grid"})
+        cols.append({"field": "grid_ref", "label": "المحور" if is_rtl else "Grid"})
     if has_room:
-        cols.append({"field": "room_ref", "label": "Room / Zone"})
-    cols.append({"field": "group_title", "label": "Element Description"})
-    cols.append({"field": "entity_handle_or_id", "label": "Handle / GlobalId"})
-    cols.append({"field": "count", "label": "Count"})
+        cols.append({"field": "room_ref", "label": "الفراغ / المنطقة" if is_rtl else "Room / Zone"})
+    cols.append({"field": "group_title", "label": "بيان البند" if is_rtl else "Element Description"})
+    cols.append({"field": "entity_handle_or_id", "label": "المرجع" if is_rtl else "Handle / GlobalId"})
+    cols.append({"field": "count", "label": "العدد" if is_rtl else "Count"})
     if has_len:
-        cols.append({"field": "length_m", "label": "Length (m)"})
+        cols.append({"field": "length_m", "label": "الطول (م)" if is_rtl else "Length (m)"})
     if has_w:
-        cols.append({"field": "width_or_thk_m", "label": "Width/Thk (m)"})
+        cols.append({"field": "width_or_thk_m", "label": "العرض / السُمك (م)" if is_rtl else "Width/Thk (m)"})
     if has_h:
-        cols.append({"field": "height_m", "label": "Height (m)"})
+        cols.append({"field": "height_m", "label": "الارتفاع (م)" if is_rtl else "Height (m)"})
     if has_ded:
-        cols.append({"field": "gross_qty", "label": "Gross Qty"})
-        cols.append({"field": "deduction_qty", "label": "Deductions"})
-    cols.append({"field": "net_qty", "label": "Net Qty"})
-    cols.append({"field": "unit", "label": "Unit"})
-    cols.append({"field": "dimension_source", "label": "Measurement Basis"})
+        cols.append({"field": "gross_qty", "label": "الكمية الإجمالية" if is_rtl else "Gross Qty"})
+        cols.append({"field": "deduction_qty", "label": "الخصومات" if is_rtl else "Deductions"})
+    cols.append({"field": "net_qty", "label": "الكمية الصافية" if is_rtl else "Net Qty"})
+    cols.append({"field": "unit", "label": "الوحدة" if is_rtl else "Unit"})
+    cols.append({"field": "quantity_provenance", "label": "مصدر الكمية" if is_rtl else "Provenance"})
+    cols.append({"field": "dimension_source", "label": "مرجع القياس" if is_rtl else "Measurement Basis"})
     if has_proofs:
-        cols.append({"field": "proof_link", "label": "Visual Proof"})
+        cols.append({"field": "proof_link", "label": "صورة الإثبات" if is_rtl else "Visual Proof"})
 
     src_stems = ", ".join(Path(p).stem for p in result.source_files)
+    default_banner = (
+        f"حصر الكميات - {src_stems}" if (is_rtl and src_stems) else ("حصر الكميات" if is_rtl else (f"Quantity Take-Off - {src_stems}" if src_stems else "Quantity Take-Off"))
+    )
     return {
-        "sheet_title": "QTO_Sheet",
-        "rtl": False,
-        "banner_title": f"Quantity Take-Off - {src_stems}" if src_stems else "Quantity Take-Off",
+        "sheet_title": "حصر_الكميات" if is_rtl else "QTO_Sheet",
+        "rtl": is_rtl,
+        "banner_title": default_banner,
         "collapse_detail_rows": False,
         "columns": cols,
     }
@@ -916,11 +1084,15 @@ def _populate_qto_detail_worksheet(
     electrical_parameters: list[dict[str, Any]] | None = None,
     electrical_disclosure: bool = False,
     electrical_qa_audit: dict[str, Any] | None = None,
+    fallback_ar_elec_disc: str = "",
 ) -> dict[str, Any]:
     """Populates a calm, uncluttered detail QTO worksheet and returns group subtotal cell references for summary linking."""
     ws.views.sheetView[0].showGridLines = False
     ws.sheet_view.rightToLeft = is_rtl
     ws.sheet_properties.outlinePr.summaryBelow = False
+
+    ar_elec_disc = fallback_ar_elec_disc or (_infer_ar_electrical_discipline(groups) if is_rtl else "Electrical")
+    ar_loc_fallback = _infer_ar_location_fallback(groups) if is_rtl else "Main Level"
 
     elec_params = list(electrical_parameters or [])
     qa_audit = dict(electrical_qa_audit or {})
@@ -937,7 +1109,7 @@ def _populate_qto_detail_worksheet(
 
     # Row 1: Single clean Title ONLY (no bloated metadata subtitle at the top)
     ws.merge_cells(f"A1:{last_col_letter}1")
-    ws["A1"].value = _clean_display_text(sheet_heading, is_rtl=is_rtl)
+    _set_safe_excel_text(ws["A1"], sheet_heading, is_rtl=is_rtl)
     _style_merged_range(
         ws,
         f"A1:{last_col_letter}1",
@@ -1023,12 +1195,14 @@ def _populate_qto_detail_worksheet(
             p_label = _clean_display_text(str(p_item.get("label") or rid), is_rtl=is_rtl)
             p_ev = _clean_display_text(str(p_item.get("evidence_basis") or ""), is_rtl=is_rtl)
 
-            c1 = ws.cell(row=pr, column=1, value=rid)
+            c1 = ws.cell(row=pr, column=1)
+            _write_safe_or_blank(c1, rid, is_rtl=is_rtl)
             c1.font = pal["data_font"]
             c1.alignment = pal["align_center"]
             c1.border = pal["data_border"]
 
-            c2 = ws.cell(row=pr, column=2, value=p_label)
+            c2 = ws.cell(row=pr, column=2)
+            _write_safe_or_blank(c2, p_label, is_rtl=is_rtl)
             c2.font = pal["data_font"]
             c2.alignment = reading_align
             c2.border = pal["data_border"]
@@ -1107,7 +1281,8 @@ def _populate_qto_detail_worksheet(
                     c_tail.value = 0.0
                     c_tail.font = pal["note_font"]
 
-            c_ev = ws.cell(row=pr, column=basis_col_idx, value=p_ev or None)
+            c_ev = ws.cell(row=pr, column=basis_col_idx)
+            _write_safe_or_blank(c_ev, p_ev, is_rtl=is_rtl)
             c_ev.font = pal["note_font"]
             c_ev.alignment = reading_align
             c_ev.border = pal["data_border"]
@@ -1134,7 +1309,8 @@ def _populate_qto_detail_worksheet(
 
     # Main QTO Table Header Row: Soft Light-Grey Header Row with Thin Bottom Hairline Only & Matching Column Alignments
     for c_idx, c_meta in enumerate(active_cols, start=1):
-        cell = ws.cell(row=table_header_row, column=c_idx, value=_clean_display_text(c_meta["label"], is_rtl=is_rtl))
+        cell = ws.cell(row=table_header_row, column=c_idx)
+        _write_safe_or_blank(cell, c_meta["label"], is_rtl=is_rtl)
         cell.fill = pal["header_fill"]
         cell.font = pal["hdr_font"]
         cell.border = pal["header_border"]
@@ -1201,26 +1377,77 @@ def _populate_qto_detail_worksheet(
             elif fld in ("length_m", "width_or_thk_m", "height_m"):
                 cell.value = None
             elif fld == "group_title":
-                clean_t = _clean_display_text(grp.title, is_rtl=is_rtl)
-                cell.value = f"{clean_t} ({grp.item_count})" if grp.item_count > 1 else clean_t
+                raw_t = _unresolved_display_field(
+                    grp,
+                    "group_title",
+                    grp.title,
+                    is_rtl=is_rtl,
+                    fallback_ar_elec_disc=ar_elec_disc,
+                    fallback_ar_loc=ar_loc_fallback,
+                )
+                clean_t = _clean_display_text(raw_t, is_rtl=is_rtl)
+                disp_t = f"{clean_t} ({grp.item_count})" if grp.item_count > 1 else clean_t
+                _write_safe_or_blank(cell, disp_t, is_rtl=is_rtl)
             elif fld == "code":
-                cell.value = _clean_display_text(grp.code, is_rtl=is_rtl) or None
+                _write_safe_or_blank(cell, grp.code, is_rtl=is_rtl)
             elif fld == "discipline":
-                cell.value = _clean_display_text(grp.discipline, is_rtl=is_rtl)
+                disp_d = _unresolved_display_field(
+                    grp,
+                    "discipline",
+                    grp.discipline,
+                    is_rtl=is_rtl,
+                    fallback_ar_elec_disc=ar_elec_disc,
+                    fallback_ar_loc=ar_loc_fallback,
+                )
+                _write_safe_or_blank(cell, disp_d, is_rtl=is_rtl)
             elif fld == "location_storey":
-                cell.value = _clean_display_text(grp.location_storey, is_rtl=is_rtl)
+                disp_loc = _unresolved_display_field(
+                    grp,
+                    "location_storey",
+                    grp.location_storey,
+                    is_rtl=is_rtl,
+                    fallback_ar_elec_disc=ar_elec_disc,
+                    fallback_ar_loc=ar_loc_fallback,
+                )
+                _write_safe_or_blank(cell, disp_loc, is_rtl=is_rtl)
             elif fld == "layer_or_class":
-                cell.value = grp.layer_or_class
+                _write_safe_or_blank(cell, grp.layer_or_class, is_rtl=is_rtl)
             elif fld == "unit":
-                cell.value = grp.unit
+                _write_safe_or_blank(cell, grp.unit, is_rtl=is_rtl)
+            elif fld == "quantity_provenance":
+                _write_safe_or_blank(cell, _localize_quantity_provenance(grp.quantity_provenance, is_rtl=is_rtl), is_rtl=is_rtl)
             elif fld == "dimension_source":
-                cell.value = _clean_display_text(grp.dimension_source, is_rtl=is_rtl)
+                disp_ds = _unresolved_display_field(
+                    grp,
+                    "dimension_source",
+                    grp.dimension_source,
+                    is_rtl=is_rtl,
+                    fallback_ar_elec_disc=ar_elec_disc,
+                    fallback_ar_loc=ar_loc_fallback,
+                )
+                _write_safe_or_blank(cell, disp_ds, is_rtl=is_rtl)
             elif fld == "decision_source":
-                cell.value = _clean_display_text(grp.decision_source, is_rtl=is_rtl)
+                disp_dec = _unresolved_display_field(
+                    grp,
+                    "decision_source",
+                    grp.decision_source,
+                    is_rtl=is_rtl,
+                    fallback_ar_elec_disc=ar_elec_disc,
+                    fallback_ar_loc=ar_loc_fallback,
+                )
+                _write_safe_or_blank(cell, disp_dec, is_rtl=is_rtl)
             elif fld == "electrical_system":
-                cell.value = _localize_electrical_system(str((grp.metadata or {}).get("electrical_system") or ""), is_rtl=is_rtl) or None
+                _write_safe_or_blank(
+                    cell,
+                    _localize_electrical_system(str((grp.metadata or {}).get("electrical_system") or ""), is_rtl=is_rtl),
+                    is_rtl=is_rtl,
+                )
             elif fld == "electrical_category":
-                cell.value = _localize_electrical_category(str((grp.metadata or {}).get("electrical_category") or ""), is_rtl=is_rtl) or None
+                _write_safe_or_blank(
+                    cell,
+                    _localize_electrical_category(str((grp.metadata or {}).get("electrical_category") or ""), is_rtl=is_rtl),
+                    is_rtl=is_rtl,
+                )
             elif fld == "proof_link":
                 if grp.proof_images:
                     p_path = Path(grp.proof_images[0])
@@ -1350,12 +1577,31 @@ def _populate_qto_detail_worksheet(
                 elif fld in ("electrical_system", "electrical_category"):
                     # Keep System & Category strictly on Group Subtotal rows so =SUMIFS over the Net Qty range never double-counts detail rows!
                     cell.value = None
+                elif fld == "quantity_provenance":
+                    # Show provenance on every detail row when Handle column distinguishes Group (blank) vs Detail (non-blank);
+                    # otherwise keep strictly on Group Subtotal rows so live =COUNTIFS / =SUMIFS never double-counts.
+                    if "entity_handle_or_id" in field_to_col:
+                        _write_safe_or_blank(
+                            cell,
+                            _localize_quantity_provenance(row_obj.quantity_provenance, is_rtl=is_rtl),
+                            is_rtl=is_rtl,
+                        )
+                    else:
+                        cell.value = None
                 elif fld == "entity_handle_or_id":
                     h_txt = _format_handle_ref(row_obj.entity_handle_or_id)
-                    cell.value = h_txt if h_txt else None
+                    _write_safe_or_blank(cell, h_txt, is_rtl=is_rtl)
                 else:
-                    s_val = _clean_display_text(str(getattr(row_obj, fld, "") or ""), is_rtl=is_rtl)
-                    cell.value = s_val if s_val else None
+                    raw_field_txt = str(getattr(row_obj, fld, "") or "")
+                    disp_field_txt = _unresolved_display_field(
+                        row_obj,
+                        fld,
+                        raw_field_txt,
+                        is_rtl=is_rtl,
+                        fallback_ar_elec_disc=ar_elec_disc,
+                        fallback_ar_loc=ar_loc_fallback,
+                    )
+                    _write_safe_or_blank(cell, disp_field_txt, is_rtl=is_rtl)
 
             ws.row_dimensions[r_idx].outlineLevel = 1
             if collapse_details:
@@ -1573,6 +1819,8 @@ def _populate_qto_detail_worksheet(
 
     # Bidirectional Plan-vs-DB Load Schedule Cross-Check & Visual QA Flags Table (ZERO ESTIMATED_ROUTE column!)
     qa_section_rows: list[int] = []
+    qa_data_start_row: int | None = None
+    qa_data_end_row: int | None = None
     if qa_flags:
         q_row = extra_block_end_row + 2
         q_title_rng = f"A{q_row}:{last_col_letter}{q_row}"
@@ -1613,6 +1861,7 @@ def _populate_qto_detail_worksheet(
             ec.border = pal["header_border"]
         qa_section_rows.append(q_row)
         q_row += 1
+        qa_data_start_row = q_row
 
         for f_idx, fl in enumerate(qa_flags):
             q_border = pal["rollup_last_border"] if f_idx == len(qa_flags) - 1 else pal["data_border"]
@@ -1622,7 +1871,7 @@ def _populate_qto_detail_worksheet(
             c_no = str(fl.get("circuit_no") or "")
             ref_txt = f"{p_id}/{c_no}" if (p_id and c_no) else (c_no or p_id or str(fl.get("layer_or_class") or "-"))
             sys_txt = _localize_electrical_system(str(fl.get("electrical_system") or ""), is_rtl=is_rtl) or "-"
-            msg_txt = str(fl.get("message") or "")
+            msg_txt = _localize_qa_flag_detail(fl, is_rtl=is_rtl)
 
             qc1 = ws.cell(row=q_row, column=1)
             _set_safe_excel_text(qc1, fid, is_rtl=is_rtl)
@@ -1670,6 +1919,7 @@ def _populate_qto_detail_worksheet(
             for ex_c in range(7, sheet_col_count + 1):
                 ws.cell(row=q_row, column=ex_c, value=None).border = q_border
             qa_section_rows.append(q_row)
+            qa_data_end_row = q_row
             q_row += 1
         extra_block_end_row = q_row - 1
 
@@ -1853,6 +2103,17 @@ def _populate_qto_detail_worksheet(
         "detail_rows_rendered": rendered_detail_rows,
         "formula_parity_checks": formula_parity_checks,
         "formula_fallbacks": formula_mismatches,
+        "sheet_range": {
+            "sheet_title": ws.title,
+            "tbl_start": table_header_row + 1,
+            "tbl_end": last_table_row,
+            "prov_col": get_column_letter(field_to_col["quantity_provenance"]) if "quantity_provenance" in field_to_col else "",
+            "handle_col": get_column_letter(field_to_col["entity_handle_or_id"]) if "entity_handle_or_id" in field_to_col else "",
+            "unit_col": get_column_letter(field_to_col["unit"]) if "unit" in field_to_col else "",
+            "net_col": net_col_letter,
+            "qa_start": qa_data_start_row,
+            "qa_end": qa_data_end_row,
+        },
     }
 
 
@@ -1865,10 +2126,12 @@ def _populate_summary_worksheet(
     is_rtl: bool,
     active_license: LicenseInfo,
     pal: dict[str, Any],
+    fallback_ar_elec_disc: str = "",
 ) -> None:
     """Renders Tab 1 Master Summary in Tufte/Few Minimal Horizontal style: clean title, live cross-sheet links, blue editable Floors, and =SUMIFS rollup."""
     ws.views.sheetView[0].showGridLines = False
     ws.sheet_view.rightToLeft = is_rtl
+    ar_elec_disc = fallback_ar_elec_disc or (_infer_ar_electrical_discipline(result.groups) if is_rtl else "Electrical")
 
     reading_align = pal["align_right"] if is_rtl else pal["align_left"]
     has_sys_split = any(
@@ -1900,7 +2163,7 @@ def _populate_summary_worksheet(
 
     # Row 1: Single Clean Title ONLY
     ws.merge_cells(f"A1:{last_col_letter}1")
-    ws["A1"].value = _clean_display_text(sheet_heading, is_rtl=is_rtl)
+    _set_safe_excel_text(ws["A1"], sheet_heading, is_rtl=is_rtl)
     _style_merged_range(
         ws,
         f"A1:{last_col_letter}1",
@@ -1934,7 +2197,23 @@ def _populate_summary_worksheet(
             scol: str = gl["net_col_letter"]
             q_sheet = _quote_sheet_ref(stitle)
 
-            clean_disc = _clean_display_text(grp.discipline, is_rtl=is_rtl)
+            disp_disc_raw = _unresolved_display_field(
+                grp,
+                "discipline",
+                grp.discipline,
+                is_rtl=is_rtl,
+                fallback_ar_elec_disc=ar_elec_disc,
+                fallback_ar_loc=p_sec.title,
+            )
+            clean_disc = _clean_display_text(disp_disc_raw, is_rtl=is_rtl)
+            disp_title_raw = _unresolved_display_field(
+                grp,
+                "title",
+                grp.title,
+                is_rtl=is_rtl,
+                fallback_ar_elec_disc=ar_elec_disc,
+                fallback_ar_loc=p_sec.title,
+            )
             rk = (clean_disc, grp.unit)
             if rk not in seen_rollup:
                 seen_rollup.add(rk)
@@ -1949,7 +2228,7 @@ def _populate_summary_worksheet(
                 _clean_display_text(grp.code, is_rtl=is_rtl) or None,
                 _clean_display_text(p_sec.title, is_rtl=is_rtl),
                 clean_disc,
-                _clean_display_text(grp.title, is_rtl=is_rtl),
+                _clean_display_text(disp_title_raw, is_rtl=is_rtl),
             ]
             if has_sys_split:
                 row_vals.append(_localize_electrical_system(str((grp.metadata or {}).get("electrical_system") or ""), is_rtl=is_rtl) or None)
@@ -1962,7 +2241,11 @@ def _populate_summary_worksheet(
                 f'=HYPERLINK("#{q_sheet}!A{srow}","{stitle.replace(chr(34), chr(34) * 2)}")',
             ])
             for c_idx, (cm, val) in enumerate(zip(cols, row_vals, strict=True), start=1):
-                cell = ws.cell(row=cur_row, column=c_idx, value=val)
+                cell = ws.cell(row=cur_row, column=c_idx)
+                if cm["kind"] == "text" and cm["key"] != "tab":
+                    _write_safe_or_blank(cell, val, is_rtl=is_rtl)
+                else:
+                    cell.value = val
                 cell.fill = pal["no_fill"]
                 cell.border = pal["data_border"]
                 cell.alignment = _col_alignment(cm["align"], is_rtl=is_rtl, pal=pal)
@@ -2028,11 +2311,11 @@ def _populate_summary_worksheet(
             row_border = pal["rollup_last_border"] if rk_idx == len(rollup_keys) - 1 else pal["data_border"]
 
             ws.merge_cells(f"A{r_cur}:C{r_cur}")
-            ws.cell(row=r_cur, column=1, value=disc)
+            _write_safe_or_blank(ws.cell(row=r_cur, column=1), disc, is_rtl=is_rtl)
             _style_merged_range(ws, f"A{r_cur}:C{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=reading_align, border=row_border)
 
             ws.merge_cells(f"D{r_cur}:E{r_cur}")
-            ws.cell(row=r_cur, column=4, value=unit)
+            _write_safe_or_blank(ws.cell(row=r_cur, column=4), unit, is_rtl=is_rtl)
             _style_merged_range(ws, f"D{r_cur}:E{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=pal["align_center"], border=row_border)
 
             ws.merge_cells(f"F{r_cur}:G{r_cur}")
@@ -2301,6 +2584,405 @@ def _populate_summary_worksheet(
     ws.oddFooter.center.size = 8
 
 
+def _populate_pre_delivery_validation_worksheet(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    *,
+    result: QTOResult,
+    pre_delivery_validation: dict[str, Any],
+    detail_sheet_ranges: list[dict[str, Any]],
+    out_xlsx_path: Path,
+    is_rtl: bool,
+    active_license: LicenseInfo,
+    pal: dict[str, Any],
+) -> None:
+    """Renders the dedicated Pre-Delivery Electrical Validation & 4-Tier Provenance Scorecard tab (EN & AR RTL)."""
+    ws.views.sheetView[0].showGridLines = False
+    ws.sheet_view.rightToLeft = is_rtl
+    reading_align = pal["align_right"] if is_rtl else pal["align_left"]
+    col5_align = Alignment(
+        horizontal="right" if is_rtl else "left",
+        vertical="center",
+        wrap_text=True,
+        indent=1,
+        readingOrder=2 if is_rtl else 0,
+    )
+    col4_num_align = Alignment(horizontal="right", vertical="center", indent=1)
+
+    col_count = 6
+    last_col_let = get_column_letter(col_count)
+
+    # Row 1: Title
+    ws.merge_cells(f"A1:{last_col_let}1")
+    ws["A1"].value = (
+        "التحقق الكهربائي قبل التسليم وتصنيف مصادر الكميات"
+        if is_rtl
+        else "Pre-Delivery Electrical Validation & Quantity Provenance"
+    )
+    _style_merged_range(
+        ws,
+        f"A1:{last_col_let}1",
+        font=pal["title_font"],
+        fill=pal["no_fill"],
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+    )
+
+    # Row 2: Live Readiness Formula Banner (Soft Gate Option A: PASS vs ACTION REQUIRED)
+    ws.merge_cells(f"A2:{last_col_let}2")
+    if is_rtl:
+        ws["A2"].value = (
+            '=IF(SUM(D6:D11)=0,'
+            '"اجتياز (PASS) - نجحت جميع الفحوص الستة قبل التسليم (بوابة ناعمة)",'
+            '"يتطلب مراجعة (ACTION REQUIRED) - "&COUNTIF(D6:D11,">0")&" من 6 فحوص تحتاج مراجعة المهندس (البنود غير المحلولة بقيمة 0.00)")'
+        )
+    else:
+        ws["A2"].value = (
+            '=IF(SUM(D6:D11)=0,'
+            '"PASS - All 6 Pre-Delivery Electrical Checks Passed (Soft Gate)",'
+            '"ACTION REQUIRED - "&COUNTIF(D6:D11,">0")&" of 6 Pre-Delivery Checks Require Engineer Review (Soft Gate - Unresolved Items at 0.00)")'
+        )
+    _style_merged_range(
+        ws,
+        f"A2:{last_col_let}2",
+        font=pal["group_font"],
+        fill=pal["header_fill"],
+        alignment=reading_align,
+        border=pal["header_border"],
+    )
+
+    # Row 3: Honest Phase 2A Granularity & Drawn-Runs-Only Disclosure
+    ws.merge_cells(f"A3:{last_col_let}3")
+    disc_txt = (
+        "نطاق التحقق: الفحصان #1 و#4 يراجعان القواعد والطبقات والرموز وجداول الأحمال المربوطة صراحةً (المرحلة 2A)، "
+        "وتُحفظ المسارات التخطيطية غير المرسومة (HOMERUN_NOT_DRAWN) بقيمة 0.00 م دون أي تخمين، مع السماح بكشافات الطوارئ ذات البطارية المدمجة على الدوائر العادية."
+        if is_rtl
+        else "Validation Scope: Checks #1 and #4 validate explicitly mapped/tagged rules, layers, blocks, and DB schedule references (Phase 2A scope). "
+        "Undrawn schematic homeruns stay at 0.00 m (Estimated = 0 rows locked); self-contained battery-pack emergency luminaires on Normal circuits are permitted."
+    )
+    ws["A3"].value = disc_txt
+    _style_merged_range(ws, f"A3:{last_col_let}3", font=pal["note_font"], fill=pal["no_fill"], alignment=reading_align)
+
+    # Row 5: Section 1 Header - 6-Check Pre-Delivery Validation Gate
+    chk_hdr_row = 5
+    chk_headers = [
+        ("رقم" if is_rtl else "Check #", "center"),
+        ("فحص ما قبل التسليم" if is_rtl else "Pre-Delivery Electrical Check", "reading"),
+        ("الحالة" if is_rtl else "Status", "center"),
+        ("عدد الملاحظات" if is_rtl else "Defect Count", "center"),
+        ("نطاق الفحص والمرجع" if is_rtl else "Scope & Verification Basis", "reading"),
+        ("إثبات بصري" if is_rtl else "Visual QA Proof", "center"),
+    ]
+    for ci, (hlbl, hal) in enumerate(chk_headers, start=1):
+        hc = ws.cell(row=chk_hdr_row, column=ci, value=hlbl)
+        hc.fill = pal["header_fill"]
+        hc.font = pal["hdr_font"]
+        hc.border = pal["header_border"]
+        hc.alignment = col5_align if ci == 5 else _col_alignment(hal, is_rtl=is_rtl, pal=pal)
+
+    # Map each check number to the exact localized QA Flag Type labels written in Col B of detail sheet QA tables
+    check_label_sets: dict[int, list[str]] = {
+        1: [_localize_qa_flag_label("UNASSIGNED_SYMBOL", "", is_rtl=is_rtl)],
+        2: [
+            _localize_qa_flag_label("UNLINKED_CIRCUIT_TO_DB", "", is_rtl=is_rtl),
+            _localize_qa_flag_label("UNMATCHED_PLAN_CIRCUIT", "", is_rtl=is_rtl),
+            _localize_qa_flag_label("DB_SCHEDULE_UNEXTRACTED", "", is_rtl=is_rtl),
+        ],
+        3: [
+            _localize_qa_flag_label("MISSING_PLAN_CIRCUIT", "", is_rtl=is_rtl),
+            _localize_qa_flag_label("DB_SCHEDULE_UNEXTRACTED", "", is_rtl=is_rtl),
+        ],
+        4: [
+            _localize_qa_flag_label("INCOMPLETE_OR_ESTIMATED_ROUTE", "HOMERUN_NOT_DRAWN", is_rtl=is_rtl),
+            _localize_qa_flag_label("INCOMPLETE_OR_ESTIMATED_ROUTE", "BROKEN_DRAWN_ROUTE", is_rtl=is_rtl),
+            _localize_qa_flag_label("INCOMPLETE_OR_ESTIMATED_ROUTE", "", is_rtl=is_rtl),
+        ],
+        5: [
+            _localize_qa_flag_label("CIRCUIT_POINT_COUNT_MISMATCH", "", is_rtl=is_rtl),
+            _localize_qa_flag_label("DB_SCHEDULE_UNEXTRACTED", "", is_rtl=is_rtl),
+        ],
+        6: [_localize_qa_flag_label("SYSTEM_TYPE_MIXING", "", is_rtl=is_rtl)],
+    }
+
+    checks = list(pre_delivery_validation.get("checks") or [])
+    qa_sheets = [sr for sr in detail_sheet_ranges if sr.get("qa_start") and sr.get("qa_end")]
+    r_cur = chk_hdr_row + 1
+    chk_data_rows: list[int] = []
+    for idx, chk in enumerate(checks):
+        c_no = int(chk.get("check_no", idx + 1))
+        rb = pal["rollup_last_border"] if idx == len(checks) - 1 else pal["data_border"]
+
+        c1 = ws.cell(row=r_cur, column=1, value=c_no)
+        c1.font = pal["group_font"]
+        c1.alignment = pal["align_center"]
+        c1.border = rb
+
+        c2 = ws.cell(row=r_cur, column=2)
+        _set_safe_excel_text(c2, str(chk.get("name_ar") if is_rtl else chk.get("name_en")), is_rtl=is_rtl)
+        c2.font = pal["data_font"]
+        c2.alignment = reading_align
+        c2.border = rb
+
+        c3 = ws.cell(row=r_cur, column=3)
+        c3.value = (
+            f'=IF(D{r_cur}=0,"اجتياز (PASS)","يتطلب مراجعة (ACTION REQUIRED)")'
+            if is_rtl
+            else f'=IF(D{r_cur}=0,"PASS","ACTION REQUIRED")'
+        )
+        c3.font = pal["group_font"]
+        c3.alignment = pal["align_center"]
+        c3.border = rb
+
+        # Live cross-sheet =COUNTIFS against detail sheet QA Flags tables
+        cnt_terms: list[str] = []
+        for sr in qa_sheets:
+            q_sh = _quote_sheet_ref(str(sr["sheet_title"]))
+            q1, q2 = int(sr["qa_start"]), int(sr["qa_end"])
+            for lbl_q in dict.fromkeys(check_label_sets.get(c_no, [])):
+                esc_lbl = lbl_q.replace('"', '""')
+                cnt_terms.append(f'COUNTIFS({q_sh}!$B${q1}:$B${q2},"{esc_lbl}")')
+        c4 = ws.cell(row=r_cur, column=4, value=("=" + "+".join(cnt_terms)) if cnt_terms else "=0")
+        c4.font = pal["group_font"]
+        c4.alignment = pal["align_center"]
+        c4.number_format = "#,##0"
+        c4.border = rb
+
+        c5 = ws.cell(row=r_cur, column=5)
+        g_note_txt = (
+            str(chk.get("granularity_note_ar") or chk.get("granularity_note") or "")
+            if is_rtl
+            else str(chk.get("granularity_note") or "")
+        )
+        _set_safe_excel_text(c5, g_note_txt, is_rtl=is_rtl)
+        c5.font = pal["note_font"]
+        c5.alignment = col5_align
+        c5.border = rb
+
+        c6 = ws.cell(row=r_cur, column=6)
+        c6.alignment = pal["align_center"]
+        c6.border = rb
+        p_img = str(chk.get("proof_image") or "").strip()
+        if p_img:
+            p_href = _portable_proof_href(Path(p_img), out_xlsx_path).replace('"', '""')
+            p_lbl = "فتح الإثبات" if is_rtl else "Open QA Proof"
+            c6.value = f'=HYPERLINK("{p_href}","{p_lbl}")'
+            c6.font = pal["link_data_font"]
+        else:
+            c6.value = "-"
+            c6.font = pal["note_font"]
+
+        chk_data_rows.append(r_cur)
+        r_cur += 1
+
+    # Section 2: 4-Tier Quantity Provenance Scorecard (live cross-sheet =COUNTIFS & =SUMIFS!)
+    prov_title_row = r_cur + 1
+    ws.merge_cells(f"A{prov_title_row}:{last_col_let}{prov_title_row}")
+    ws[f"A{prov_title_row}"].value = (
+        "ملخص تصنيف مصادر الكميات رباعي المستويات (التقديري مقفل عند 0)"
+        if is_rtl
+        else "4-Tier Quantity Provenance Scorecard (Estimated Hard-Locked to 0)"
+    )
+    _style_merged_range(
+        ws,
+        f"A{prov_title_row}:{last_col_let}{prov_title_row}",
+        font=pal["section_font"],
+        fill=pal["no_fill"],
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+        border=pal["notes_header_border"],
+    )
+
+    prov_hdr_row = prov_title_row + 1
+    prov_headers = [
+        ("مصدر الكمية" if is_rtl else "Provenance Tier", "center"),
+        ("الوحدة" if is_rtl else "Unit", "center"),
+        ("عدد البنود" if is_rtl else "Items", "center"),
+        ("الإجمالي الصافي" if is_rtl else "Net Total", "right"),
+        ("التعريف وضوابط الحصر" if is_rtl else "Definition & Policy", "reading"),
+        ("ضمان الحتمية" if is_rtl else "Engine Invariant", "center"),
+    ]
+    for ci, (hlbl, hal) in enumerate(prov_headers, start=1):
+        hc = ws.cell(row=prov_hdr_row, column=ci, value=hlbl)
+        hc.fill = pal["header_fill"]
+        hc.font = pal["hdr_font"]
+        hc.border = pal["header_border"]
+        if ci == 5:
+            hc.alignment = col5_align
+        elif ci == 4:
+            hc.alignment = col4_num_align
+        else:
+            hc.alignment = _col_alignment(hal, is_rtl=is_rtl, pal=pal)
+
+    tier_defs = {
+        "Measured": (
+            "كميات مقاسة مباشرةً من الهندسة المرسومة أو الأعداد المؤكدة."
+            if is_rtl
+            else "Directly measured from drawing geometry or verified counts."
+        ),
+        "Calculated": (
+            "كميات محسوبة حتمياً من الهندسة المقاسة مع جداول ومناسيب موثّقة."
+            if is_rtl
+            else "Deterministically derived from measured geometry plus verified schedules/elevations."
+        ),
+        "Estimated": (
+            "مقفل عند صفر بند (يُمنع التخمين الصامت؛ أي نقص يُدرج كغير محلول بقيمة 0.00)."
+            if is_rtl
+            else "Hard-locked to 0 rows by engine invariant (zero silent estimation)."
+        ),
+        "Unresolved": (
+            "بنود محجورة تتطلب مراجعة المهندس أو استفسار استشاري (كمية مخمنة 0.00)."
+            if is_rtl
+            else "Quarantined defects requiring engineer review or consultant RFI (0.00 guessed qty)."
+        ),
+    }
+
+    # Gather active (tier, unit) rows preserving all 4 tiers explicitly
+    tier_units: dict[str, list[str]] = {t: [] for t in ("Measured", "Calculated", "Estimated", "Unresolved")}
+    for grp in result.groups:
+        t = str(grp.quantity_provenance or "Measured")
+        u = str(grp.unit or "").strip()
+        if t in tier_units and u and u not in tier_units[t]:
+            tier_units[t].append(u)
+
+    prov_rows_spec: list[tuple[str, str]] = []
+    for t in ("Measured", "Calculated", "Estimated", "Unresolved"):
+        units_t = sorted(tier_units[t])
+        if units_t:
+            for u in units_t:
+                prov_rows_spec.append((t, u))
+        else:
+            prov_rows_spec.append((t, "-"))
+
+    prov_sheets = [sr for sr in detail_sheet_ranges if sr.get("prov_col") and int(sr.get("tbl_end", 0)) >= int(sr.get("tbl_start", 1))]
+    pr_cur = prov_hdr_row + 1
+    prov_data_rows: list[int] = []
+    for p_idx, (canon_t, unit_val) in enumerate(prov_rows_spec):
+        rb = pal["rollup_last_border"] if p_idx == len(prov_rows_spec) - 1 else pal["data_border"]
+        loc_t = _localize_quantity_provenance(canon_t, is_rtl=is_rtl)
+
+        c1 = ws.cell(row=pr_cur, column=1, value=loc_t)
+        c1.font = pal["group_font"]
+        c1.alignment = pal["align_center"]
+        c1.border = rb
+
+        c2 = ws.cell(row=pr_cur, column=2, value=unit_val)
+        c2.font = pal["data_font"]
+        c2.alignment = pal["align_center"]
+        c2.border = rb
+
+        cnt_parts: list[str] = []
+        sum_parts: list[str] = []
+        for sr in prov_sheets:
+            q_sh = _quote_sheet_ref(str(sr["sheet_title"]))
+            t1, t2 = int(sr["tbl_start"]), int(sr["tbl_end"])
+            pc = str(sr["prov_col"])
+            hc_let = str(sr.get("handle_col") or "")
+            uc = str(sr.get("unit_col") or "")
+            nc = str(sr["net_col"])
+
+            crit_pairs = [f"{q_sh}!${pc}${t1}:${pc}${t2},A{pr_cur}"]
+            if unit_val != "-" and uc:
+                crit_pairs.append(f"{q_sh}!${uc}${t1}:${uc}${t2},B{pr_cur}")
+            if hc_let:
+                crit_pairs.append(f'{q_sh}!${hc_let}${t1}:${hc_let}${t2},""')
+            crit_str = ",".join(crit_pairs)
+            cnt_parts.append(f"COUNTIFS({crit_str})")
+            sum_parts.append(f"SUMIFS({q_sh}!${nc}${t1}:${nc}${t2},{crit_str})")
+
+        c3 = ws.cell(row=pr_cur, column=3, value=("=" + "+".join(cnt_parts)) if cnt_parts else "=0")
+        c3.font = pal["data_font"]
+        c3.alignment = pal["align_center"]
+        c3.number_format = "#,##0"
+        c3.border = rb
+
+        c4 = ws.cell(row=pr_cur, column=4, value=(f"=ROUND({'+'.join(sum_parts)},3)") if sum_parts else "=0")
+        c4.font = pal["group_font"]
+        c4.alignment = col4_num_align
+        c4.number_format = "#,##0" if unit_val == "No." else "#,##0.00"
+        c4.border = rb
+
+        c5 = ws.cell(row=pr_cur, column=5)
+        _set_safe_excel_text(c5, tier_defs[canon_t], is_rtl=is_rtl)
+        c5.font = pal["note_font"]
+        c5.alignment = col5_align
+        c5.border = rb
+
+        c6 = ws.cell(row=pr_cur, column=6)
+        if canon_t == "Estimated":
+            c6.value = (
+                f'=IF(C{pr_cur}=0,"مقفل (0)","مخالفة")'
+                if is_rtl
+                else f'=IF(C{pr_cur}=0,"LOCKED (0)","VIOLATION")'
+            )
+        elif canon_t == "Unresolved":
+            c6.value = (
+                f'=IF(ABS(D{pr_cur})<0.0001,"محجور (0.00)","مراجعة")'
+                if is_rtl
+                else f'=IF(ABS(D{pr_cur})<0.0001,"0.00 QUARANTINED","CHECK")'
+            )
+        else:
+            c6.value = "موثّق" if is_rtl else "VERIFIED"
+        c6.font = pal["data_font"]
+        c6.alignment = pal["align_center"]
+        c6.border = rb
+
+        prov_data_rows.append(pr_cur)
+        pr_cur += 1
+
+    # Generous Auto-Fit Column Widths & Row Heights
+    col_specs = [
+        (1, 14, 20),
+        (2, 34, 46),
+        (3, 18, 30),
+        (4, 15, 20),
+        (5, 42, 54),
+        (6, 18, 24),
+    ]
+    assigned_w: dict[int, float] = {}
+    for c_i, min_w, max_w in col_specs:
+        max_ch = 0
+        for rr in [chk_hdr_row] + chk_data_rows + [prov_hdr_row] + prov_data_rows:
+            v = ws.cell(row=rr, column=c_i).value
+            if v is None:
+                continue
+            sv = str(v)
+            if sv.startswith("=HYPERLINK("):
+                max_ch = max(max_ch, 16)
+            elif sv.startswith("="):
+                max_ch = max(max_ch, 18)
+            else:
+                max_ch = max(max_ch, len(sv))
+        w = min(max(math.ceil(max_ch * 1.15) + 4, min_w), max_w)
+        ws.column_dimensions[get_column_letter(c_i)].width = w
+        assigned_w[c_i] = float(w)
+
+    total_w = sum(assigned_w.values())
+    banner_sample = (
+        "يتطلب مراجعة (ACTION REQUIRED) - 6 من 6 فحوص تحتاج مراجعة المهندس (البنود غير المحلولة بقيمة 0.00)"
+        if is_rtl
+        else "ACTION REQUIRED - 6 of 6 Pre-Delivery Checks Require Engineer Review (Soft Gate - Unresolved Items at 0.00)"
+    )
+    ws.row_dimensions[1].height = 28
+    ws.row_dimensions[2].height = max(28.0, _estimate_wrapped_lines(banner_sample, total_w) * 15.0 + 10.0)
+    ws.row_dimensions[3].height = max(22.0, _estimate_wrapped_lines(disc_txt, total_w) * 14.5 + 7.0)
+    ws.row_dimensions[4].height = 10
+    ws.row_dimensions[chk_hdr_row].height = 25
+    ws.row_dimensions[prov_title_row].height = 24
+    ws.row_dimensions[prov_hdr_row].height = 25
+    for rr in chk_data_rows + prov_data_rows:
+        ml = 1
+        for ci in range(1, col_count + 1):
+            v = ws.cell(row=rr, column=ci).value
+            if v is not None and not str(v).startswith("="):
+                ml = max(ml, _estimate_wrapped_lines(str(v), assigned_w[ci]))
+        ws.row_dimensions[rr].height = 22.0 if ml <= 1 else round(ml * 15.0 + 7.0, 1)
+
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.oddFooter.center.text = _clean_display_text(active_license.print_footer_text(rtl=is_rtl), is_rtl=is_rtl).replace("&", "&&")
+    ws.oddFooter.center.size = 8
+
+
 def render_single_sheet_qto_excel(
     result: QTOResult,
     out_xlsx_path: Path,
@@ -2315,7 +2997,7 @@ def render_single_sheet_qto_excel(
     is_rtl = bool(spec.get("rtl", False))
     collapse_details = bool(spec.get("collapse_detail_rows", False))
 
-    cols_cfg = list(spec.get("columns") or build_adaptive_default_sheet_spec(result)["columns"])
+    cols_cfg = list(spec.get("columns") or build_adaptive_default_sheet_spec(result, is_rtl=is_rtl)["columns"])
     if not any(c.get("field") == "net_qty" for c in cols_cfg):
         cols_cfg.append({"field": "net_qty", "label": "الكمية الصافية" if is_rtl else "Net Qty"})
 
@@ -2334,6 +3016,22 @@ def render_single_sheet_qto_excel(
         m_link["field"] = "proof_link"
         m_link["label"] = "صورة الإثبات" if is_rtl else "Visual Proof"
         active_cols.append(m_link)
+
+    # Always include the Unit column right after Net Qty so live =COUNTIFS / =SUMIFS never double-count mixed units
+    if not any(c["field"] == "unit" for c in active_cols):
+        m_unit = dict(AVAILABLE_FIELD_META["unit"])
+        m_unit["field"] = "unit"
+        m_unit["label"] = "الوحدة" if is_rtl else "Unit"
+        net_pos = next((idx + 1 for idx, c in enumerate(active_cols) if c["field"] == "net_qty"), len(active_cols))
+        active_cols.insert(net_pos, m_unit)
+
+    # Always include the 4-tier Quantity Provenance column (Measured / Calculated / Estimated / Unresolved)
+    if not any(c["field"] == "quantity_provenance" for c in active_cols):
+        m_prov = dict(AVAILABLE_FIELD_META["quantity_provenance"])
+        m_prov["field"] = "quantity_provenance"
+        m_prov["label"] = "مصدر الكمية" if is_rtl else "Provenance"
+        unit_pos = next((idx + 1 for idx, c in enumerate(active_cols) if c["field"] == "unit"), len(active_cols))
+        active_cols.insert(unit_pos, m_prov)
 
     # Auto-include System & Category columns when Normal / Emergency / CBS split is active so live =SUMIFS works seamlessly
     has_sys_split = any(bool((g.metadata or {}).get("electrical_system")) for g in result.groups)
@@ -2362,7 +3060,10 @@ def render_single_sheet_qto_excel(
     elec_params_by_plan: dict[str, list[dict[str, Any]]] = dict(audit_meta.get("electrical_parameters_by_plan") or {})
     top_qa_audit = dict(audit_meta.get("electrical_qa_audit") or {})
     qa_audit_by_plan: dict[str, dict[str, Any]] = dict(audit_meta.get("electrical_qa_audit_by_plan") or {})
+    pre_delivery_val = dict(audit_meta.get("pre_delivery_validation") or top_qa_audit.get("pre_delivery_validation") or {})
     has_elec_disclosure = bool(audit_meta.get("electrical_drawn_runs_disclosure", False))
+    fallback_ar_elec_disc = _infer_ar_electrical_discipline(result.groups) if is_rtl else "Electrical"
+    detail_sheet_ranges: list[dict[str, Any]] = []
 
     if not is_multi:
         ws = wb.active
@@ -2391,7 +3092,9 @@ def render_single_sheet_qto_excel(
             electrical_parameters=top_elec_params,
             electrical_disclosure=has_elec_disclosure,
             electrical_qa_audit=top_qa_audit,
+            fallback_ar_elec_disc=fallback_ar_elec_disc,
         )
+        detail_sheet_ranges.append(stats["sheet_range"])
         total_detail_rows = stats["detail_rows_rendered"]
         total_parity_checks = stats["formula_parity_checks"]
         total_fallbacks = stats["formula_fallbacks"]
@@ -2433,7 +3136,9 @@ def render_single_sheet_qto_excel(
                 electrical_parameters=p_elec,
                 electrical_disclosure=bool(p_elec or p_qa.get("active")),
                 electrical_qa_audit=p_qa,
+                fallback_ar_elec_disc=fallback_ar_elec_disc,
             )
+            detail_sheet_ranges.append(stats["sheet_range"])
             total_detail_rows += stats["detail_rows_rendered"]
             total_parity_checks += stats["formula_parity_checks"]
             total_fallbacks += stats["formula_fallbacks"]
@@ -2448,6 +3153,22 @@ def render_single_sheet_qto_excel(
             result=result,
             plan_group_links=plan_group_links,
             sheet_heading=sum_heading,
+            is_rtl=is_rtl,
+            active_license=active_license,
+            pal=pal,
+            fallback_ar_elec_disc=fallback_ar_elec_disc,
+        )
+
+    # Dedicated Pre-Delivery Validation & 4-Tier Provenance Tab (rendered on electrical takeoff packets; omitted on non-electrical runs)
+    if pre_delivery_val.get("active"):
+        pdv_title = _sanitize_sheet_title("التحقق_قبل_التسليم" if is_rtl else "Pre-Delivery Validation", used_titles)
+        ws_pdv = wb.create_sheet(title=pdv_title)
+        _populate_pre_delivery_validation_worksheet(
+            ws_pdv,
+            result=result,
+            pre_delivery_validation=pre_delivery_val,
+            detail_sheet_ranges=detail_sheet_ranges,
+            out_xlsx_path=out_xlsx_path,
             is_rtl=is_rtl,
             active_license=active_license,
             pal=pal,
