@@ -33,7 +33,7 @@ Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
 ```
 
 - **Desktop & coding agents (Claude Code, Cursor, Antigravity, Gemini CLI):** Your agent reads [`llms.txt`](llms.txt) and [`skills/openqto/SKILL.md`](skills/openqto/SKILL.md), installs OpenQTO automatically, and invites your first drawing.
-- **Browser chat sandboxes (ChatGPT Web, Claude Web, Gemini Web):** If your browser chat runs offline without GitHub access, simply drop [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`15.96 MB`, do not unzip) + your `.dwg`/`.dxf`/`.pdf`/`.ifc` drawing straight into the chat and write `Take off this drawing` (no nested Settings menus needed).
+- **Browser chat sandboxes (ChatGPT Web, Claude Web, Gemini Web):** If your browser chat runs offline without GitHub access, simply drop [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`~16 MB`, do not unzip) + your `.dwg`/`.dxf`/`.pdf`/`.ifc` drawing straight into the chat and write `Take off this drawing` (no nested Settings menus needed).
 
 **Live showcase, verified visual proofs & licensing:** [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto)
 

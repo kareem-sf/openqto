@@ -613,19 +613,31 @@ def _format_handle_ref(raw_id: str) -> str:
 
 
 def _compact_high_density_rows(g_rows: list[QTOEntityRow]) -> list[QTOEntityRow]:
-    if len(g_rows) <= MAX_DETAIL_ROWS_PER_GROUP:
-        return g_rows
+    special_kinds = {"linked_group_subtotal", "tail_param_ref", "wire_core_expansion"}
+    regular_rows = [r for r in g_rows if str((r.metadata or {}).get("formula_kind") or "") not in special_kinds]
+    special_rows = [r for r in g_rows if str((r.metadata or {}).get("formula_kind") or "") in special_kinds]
+    if len(regular_rows) <= MAX_DETAIL_ROWS_PER_GROUP:
+        return regular_rows + special_rows
 
-    buckets: dict[str, list[QTOEntityRow]] = defaultdict(list)
-    for idx, r in enumerate(g_rows):
-        key = r.grid_ref or r.room_ref or f"Zone_{(idx // 100) + 1:02d}"
-        buckets[key].append(r)
+    buckets: dict[tuple[str, str, str, bool], list[QTOEntityRow]] = defaultdict(list)
+    for idx, r in enumerate(regular_rows):
+        rmeta = r.metadata or {}
+        loc_key = r.grid_ref or r.room_ref or f"Zone_{(idx // 100) + 1:02d}"
+        b_key_tuple = (
+            loc_key,
+            str(rmeta.get("formula_kind") or ""),
+            str(rmeta.get("param_rule_id") or ""),
+            bool(rmeta.get("include_tail", False)),
+        )
+        buckets[b_key_tuple].append(r)
 
     compacted: list[QTOEntityRow] = []
-    for b_idx, (b_key, b_rows) in enumerate(sorted(buckets.items()), start=1):
+    for b_idx, (b_key_tuple, b_rows) in enumerate(sorted(buckets.items()), start=1):
+        b_key, f_kind, _, _ = b_key_tuple
         first = b_rows[0]
         handles = [_format_handle_ref(x.entity_handle_or_id) for x in b_rows[:3]]
         h_summary = f"{','.join(handles)} (+{len(b_rows)-3})" if len(b_rows) > 3 else ",".join(handles)
+        preserved_meta = dict(first.metadata) if f_kind in ("device_drop", "section_riser") else {}
         compacted.append(
             QTOEntityRow(
                 row_id=f"{first.row_id}_B{b_idx}",
@@ -652,9 +664,10 @@ def _compact_high_density_rows(g_rows: list[QTOEntityRow]) -> list[QTOEntityRow]
                 decision_source=first.decision_source,
                 proof_image_rel=first.proof_image_rel,
                 notes=f"{len(b_rows)} entities in {b_key}",
+                metadata=preserved_meta,
             )
         )
-    return compacted
+    return compacted + special_rows
 
 
 def build_adaptive_default_sheet_spec(result: QTOResult) -> dict[str, Any]:
@@ -1012,14 +1025,17 @@ def _populate_qto_detail_worksheet(
                 c_tail = ws.cell(row=pr, column=7)
                 c_tail.border = pal["data_border"]
                 c_tail.alignment = pal["align_num"]
-                if bool(p_item.get("include_termination_tail", False)) and float(p_item.get("termination_tail_m", 0.0) or 0.0) > 0:
+                c_tail.number_format = "#,##0.00"
+                parent_rid = str(p_item.get("tail_parent_rule_id") or "").strip()
+                if parent_rid and parent_rid in param_coords and param_coords[parent_rid].get("tail_cell"):
+                    c_tail.value = f"={param_coords[parent_rid]['tail_cell']}"
+                    c_tail.font = pal["data_font"]
+                elif bool(p_item.get("include_termination_tail", False)) and float(p_item.get("termination_tail_m", 0.0) or 0.0) > 0:
                     c_tail.value = round(float(p_item.get("termination_tail_m", 0.0)), 4)
                     c_tail.font = pal["input_font"]
-                    c_tail.number_format = "#,##0.00"
                 else:
                     c_tail.value = 0.0
                     c_tail.font = pal["note_font"]
-                    c_tail.number_format = "#,##0.00"
 
             c_ev = ws.cell(row=pr, column=basis_col_idx, value=p_ev or None)
             c_ev.font = pal["note_font"]
@@ -1083,8 +1099,8 @@ def _populate_qto_detail_worksheet(
         group_subtotal_cells[grp.group_key] = f"{net_col_letter}{grp_row_idx}"
         h_row_cnt = int(grp.metadata.get("horiz_row_count", 0) or 0)
         if h_row_cnt > 0:
-            # Guard against compaction shrinking row count
-            eff_h_cnt = min(h_row_cnt, sum(1 for x in g_rows if not x.metadata.get("formula_kind")))
+            # Horizontal rows (uncompacted or compacted) always precede special linked/tail rows
+            eff_h_cnt = sum(1 for x in g_rows if not (x.metadata or {}).get("formula_kind"))
             if eff_h_cnt > 0:
                 group_horiz_ranges[grp.group_key] = (first_child_row, first_child_row + eff_h_cnt - 1)
 
@@ -1292,7 +1308,9 @@ def _populate_qto_detail_worksheet(
         elif f_kind == "wire_core_expansion":
             p_info = param_coords.get(str(p_meta.get("param_rule_id") or ""))
             mult_ref = str(p_info["mult_cell"]) if p_info else str(int(p_meta.get("core_multiplier", 1) or 1))
-            tail_ref = str(p_info["tail_cell"]) if (p_info and bool(p_meta.get("include_tail", False))) else ""
+            tail_rid = str(p_meta.get("tail_param_rule_id") or p_meta.get("param_rule_id") or "")
+            t_info = param_coords.get(tail_rid) or p_info
+            tail_ref = str(t_info["tail_cell"]) if (t_info and bool(p_meta.get("include_tail", False))) else ""
 
             h_gkey = str(p_meta.get("horiz_group_key") or "")
             h_rng = group_horiz_ranges.get(h_gkey)
