@@ -1217,3 +1217,268 @@ def render_ifc_quantity_proofs(
         grp.proof_images = [str(proof_file.resolve())]
         for r in g_rows:
             r.proof_image_rel = proof_file.name
+
+
+QA_FLAG_PALETTE: dict[str, dict[str, str]] = {
+    "UNMATCHED_PLAN_CIRCUIT": {
+        "color": "#DC2626",
+        "fill": "#FEF2F2",
+        "marker": "X",
+        "label": "Unmatched Plan Circuit",
+        "slug": "unmatched_plan_circuit",
+    },
+    "MISSING_PLAN_CIRCUIT": {
+        "color": "#7C3AED",
+        "fill": "#F5F3FF",
+        "marker": "D",
+        "label": "Missing Plan Circuit (In DB)",
+        "slug": "missing_plan_circuit",
+    },
+    "CIRCUIT_POINT_COUNT_MISMATCH": {
+        "color": "#D97706",
+        "fill": "#FFFBEB",
+        "marker": "s",
+        "label": "Circuit Point Count Mismatch",
+        "slug": "circuit_point_count_mismatch",
+    },
+    "UNASSIGNED_SYMBOL": {
+        "color": "#DB2777",
+        "fill": "#FDF2F8",
+        "marker": "^",
+        "label": "Unassigned Symbol",
+        "slug": "unassigned_symbol",
+    },
+    "INCOMPLETE_OR_ESTIMATED_ROUTE": {
+        "color": "#0284C7",
+        "fill": "#F0F9FF",
+        "marker": "o",
+        "label": "Incomplete Route / Homerun Not Drawn",
+        "slug": "incomplete_or_estimated_route",
+    },
+}
+
+
+def render_electrical_qa_proofs(
+    *,
+    all_items: Sequence[ExtractedGeomItem],
+    qa_report: dict[str, Any],
+    flag_geoms_by_id: dict[str, list[Any]],
+    unit_scale_to_m: float,
+    out_dir: Path,
+    license_info: LicenseInfo | None = None,
+    pdf_backdrop_pages: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Renders color-coded visual QA proof overlays for all 5 bidirectional Plan-vs-DB electrical audit classes."""
+    flags = [f for f in (qa_report.get("flags") or []) if isinstance(f, dict)]
+    if not flags:
+        return []
+
+    active_license = license_info if license_info is not None else resolve_active_license()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    bg_lines_m: list[list[tuple[float, float]]] = []
+    all_bounds_m: list[tuple[float, float, float, float]] = []
+    for it in all_items:
+        if it.geom is None or it.geom.is_empty:
+            continue
+        seqs = [[(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq] for seq in _iter_xy_lines(it.geom)]
+        bg_lines_m.extend(seqs)
+        b = it.geom.bounds
+        all_bounds_m.append((b[0] * unit_scale_to_m, b[1] * unit_scale_to_m, b[2] * unit_scale_to_m, b[3] * unit_scale_to_m))
+
+    if all_bounds_m:
+        c_bbox = [
+            min(b[0] for b in all_bounds_m),
+            min(b[1] for b in all_bounds_m),
+            max(b[2] for b in all_bounds_m),
+            max(b[3] for b in all_bounds_m),
+        ]
+    else:
+        c_bbox = [0.0, 0.0, 20.0, 15.0]
+
+    legend_handles = [
+        mpatches.Patch(facecolor=spec["color"], edgecolor=spec["color"], label=spec["label"])
+        for spec in QA_FLAG_PALETTE.values()
+    ]
+
+    def _render_subset(sub_flags: list[dict[str, Any]], out_png: Path, title_txt: str, *, full_plan: bool) -> str:
+        fig, ax = plt.subplots(figsize=(10.2, 7.0), dpi=180)
+        fig.patch.set_facecolor("#FFFFFF")
+        ax.set_facecolor("#FFFFFF")
+
+        if pdf_backdrop_pages:
+            for bd in pdf_backdrop_pages:
+                ex = bd["extent_raw"]
+                ax.imshow(
+                    bd["rgb"],
+                    extent=[ex[0] * unit_scale_to_m, ex[1] * unit_scale_to_m, ex[2] * unit_scale_to_m, ex[3] * unit_scale_to_m],
+                    origin="upper",
+                    alpha=0.26,
+                    zorder=1,
+                )
+        if bg_lines_m:
+            ax.add_collection(LineCollection(bg_lines_m, colors="#64748B", linewidths=0.45, alpha=0.18, zorder=2))
+
+        f_bounds_m: list[list[float]] = []
+        callouts: list[tuple[float, float, str, str, str]] = []
+
+        for fl in sub_flags:
+            code = str(fl.get("code") or "UNMATCHED_PLAN_CIRCUIT")
+            sub_code = str(fl.get("sub_code") or "")
+            spec = QA_FLAG_PALETTE.get(code, QA_FLAG_PALETTE["UNMATCHED_PLAN_CIRCUIT"])
+            col = spec["color"]
+            fill_c = spec["fill"]
+            marker = spec["marker"]
+            fid = str(fl.get("flag_id") or "")
+            geoms = flag_geoms_by_id.get(fid) or []
+
+            fl_lines: list[list[tuple[float, float]]] = []
+            fl_polys: list[list[tuple[float, float]]] = []
+            fl_pts: list[tuple[float, float]] = []
+            for g in geoms:
+                _collect_foreground_geom(g, fl_lines, fl_polys, fl_pts, unit_scale_to_m)
+                if g is not None and not g.is_empty:
+                    gb = g.bounds
+                    f_bounds_m.append([gb[0] * unit_scale_to_m, gb[1] * unit_scale_to_m, gb[2] * unit_scale_to_m, gb[3] * unit_scale_to_m])
+
+            for ring in fl_polys[:200]:
+                ax.fill([p[0] for p in ring], [p[1] for p in ring], facecolor=col, edgecolor=col, alpha=0.35, linewidth=1.6, zorder=4)
+            if fl_lines:
+                lstyle = "--" if sub_code == "BROKEN_DRAWN_ROUTE" else "-"
+                ax.add_collection(LineCollection(fl_lines, colors=col, linewidths=2.4, linestyles=lstyle, alpha=0.95, zorder=5))
+            if fl_pts:
+                ax.scatter(
+                    [p[0] for p in fl_pts],
+                    [p[1] for p in fl_pts],
+                    c=col,
+                    edgecolors="#111827",
+                    linewidths=0.8,
+                    s=82,
+                    marker=marker,
+                    zorder=6,
+                )
+
+            pos_raw = fl.get("position_raw")
+            if isinstance(pos_raw, list) and len(pos_raw) == 2:
+                px_m, py_m = float(pos_raw[0]) * unit_scale_to_m, float(pos_raw[1]) * unit_scale_to_m
+                f_bounds_m.append([px_m, py_m, px_m, py_m])
+                if not fl_pts and not fl_lines and not fl_polys:
+                    ax.scatter([px_m], [py_m], c=col, edgecolors="#111827", linewidths=0.8, s=90, marker=marker, zorder=6)
+                tag_core = str(fl.get("circuit_no") or fl.get("layer_or_class") or fid)
+                panel_p = str(fl.get("panel_id") or "")
+                ref_s = f"{panel_p}/{tag_core}" if (panel_p and tag_core and panel_p not in tag_core) else tag_core
+                if code == "CIRCUIT_POINT_COUNT_MISMATCH" and fl.get("plan_count") is not None and fl.get("schedule_count") is not None:
+                    lbl = f"{fid} {ref_s}: Plan {fl['plan_count']} vs DB {fl['schedule_count']}"
+                elif sub_code == "HOMERUN_NOT_DRAWN":
+                    lbl = f"{fid} {ref_s}: HOMERUN NOT DRAWN (0.00m)"
+                elif sub_code == "BROKEN_DRAWN_ROUTE":
+                    lbl = f"{fid} {ref_s}: BROKEN ROUTE"
+                elif code == "UNASSIGNED_SYMBOL":
+                    lbl = f"{fid} {tag_core}: {fl.get('plan_count') or ''} Unassigned".strip()
+                elif code == "MISSING_PLAN_CIRCUIT":
+                    lbl = f"{fid} {ref_s}: Missing on Plan"
+                else:
+                    lbl = f"{fid} {ref_s}: Unmatched in DB"
+                callouts.append((px_m, py_m, _sanitize_mpl_text(lbl.replace("\u2014", "-").replace("|", "-"))[:56], col, fill_c))
+
+        if full_plan or not f_bounds_m:
+            cw = max(1.0, c_bbox[2] - c_bbox[0])
+            ch = max(1.0, c_bbox[3] - c_bbox[1])
+            xlim_lo, xlim_hi = c_bbox[0] - cw * 0.12, c_bbox[2] + cw * 0.12
+            ylim_lo, ylim_hi = c_bbox[1] - ch * 0.12, c_bbox[3] + ch * 0.18
+        else:
+            gx0 = min(b[0] for b in f_bounds_m)
+            gy0 = min(b[1] for b in f_bounds_m)
+            gx1 = max(b[2] for b in f_bounds_m)
+            gy1 = max(b[3] for b in f_bounds_m)
+            cw = max(3.0, gx1 - gx0, (c_bbox[2] - c_bbox[0]) * 0.28)
+            ch = max(3.0, gy1 - gy0, (c_bbox[3] - c_bbox[1]) * 0.28)
+            cx_m, cy_m = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
+            xlim_lo, xlim_hi = cx_m - cw * 0.72, cx_m + cw * 0.72
+            ylim_lo, ylim_hi = cy_m - ch * 0.72, cy_m + ch * 0.80
+
+        ax.set_xlim(xlim_lo, xlim_hi)
+        ax.set_ylim(ylim_lo, ylim_hi)
+        ax.set_aspect("equal", adjustable="box")
+        fig.canvas.draw()
+        agg_renderer = fig.canvas.get_renderer()
+        ax_pixel_bb = ax.get_window_extent(agg_renderer)
+        span_y = max(1e-3, ylim_hi - ylim_lo)
+
+        placed_boxes: list[tuple[float, float, float, float]] = []
+        prior_anchors: list[tuple[float, float]] = []
+        span_x_m = max(1e-3, xlim_hi - xlim_lo)
+        for cx, cy, lbl, col, fill_c in callouts[:20]:
+            same_band = any(abs(py - cy) < span_y * 0.08 and abs(px - cx) < span_x_m * 0.30 for px, py in prior_anchors)
+            p_dy = -span_y * 0.055 if same_band else span_y * 0.045
+            p_va = "top" if same_band else "bottom"
+            prior_anchors.append((cx, cy))
+            _place_non_overlapping_annotation(
+                ax,
+                cx,
+                cy,
+                lbl,
+                xlim=(xlim_lo, xlim_hi),
+                ylim=(ylim_lo, ylim_hi),
+                placed_boxes=placed_boxes,
+                pref_dy=p_dy,
+                va=p_va,
+                fg_color=col,
+                fc_color=fill_c,
+                ec_color=col,
+                alpha=0.93,
+                renderer=agg_renderer,
+                ax_bb=ax_pixel_bb,
+            )
+
+        ax.legend(
+            handles=legend_handles,
+            loc="upper center",
+            bbox_to_anchor=(0.5, -0.09),
+            ncol=3,
+            fontsize=7.2,
+            frameon=True,
+            facecolor="#FFFFFF",
+            edgecolor="#CBD5E1",
+        )
+        ax.set_xlabel("X (m)", fontsize=8)
+        ax.set_ylabel("Y (m)", fontsize=8)
+        ax.set_title(_sanitize_mpl_text(title_txt.replace("\u2014", "-").replace("|", "-")), fontsize=9.5, fontweight="bold")
+        ax.grid(True, linestyle=":", alpha=0.28)
+        png_meta = _apply_proof_attribution(fig, active_license, group_key=f"qa:{out_png.stem}")
+        fig.savefig(str(out_png), dpi=180, metadata=png_meta)
+        plt.close(fig)
+        return str(out_png.resolve())
+
+    generated_paths: list[str] = []
+    overview_png = out_dir / "proof_qa_electrical_overview.png"
+    ov_path = _render_subset(
+        flags,
+        overview_png,
+        f"Electrical Plan vs DB Cross-Check Overview ({len(flags)} QA Flag{'s' if len(flags) != 1 else ''})",
+        full_plan=True,
+    )
+    generated_paths.append(ov_path)
+
+    by_code: dict[str, list[dict[str, Any]]] = {}
+    for fl in flags:
+        by_code.setdefault(str(fl.get("code") or ""), []).append(fl)
+
+    for code, code_flags in by_code.items():
+        spec = QA_FLAG_PALETTE.get(code)
+        if not spec:
+            continue
+        cls_png = out_dir / f"proof_qa_{spec['slug']}.png"
+        cls_path = _render_subset(
+            code_flags,
+            cls_png,
+            f"Electrical QA - {spec['label']} ({len(code_flags)} Flag{'s' if len(code_flags) != 1 else ''})",
+            full_plan=(code == "MISSING_PLAN_CIRCUIT"),
+        )
+        generated_paths.append(cls_path)
+        for fl in code_flags:
+            fl["proof_image"] = cls_path
+
+    qa_report["overview_proof_image"] = ov_path
+    qa_report["proof_images"] = generated_paths
+    return generated_paths

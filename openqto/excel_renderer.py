@@ -101,9 +101,65 @@ AVAILABLE_FIELD_META: dict[str, dict[str, Any]] = {
     "unit": {"default_label": "Unit", "kind": "text", "align": "center", "min_w": 9, "max_w": 12},
     "dimension_source": {"default_label": "Measurement Basis", "kind": "text", "align": "reading", "min_w": 18, "max_w": 38},
     "decision_source": {"default_label": "Source", "kind": "text", "align": "reading", "min_w": 16, "max_w": 28},
+    "electrical_system": {"default_label": "System", "kind": "text", "align": "center", "min_w": 12, "max_w": 22},
+    "electrical_category": {"default_label": "Category", "kind": "text", "align": "center", "min_w": 14, "max_w": 24},
     "notes": {"default_label": "Notes", "kind": "text", "align": "reading", "min_w": 16, "max_w": 38},
     "proof_link": {"default_label": "Visual Proof", "kind": "text", "align": "center", "min_w": 14, "max_w": 20},
 }
+
+
+def _localize_electrical_system(raw_sys: str, *, is_rtl: bool) -> str:
+    s = (raw_sys or "").strip()
+    if not s:
+        return ""
+    if not is_rtl:
+        return s
+    return {
+        "Normal": "عادي",
+        "Emergency": "طوارئ",
+        "CBS": "بطارية مركزية (CBS)",
+        "Uncategorized": "غير مصنف",
+    }.get(s, s)
+
+
+def _localize_electrical_category(raw_cat: str, *, is_rtl: bool) -> str:
+    c = (raw_cat or "").strip()
+    if not c:
+        return ""
+    if not is_rtl:
+        return c
+    return {
+        "Conduit": "مواسير",
+        "Wire": "أسلاك",
+        "CPC / Earth": "سلك أرضي",
+        "Cable": "كابلات",
+        "Vertical Drops": "نزولات رأسية",
+        "Risers": "صواعد",
+        "Fixtures / Devices": "كشافات ومفاتيح",
+    }.get(c, c)
+
+
+def _localize_qa_flag_label(code: str, sub_code: str, *, is_rtl: bool) -> str:
+    eff = (sub_code or code or "").upper()
+    if is_rtl:
+        return {
+            "UNMATCHED_PLAN_CIRCUIT": "دائرة بالمخطط غير موجودة بجدول الأحمال",
+            "MISSING_PLAN_CIRCUIT": "دائرة بجدول الأحمال مفقودة من المخطط",
+            "CIRCUIT_POINT_COUNT_MISMATCH": "اختلاف عدد النقاط بين المخطط وجدول الأحمال",
+            "UNASSIGNED_SYMBOL": "رمز كهربائي غير مربوط بدائرة",
+            "HOMERUN_NOT_DRAWN": "هوم ران غير مرسوم (0.00 م مضافة)",
+            "BROKEN_DRAWN_ROUTE": "انقطاع في المسار المرسوم",
+            "INCOMPLETE_OR_ESTIMATED_ROUTE": "مسار غير مكتمل (0.00 م مضافة)",
+        }.get(eff, eff)
+    return {
+        "UNMATCHED_PLAN_CIRCUIT": "Unmatched Plan Circuit",
+        "MISSING_PLAN_CIRCUIT": "Missing Plan Circuit (In DB)",
+        "CIRCUIT_POINT_COUNT_MISMATCH": "Circuit Point Count Mismatch",
+        "UNASSIGNED_SYMBOL": "Unassigned Symbol",
+        "HOMERUN_NOT_DRAWN": "Homerun Not Drawn (0.00 m added)",
+        "BROKEN_DRAWN_ROUTE": "Broken Drawn Route",
+        "INCOMPLETE_OR_ESTIMATED_ROUTE": "Incomplete Route (0.00 m added)",
+    }.get(eff, eff)
 
 MAX_DETAIL_ROWS_PER_GROUP = 120
 
@@ -849,6 +905,7 @@ def _populate_qto_detail_worksheet(
     pal: dict[str, Any],
     electrical_parameters: list[dict[str, Any]] | None = None,
     electrical_disclosure: bool = False,
+    electrical_qa_audit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Populates a calm, uncluttered detail QTO worksheet and returns group subtotal cell references for summary linking."""
     ws.views.sheetView[0].showGridLines = False
@@ -856,12 +913,15 @@ def _populate_qto_detail_worksheet(
     ws.sheet_properties.outlinePr.summaryBelow = False
 
     elec_params = list(electrical_parameters or [])
+    qa_audit = dict(electrical_qa_audit or {})
+    qa_flags = [f for f in (qa_audit.get("flags") or []) if isinstance(f, dict)]
     has_any_elec_tail = any(
         bool(p.get("include_termination_tail", False)) and float(p.get("termination_tail_m", 0.0) or 0.0) > 0.0
         for p in elec_params
     )
     param_col_count = (8 if has_any_elec_tail else 7) if elec_params else 0
-    sheet_col_count = max(len(active_cols), param_col_count)
+    qa_col_count = 6 if qa_flags else 0
+    sheet_col_count = max(len(active_cols), param_col_count, qa_col_count)
     last_col_letter = get_column_letter(sheet_col_count)
     reading_align = pal["align_right"] if is_rtl else pal["align_left"]
 
@@ -1147,6 +1207,10 @@ def _populate_qto_detail_worksheet(
                 cell.value = _clean_display_text(grp.dimension_source, is_rtl=is_rtl)
             elif fld == "decision_source":
                 cell.value = _clean_display_text(grp.decision_source, is_rtl=is_rtl)
+            elif fld == "electrical_system":
+                cell.value = _localize_electrical_system(str((grp.metadata or {}).get("electrical_system") or ""), is_rtl=is_rtl) or None
+            elif fld == "electrical_category":
+                cell.value = _localize_electrical_category(str((grp.metadata or {}).get("electrical_category") or ""), is_rtl=is_rtl) or None
             elif fld == "proof_link":
                 if grp.proof_images:
                     p_path = Path(grp.proof_images[0])
@@ -1273,6 +1337,9 @@ def _populate_qto_detail_worksheet(
                     int_pref = bool(c_meta.get("integer_preferred", False))
                     cell.value = round(raw_num) if (int_pref and abs(raw_num - round(raw_num)) < 1e-6) else round(raw_num, 4)
                     cell.number_format = _num_format_for_value(raw_num, c_meta["fmt"], integer_preferred=int_pref)
+                elif fld in ("electrical_system", "electrical_category"):
+                    # Keep System & Category strictly on Group Subtotal rows so =SUMIFS over the Net Qty range never double-counts detail rows!
+                    cell.value = None
                 elif fld == "entity_handle_or_id":
                     h_txt = _format_handle_ref(row_obj.entity_handle_or_id)
                     cell.value = h_txt if h_txt else None
@@ -1349,14 +1416,256 @@ def _populate_qto_detail_worksheet(
                 ws.cell(row=r_idx, column=c_grs_d, value=wire_formula)
             ws.cell(row=r_idx, column=c_net_d, value=wire_formula)
 
+    # Separate Normal / Emergency / CBS Summary Blocks driven 100% by live =SUMIFS formulas
+    extra_block_end_row = last_table_row
+    sys_summary_rows: list[int] = []
+    c_sys_col = field_to_col.get("electrical_system")
+    c_cat_col = field_to_col.get("electrical_category")
+    c_unit_col = field_to_col.get("unit")
+    sys_order = ("Normal", "Emergency", "CBS", "Uncategorized")
+    sys_cat_units: dict[str, list[tuple[str, str]]] = {}
+    for grp in groups:
+        g_sys = str((grp.metadata or {}).get("electrical_system") or "").strip()
+        g_cat = str((grp.metadata or {}).get("electrical_category") or "").strip()
+        if g_sys and g_cat:
+            lst = sys_cat_units.setdefault(g_sys, [])
+            pair = (g_cat, grp.unit)
+            if pair not in lst:
+                lst.append(pair)
+
+    if sys_cat_units and c_sys_col and c_cat_col and c_unit_col and last_table_row > table_header_row:
+        sys_let = get_column_letter(c_sys_col)
+        cat_let = get_column_letter(c_cat_col)
+        unit_let = get_column_letter(c_unit_col)
+        tbl_start = table_header_row + 1
+        tbl_end = last_table_row
+
+        s_row = extra_block_end_row + 2
+        s_title_rng = f"A{s_row}:{last_col_letter}{s_row}"
+        ws.merge_cells(s_title_rng)
+        ws[f"A{s_row}"].value = (
+            "ملخص الأنظمة الكهربائية - عادي، طوارئ، بطارية مركزية"
+            if is_rtl
+            else "Electrical System Summary - Normal, Emergency, CBS"
+        )
+        _style_merged_range(
+            ws,
+            s_title_rng,
+            font=pal["section_font"],
+            fill=pal["no_fill"],
+            alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+            border=pal["notes_header_border"],
+        )
+        sys_summary_rows.append(s_row)
+        s_row += 1
+
+        sys_block_titles = {
+            "Normal": ("ملخص النظام العادي (Normal)" if is_rtl else "Normal System Summary"),
+            "Emergency": ("ملخص نظام الطوارئ (Emergency)" if is_rtl else "Emergency System Summary"),
+            "CBS": ("ملخص نظام البطارية المركزية (CBS)" if is_rtl else "CBS (Central Battery) System Summary"),
+            "Uncategorized": ("بنود غير مصنفة" if is_rtl else "Uncategorized Electrical Items"),
+        }
+        cat_rank = {"Conduit": 0, "Wire": 1, "CPC / Earth": 2, "Cable": 3, "Vertical Drops": 4, "Risers": 5, "Fixtures / Devices": 6}
+
+        for raw_sys in sys_order:
+            pairs = sys_cat_units.get(raw_sys)
+            if not pairs:
+                continue
+            pairs_sorted = sorted(pairs, key=lambda cu: (cat_rank.get(cu[0], 9), cu[0], cu[1]))
+            sub_t_rng = f"A{s_row}:{last_col_letter}{s_row}"
+            ws.merge_cells(sub_t_rng)
+            ws[f"A{s_row}"].value = sys_block_titles.get(raw_sys, raw_sys)
+            _style_merged_range(
+                ws,
+                sub_t_rng,
+                font=pal["group_font"],
+                fill=pal["no_fill"],
+                alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+            )
+            sys_summary_rows.append(s_row)
+            s_row += 1
+
+            blk_hdrs = [
+                ("النظام" if is_rtl else "System", "center"),
+                ("التصنيف" if is_rtl else "Category", "reading"),
+                ("الوحدة" if is_rtl else "Unit", "center"),
+                ("عدد البنود" if is_rtl else "Groups", "center"),
+                ("الإجمالي الصافي" if is_rtl else "Net Total", "right"),
+            ]
+            for hc_i, (hlbl, hal) in enumerate(blk_hdrs, start=1):
+                hcell = ws.cell(row=s_row, column=hc_i, value=hlbl)
+                hcell.fill = pal["header_fill"]
+                hcell.font = pal["hdr_font"]
+                hcell.border = pal["header_border"]
+                hcell.alignment = _col_alignment(hal, is_rtl=is_rtl, pal=pal)
+            for ex_c in range(len(blk_hdrs) + 1, sheet_col_count + 1):
+                ec = ws.cell(row=s_row, column=ex_c, value=None)
+                ec.fill = pal["header_fill"]
+                ec.border = pal["header_border"]
+            sys_summary_rows.append(s_row)
+            s_row += 1
+
+            loc_sys = _localize_electrical_system(raw_sys, is_rtl=is_rtl)
+            for p_idx, (raw_cat, u_str) in enumerate(pairs_sorted):
+                r_border = pal["rollup_last_border"] if p_idx == len(pairs_sorted) - 1 else pal["data_border"]
+                loc_cat = _localize_electrical_category(raw_cat, is_rtl=is_rtl)
+
+                c_s = ws.cell(row=s_row, column=1, value=loc_sys)
+                c_s.font = pal["data_font"]
+                c_s.alignment = pal["align_center"]
+                c_s.border = r_border
+
+                c_ct = ws.cell(row=s_row, column=2, value=loc_cat)
+                c_ct.font = pal["data_font"]
+                c_ct.alignment = reading_align
+                c_ct.border = r_border
+
+                c_u = ws.cell(row=s_row, column=3, value=u_str)
+                c_u.font = pal["data_font"]
+                c_u.alignment = pal["align_center"]
+                c_u.border = r_border
+
+                c_cnt = ws.cell(
+                    row=s_row,
+                    column=4,
+                    value=(
+                        f"=COUNTIFS(${sys_let}${tbl_start}:${sys_let}${tbl_end},A{s_row},"
+                        f"${cat_let}${tbl_start}:${cat_let}${tbl_end},B{s_row},"
+                        f"${unit_let}${tbl_start}:${unit_let}${tbl_end},C{s_row})"
+                    ),
+                )
+                c_cnt.font = pal["data_font"]
+                c_cnt.alignment = pal["align_center"]
+                c_cnt.number_format = "#,##0"
+                c_cnt.border = r_border
+
+                c_tot = ws.cell(
+                    row=s_row,
+                    column=5,
+                    value=(
+                        f"=ROUND(SUMIFS(${net_col_letter}${tbl_start}:${net_col_letter}${tbl_end},"
+                        f"${sys_let}${tbl_start}:${sys_let}${tbl_end},A{s_row},"
+                        f"${cat_let}${tbl_start}:${cat_let}${tbl_end},B{s_row},"
+                        f"${unit_let}${tbl_start}:${unit_let}${tbl_end},C{s_row}),3)"
+                    ),
+                )
+                c_tot.font = pal["group_font"]
+                c_tot.alignment = pal["align_num"]
+                c_tot.number_format = "#,##0" if u_str == "No." else "#,##0.00"
+                c_tot.border = r_border
+
+                for ex_c in range(6, sheet_col_count + 1):
+                    ws.cell(row=s_row, column=ex_c, value=None).border = r_border
+                sys_summary_rows.append(s_row)
+                s_row += 1
+            extra_block_end_row = s_row - 1
+            s_row += 1  # clean spacer between system blocks
+
+    # Bidirectional Plan-vs-DB Load Schedule Cross-Check & Visual QA Flags Table (ZERO ESTIMATED_ROUTE column!)
+    qa_section_rows: list[int] = []
+    if qa_flags:
+        q_row = extra_block_end_row + 2
+        q_title_rng = f"A{q_row}:{last_col_letter}{q_row}"
+        ws.merge_cells(q_title_rng)
+        ws[f"A{q_row}"].value = (
+            "مراجعة مطابقة المخطط مع جدول الأحمال وتنبيهات الجودة"
+            if is_rtl
+            else "Plan vs DB Load Schedule Cross-Check & Visual QA Flags"
+        )
+        _style_merged_range(
+            ws,
+            q_title_rng,
+            font=pal["section_font"],
+            fill=pal["no_fill"],
+            alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+            border=pal["notes_header_border"],
+        )
+        qa_section_rows.append(q_row)
+        q_row += 1
+
+        qa_hdrs = [
+            ("الكود" if is_rtl else "Flag ID", "center"),
+            ("نوع التنبيه" if is_rtl else "QA Flag Type", "reading"),
+            ("اللوحة / الدائرة" if is_rtl else "Panel / Circuit", "center"),
+            ("النظام" if is_rtl else "System", "center"),
+            ("التفاصيل" if is_rtl else "Audit Details", "reading"),
+            ("إثبات المراجعة" if is_rtl else "Visual QA Proof", "center"),
+        ]
+        for qc_i, (qlbl, qal) in enumerate(qa_hdrs, start=1):
+            qcell = ws.cell(row=q_row, column=qc_i, value=qlbl)
+            qcell.fill = pal["header_fill"]
+            qcell.font = pal["hdr_font"]
+            qcell.border = pal["header_border"]
+            qcell.alignment = _col_alignment(qal, is_rtl=is_rtl, pal=pal)
+        for ex_c in range(len(qa_hdrs) + 1, sheet_col_count + 1):
+            ec = ws.cell(row=q_row, column=ex_c, value=None)
+            ec.fill = pal["header_fill"]
+            ec.border = pal["header_border"]
+        qa_section_rows.append(q_row)
+        q_row += 1
+
+        for f_idx, fl in enumerate(qa_flags):
+            q_border = pal["rollup_last_border"] if f_idx == len(qa_flags) - 1 else pal["data_border"]
+            fid = str(fl.get("flag_id") or f"QA_{f_idx + 1:03d}")
+            fl_lbl = _localize_qa_flag_label(str(fl.get("code") or ""), str(fl.get("sub_code") or ""), is_rtl=is_rtl)
+            p_id = str(fl.get("panel_id") or "")
+            c_no = str(fl.get("circuit_no") or "")
+            ref_txt = f"{p_id}/{c_no}" if (p_id and c_no) else (c_no or p_id or str(fl.get("layer_or_class") or "-"))
+            sys_txt = _localize_electrical_system(str(fl.get("electrical_system") or ""), is_rtl=is_rtl) or "-"
+            msg_txt = _clean_display_text(str(fl.get("message") or ""), is_rtl=is_rtl)
+
+            qc1 = ws.cell(row=q_row, column=1, value=fid)
+            qc1.font = pal["group_font"]
+            qc1.alignment = pal["align_center"]
+            qc1.border = q_border
+
+            qc2 = ws.cell(row=q_row, column=2, value=fl_lbl)
+            qc2.font = pal["data_font"]
+            qc2.alignment = reading_align
+            qc2.border = q_border
+
+            qc3 = ws.cell(row=q_row, column=3, value=ref_txt)
+            qc3.font = pal["data_font"]
+            qc3.alignment = pal["align_center"]
+            qc3.border = q_border
+
+            qc4 = ws.cell(row=q_row, column=4, value=sys_txt)
+            qc4.font = pal["data_font"]
+            qc4.alignment = pal["align_center"]
+            qc4.border = q_border
+
+            qc5 = ws.cell(row=q_row, column=5, value=msg_txt)
+            qc5.font = pal["data_font"]
+            qc5.alignment = reading_align
+            qc5.border = q_border
+
+            qc6 = ws.cell(row=q_row, column=6)
+            qc6.alignment = pal["align_center"]
+            qc6.border = q_border
+            p_img = str(fl.get("proof_image") or qa_audit.get("overview_proof_image") or "").strip()
+            if p_img:
+                p_href = _portable_proof_href(Path(p_img), out_xlsx_path).replace('"', '""')
+                p_lbl = "فتح الإثبات" if is_rtl else "Open QA Proof"
+                qc6.value = f'=HYPERLINK("{p_href}","{p_lbl}")'
+                qc6.font = pal["link_data_font"]
+            else:
+                qc6.value = None
+                qc6.font = pal["note_font"]
+
+            for ex_c in range(7, sheet_col_count + 1):
+                ws.cell(row=q_row, column=ex_c, value=None).border = q_border
+            qa_section_rows.append(q_row)
+            q_row += 1
+        extra_block_end_row = q_row - 1
+
     # Calm Organized Bottom Notes Section (Zero Fluff, Zero Raw Bracketed Codes)
     footer_notes: list[str] = []
     if electrical_disclosure or elec_params:
         footer_notes.append(
-            "الأطوال الأفقية الكهربائية تعكس المسارات المرسومة على اللوحة فقط (الخطوط التخطيطية للهوم ران غير مشمولة). "
+            "الأطوال الأفقية الكهربائية تعكس المسارات المرسومة على اللوحة فقط (الخطوط التخطيطية للهوم ران غير مشمولة، وتُضاف 0.00 م للتنبيهات). "
             "القيم الزرقاء في جدول المناسيب أعلاه قابلة للتعديل المباشر."
             if is_rtl
-            else "Electrical horizontal lengths reflect Drawn Horizontal Runs Only (Schematic Homeruns Excluded). "
+            else "Electrical horizontal lengths reflect Drawn Horizontal Runs Only (Schematic Homeruns Excluded, 0.00 m added for flags). "
             "Blue elevation and multiplier cells in the parameter block above recalculate dynamically."
         )
     if include_project_meta_notes:
@@ -1380,7 +1689,7 @@ def _populate_qto_detail_worksheet(
         lbl_exc = "طبقات رموز وملاحظات مستبعدة" if is_rtl else "Excluded annotation layers"
         footer_notes.append(_clean_display_text(f"{lbl_exc} ({len(excluded_layers)}): {', '.join(excluded_layers[:20])}.", is_rtl=is_rtl))
 
-    footer_start_row = cur_row + 2
+    footer_start_row = extra_block_end_row + 2
     footer_end_row = cur_row
     if footer_notes:
         hdr_rng = f"A{footer_start_row}:{last_col_letter}{footer_start_row}"
@@ -1421,23 +1730,24 @@ def _populate_qto_detail_worksheet(
 
     assigned_widths: dict[int, float] = {}
     scan_start_row = param_header_row if param_header_row is not None else (table_header_row + 1)
+    scan_end_row = max(last_table_row, extra_block_end_row)
     for c_idx in range(1, sheet_col_count + 1):
         col_let = get_column_letter(c_idx)
         c_meta = active_cols[c_idx - 1] if c_idx <= len(active_cols) else {"label": "", "min_w": 12, "max_w": 36}
         max_chars = len(str(c_meta.get("label", "")))
-        for r_idx in range(scan_start_row, last_table_row + 1):
+        for r_idx in range(scan_start_row, scan_end_row + 1):
             cell = ws.cell(row=r_idx, column=c_idx)
             if cell.coordinate in multi_col_merged or cell.value is None:
                 continue
             s = str(cell.value)
             if s.startswith("=HYPERLINK("):
-                max_chars = max(max_chars, 13)
+                max_chars = max(max_chars, 14)
             elif s.startswith("="):
                 max_chars = max(max_chars, 12)
             else:
                 max_chars = max(max_chars, len(s))
 
-        eff_max_w = max(c_meta["max_w"], 24) if (param_header_row is not None and c_idx <= 8) else c_meta["max_w"]
+        eff_max_w = max(c_meta["max_w"], 24) if ((param_header_row is not None or qa_flags) and c_idx <= 8) else c_meta["max_w"]
         target_w = min(max(math.ceil(max_chars * 1.18) + 5, c_meta["min_w"]), min(eff_max_w, 44))
         ws.column_dimensions[col_let].width = target_w
         assigned_widths[c_idx] = float(target_w)
@@ -1490,6 +1800,14 @@ def _populate_qto_detail_worksheet(
                     max_lines = max(max_lines, _estimate_wrapped_lines(s_val, assigned_widths[c_idx]))
         ws.row_dimensions[r_idx].height = 21.5 if max_lines <= 1 else round(max_lines * 15.0 + 7.0, 1)
 
+    for er in sys_summary_rows + qa_section_rows:
+        e_lines = 1
+        for ci in range(1, sheet_col_count + 1):
+            ev = ws.cell(row=er, column=ci).value
+            if ev is not None and not str(ev).startswith("="):
+                e_lines = max(e_lines, _estimate_wrapped_lines(str(ev), assigned_widths[ci]))
+        ws.row_dimensions[er].height = 22.0 if e_lines <= 1 else round(e_lines * 15.0 + 7.0, 1)
+
     if footer_notes:
         ws.row_dimensions[footer_start_row].height = 22
         for nr in range(footer_start_row + 1, footer_end_row + 1):
@@ -1528,18 +1846,31 @@ def _populate_summary_worksheet(
     ws.sheet_view.rightToLeft = is_rtl
 
     reading_align = pal["align_right"] if is_rtl else pal["align_left"]
+    has_sys_split = any(
+        bool((gl["group"].metadata or {}).get("electrical_system"))
+        for _, g_links in plan_group_links
+        for gl in g_links
+    )
 
     cols = [
         {"key": "code", "label": "الكود" if is_rtl else "Code", "kind": "text", "align": "center", "min_w": 11, "max_w": 18},
         {"key": "floor", "label": "الدور" if is_rtl else "Floor / Plan", "kind": "text", "align": "reading", "min_w": 18, "max_w": 28},
         {"key": "discipline", "label": "التخصص" if is_rtl else "Discipline", "kind": "text", "align": "reading", "min_w": 14, "max_w": 22},
         {"key": "title", "label": "بيان البند" if is_rtl else "Item Description", "kind": "text", "align": "reading", "min_w": 28, "max_w": 44},
+    ]
+    if has_sys_split:
+        cols.extend([
+            {"key": "system", "label": "النظام" if is_rtl else "System", "kind": "text", "align": "center", "min_w": 12, "max_w": 20},
+            {"key": "category", "label": "التصنيف" if is_rtl else "Category", "kind": "text", "align": "center", "min_w": 14, "max_w": 22},
+        ])
+    cols.extend([
         {"key": "unit", "label": "الوحدة" if is_rtl else "Unit", "kind": "text", "align": "center", "min_w": 9, "max_w": 12},
         {"key": "per_floor", "label": "كمية الدور" if is_rtl else "Per-Floor Qty", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 14, "max_w": 18},
         {"key": "mult", "label": "عدد الأدوار" if is_rtl else "Floors", "kind": "numeric", "align": "center", "integer_preferred": True, "fmt": "#,##0", "min_w": 12, "max_w": 15},
         {"key": "total", "label": "الإجمالي" if is_rtl else "Total", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 14, "max_w": 18},
         {"key": "tab", "label": "التفصيل" if is_rtl else "Detail Sheet", "kind": "text", "align": "center", "min_w": 16, "max_w": 24},
-    ]
+    ])
+    key_to_col_let = {cm["key"]: get_column_letter(idx) for idx, cm in enumerate(cols, start=1)}
     last_col_letter = get_column_letter(len(cols))
 
     # Row 1: Single Clean Title ONLY
@@ -1587,17 +1918,24 @@ def _populate_summary_worksheet(
             raw_mult = float(p_sec.floor_multiplier)
             mult_val: int | float = round(raw_mult) if abs(raw_mult - round(raw_mult)) < 1e-6 else round(raw_mult, 4)
 
+            pf_let = key_to_col_let["per_floor"]
+            m_let = key_to_col_let["mult"]
             row_vals: list[Any] = [
                 _clean_display_text(grp.code, is_rtl=is_rtl) or None,
                 _clean_display_text(p_sec.title, is_rtl=is_rtl),
                 clean_disc,
                 _clean_display_text(grp.title, is_rtl=is_rtl),
+            ]
+            if has_sys_split:
+                row_vals.append(_localize_electrical_system(str((grp.metadata or {}).get("electrical_system") or ""), is_rtl=is_rtl) or None)
+                row_vals.append(_localize_electrical_category(str((grp.metadata or {}).get("electrical_category") or ""), is_rtl=is_rtl) or None)
+            row_vals.extend([
                 grp.unit,
                 f"={q_sheet}!{scol}{srow}",
                 mult_val,
-                f"=ROUND(F{cur_row}*G{cur_row},3)",
+                f"=ROUND({pf_let}{cur_row}*{m_let}{cur_row},3)",
                 f'=HYPERLINK("#{q_sheet}!A{srow}","{stitle.replace(chr(34), chr(34) * 2)}")',
-            ]
+            ])
             for c_idx, (cm, val) in enumerate(zip(cols, row_vals, strict=True), start=1):
                 cell = ws.cell(row=cur_row, column=c_idx, value=val)
                 cell.fill = pal["no_fill"]
@@ -1656,6 +1994,9 @@ def _populate_summary_worksheet(
                 border=pal["header_border"],
             )
 
+        disc_let = key_to_col_let["discipline"]
+        unit_let_s = key_to_col_let["unit"]
+        tot_let_s = key_to_col_let["total"]
         r_cur = sub_hdr_row + 1
         for rk_idx, (disc, unit) in enumerate(rollup_keys):
             row_border = pal["rollup_last_border"] if rk_idx == len(rollup_keys) - 1 else pal["data_border"]
@@ -1672,7 +2013,7 @@ def _populate_summary_worksheet(
             cnt_cell = ws.cell(
                 row=r_cur,
                 column=6,
-                value=f"=COUNTIFS($C${first_data_row}:$C${last_data_row},A{r_cur},$E${first_data_row}:$E${last_data_row},D{r_cur})",
+                value=f"=COUNTIFS(${disc_let}${first_data_row}:${disc_let}${last_data_row},A{r_cur},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},D{r_cur})",
             )
             cnt_cell.number_format = "#,##0"
             _style_merged_range(ws, f"F{r_cur}:G{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=pal["align_center"], border=row_border)
@@ -1681,13 +2022,101 @@ def _populate_summary_worksheet(
             tot_cell = ws.cell(
                 row=r_cur,
                 column=8,
-                value=f"=ROUND(SUMIFS($H${first_data_row}:$H${last_data_row},$C${first_data_row}:$C${last_data_row},A{r_cur},$E${first_data_row}:$E${last_data_row},D{r_cur}),3)",
+                value=f"=ROUND(SUMIFS(${tot_let_s}${first_data_row}:${tot_let_s}${last_data_row},${disc_let}${first_data_row}:${disc_let}${last_data_row},A{r_cur},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},D{r_cur}),3)",
             )
             tot_cell.number_format = "#,##0.00"
             _style_merged_range(ws, f"H{r_cur}:I{r_cur}", font=pal["group_font"], fill=pal["no_fill"], alignment=pal["align_num"], border=row_border)
 
             rollup_end_row = r_cur
             r_cur += 1
+
+    # Consolidated Multi-Floor Electrical System Summary Blocks (Normal / Emergency / CBS) driven by =SUMIFS
+    if has_sys_split and cur_row > first_data_row:
+        sys_let_m = key_to_col_let["system"]
+        cat_let_m = key_to_col_let["category"]
+        unit_let_m = key_to_col_let["unit"]
+        tot_let_m = key_to_col_let["total"]
+        sys_pairs_m: dict[str, list[tuple[str, str]]] = {}
+        for _, g_links in plan_group_links:
+            for gl in g_links:
+                grp = gl["group"]
+                gs = str((grp.metadata or {}).get("electrical_system") or "").strip()
+                gc = str((grp.metadata or {}).get("electrical_category") or "").strip()
+                if gs and gc:
+                    lst = sys_pairs_m.setdefault(gs, [])
+                    if (gc, grp.unit) not in lst:
+                        lst.append((gc, grp.unit))
+        if sys_pairs_m:
+            sr = rollup_end_row + 2
+            st_rng = f"A{sr}:{last_col_letter}{sr}"
+            ws.merge_cells(st_rng)
+            ws[f"A{sr}"].value = (
+                "ملخص الأنظمة الكهربائية للمبنى - عادي، طوارئ، بطارية مركزية"
+                if is_rtl
+                else "Building Electrical System Summary - Normal, Emergency, CBS"
+            )
+            _style_merged_range(ws, st_rng, font=pal["section_font"], fill=pal["no_fill"], alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"), border=pal["notes_header_border"])
+            ws.row_dimensions[sr].height = 24
+            sr += 1
+            for raw_sys in ("Normal", "Emergency", "CBS", "Uncategorized"):
+                pairs = sys_pairs_m.get(raw_sys)
+                if not pairs:
+                    continue
+                loc_sys = _localize_electrical_system(raw_sys, is_rtl=is_rtl)
+                for h_i, (hlbl, hal) in enumerate([
+                    ("النظام" if is_rtl else "System", "center"),
+                    ("التصنيف" if is_rtl else "Category", "reading"),
+                    ("الوحدة" if is_rtl else "Unit", "center"),
+                    ("عدد البنود" if is_rtl else "Items", "center"),
+                    ("الإجمالي الكلي" if is_rtl else "Building Total", "right"),
+                ], start=1):
+                    hc = ws.cell(row=sr, column=h_i, value=hlbl)
+                    hc.fill = pal["header_fill"]
+                    hc.font = pal["hdr_font"]
+                    hc.border = pal["header_border"]
+                    hc.alignment = _col_alignment(hal, is_rtl=is_rtl, pal=pal)
+                for ex_c in range(6, len(cols) + 1):
+                    ec = ws.cell(row=sr, column=ex_c, value=None)
+                    ec.fill = pal["header_fill"]
+                    ec.border = pal["header_border"]
+                ws.row_dimensions[sr].height = 24
+                sr += 1
+                for p_idx, (raw_cat, u_str) in enumerate(sorted(pairs)):
+                    rb = pal["rollup_last_border"] if p_idx == len(pairs) - 1 else pal["data_border"]
+                    loc_cat = _localize_electrical_category(raw_cat, is_rtl=is_rtl)
+                    ws.cell(row=sr, column=1, value=loc_sys).border = rb
+                    ws.cell(row=sr, column=1).font = pal["data_font"]
+                    ws.cell(row=sr, column=1).alignment = pal["align_center"]
+                    ws.cell(row=sr, column=2, value=loc_cat).border = rb
+                    ws.cell(row=sr, column=2).font = pal["data_font"]
+                    ws.cell(row=sr, column=2).alignment = reading_align
+                    ws.cell(row=sr, column=3, value=u_str).border = rb
+                    ws.cell(row=sr, column=3).font = pal["data_font"]
+                    ws.cell(row=sr, column=3).alignment = pal["align_center"]
+                    cc_m = ws.cell(
+                        row=sr,
+                        column=4,
+                        value=f"=COUNTIFS(${sys_let_m}${first_data_row}:${sys_let_m}${last_data_row},A{sr},${cat_let_m}${first_data_row}:${cat_let_m}${last_data_row},B{sr},${unit_let_m}${first_data_row}:${unit_let_m}${last_data_row},C{sr})",
+                    )
+                    cc_m.font = pal["data_font"]
+                    cc_m.alignment = pal["align_center"]
+                    cc_m.number_format = "#,##0"
+                    cc_m.border = rb
+                    tc_m = ws.cell(
+                        row=sr,
+                        column=5,
+                        value=f"=ROUND(SUMIFS(${tot_let_m}${first_data_row}:${tot_let_m}${last_data_row},${sys_let_m}${first_data_row}:${sys_let_m}${last_data_row},A{sr},${cat_let_m}${first_data_row}:${cat_let_m}${last_data_row},B{sr},${unit_let_m}${first_data_row}:${unit_let_m}${last_data_row},C{sr}),3)",
+                    )
+                    tc_m.font = pal["group_font"]
+                    tc_m.alignment = pal["align_num"]
+                    tc_m.number_format = "#,##0" if u_str == "No." else "#,##0.00"
+                    tc_m.border = rb
+                    for ex_c in range(6, len(cols) + 1):
+                        ws.cell(row=sr, column=ex_c, value=None).border = rb
+                    ws.row_dimensions[sr].height = 21.5
+                    rollup_end_row = sr
+                    sr += 1
+                sr += 1
 
     # Calm Organized Bottom Notes Section
     unit_lbl = _unit_label_from_scale(result.unit_scale_to_m, is_rtl=is_rtl)
@@ -1855,6 +2284,21 @@ def render_single_sheet_qto_excel(
         m_link["label"] = "صورة الإثبات" if is_rtl else "Visual Proof"
         active_cols.append(m_link)
 
+    # Auto-include System & Category columns when Normal / Emergency / CBS split is active so live =SUMIFS works seamlessly
+    has_sys_split = any(bool((g.metadata or {}).get("electrical_system")) for g in result.groups)
+    if has_sys_split:
+        insert_pos = next((idx for idx, c in enumerate(active_cols) if c["field"] == "net_qty"), len(active_cols))
+        if not any(c["field"] == "electrical_category" for c in active_cols):
+            m_cat = dict(AVAILABLE_FIELD_META["electrical_category"])
+            m_cat["field"] = "electrical_category"
+            m_cat["label"] = "التصنيف" if is_rtl else "Category"
+            active_cols.insert(insert_pos, m_cat)
+        if not any(c["field"] == "electrical_system" for c in active_cols):
+            m_sys = dict(AVAILABLE_FIELD_META["electrical_system"])
+            m_sys["field"] = "electrical_system"
+            m_sys["label"] = "النظام" if is_rtl else "System"
+            active_cols.insert(insert_pos, m_sys)
+
     pal = _tufte_palette()
     wb = openpyxl.Workbook()
     used_titles: set[str] = set()
@@ -1865,6 +2309,8 @@ def render_single_sheet_qto_excel(
     audit_meta = result.audit_metadata or {}
     top_elec_params = list(audit_meta.get("electrical_parameters") or [])
     elec_params_by_plan: dict[str, list[dict[str, Any]]] = dict(audit_meta.get("electrical_parameters_by_plan") or {})
+    top_qa_audit = dict(audit_meta.get("electrical_qa_audit") or {})
+    qa_audit_by_plan: dict[str, dict[str, Any]] = dict(audit_meta.get("electrical_qa_audit_by_plan") or {})
     has_elec_disclosure = bool(audit_meta.get("electrical_drawn_runs_disclosure", False))
 
     if not is_multi:
@@ -1893,6 +2339,7 @@ def render_single_sheet_qto_excel(
             pal=pal,
             electrical_parameters=top_elec_params,
             electrical_disclosure=has_elec_disclosure,
+            electrical_qa_audit=top_qa_audit,
         )
         total_detail_rows = stats["detail_rows_rendered"]
         total_parity_checks = stats["formula_parity_checks"]
@@ -1914,6 +2361,7 @@ def render_single_sheet_qto_excel(
             ws_plan = wb.create_sheet(title=_sanitize_sheet_title(raw_tab, used_titles))
             p_heading = _clean_display_text(p_sec.title, is_rtl=is_rtl)
             p_elec = list(elec_params_by_plan.get(p_sec.plan_id) or [])
+            p_qa = dict(qa_audit_by_plan.get(p_sec.plan_id) or {})
             stats = _populate_qto_detail_worksheet(
                 ws_plan,
                 groups=p_sec.groups,
@@ -1932,7 +2380,8 @@ def render_single_sheet_qto_excel(
                 active_license=active_license,
                 pal=pal,
                 electrical_parameters=p_elec,
-                electrical_disclosure=bool(p_elec),
+                electrical_disclosure=bool(p_elec or p_qa.get("active")),
+                electrical_qa_audit=p_qa,
             )
             total_detail_rows += stats["detail_rows_rendered"]
             total_parity_checks += stats["formula_parity_checks"]

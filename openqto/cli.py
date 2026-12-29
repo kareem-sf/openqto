@@ -229,6 +229,14 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
     for psec in qto_res.plan_sections:
         for grp in psec.groups:
             active_proof_files.extend(grp.proof_images)
+    qa_audit_meta = (qto_res.audit_metadata or {}).get("electrical_qa_audit") or {}
+    if isinstance(qa_audit_meta, dict):
+        active_proof_files.extend(str(p) for p in (qa_audit_meta.get("proof_images") or []) if p)
+    qa_by_plan_meta = (qto_res.audit_metadata or {}).get("electrical_qa_audit_by_plan") or {}
+    if isinstance(qa_by_plan_meta, dict):
+        for p_qa in qa_by_plan_meta.values():
+            if isinstance(p_qa, dict):
+                active_proof_files.extend(str(p) for p in (p_qa.get("proof_images") or []) if p)
     pkg_zip = package_qto_deliverable_zip(
         xlsx_path=excel_out,
         proofs_dir=proofs_dir,
