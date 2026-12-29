@@ -1176,6 +1176,64 @@ def analyze_pdf_page_raster_and_hybrid(
     if page_mode == "HYBRID_VECTOR_RASTER":
         analysis.confidence_tier = "HYBRID_VERIFIED"
         analysis.tolerance_pct = 0.5
+        pw_mm = max(1e-3, vec_data.paper_width_mm)
+        ph_mm = max(1e-3, vec_data.paper_height_mm)
+        visible_sched_imgs = []
+        for im in vec_data.images:
+            if im.area_ratio < 0.015 or im.area_ratio > 0.70:
+                continue
+            ix0 = max(0.0, float(im.bbox_mm[0]))
+            iy0 = max(0.0, float(im.bbox_mm[1]))
+            ix1 = min(pw_mm, float(im.bbox_mm[2]))
+            iy1 = min(ph_mm, float(im.bbox_mm[3]))
+            if (ix1 - ix0) >= 12.0 and (iy1 - iy0) >= 8.0:
+                visible_sched_imgs.append((im, (ix0, iy0, ix1, iy1)))
+
+        # Avoid allocating a 140+ MB full-A0+ 200 DPI RGB bitmap when native vector text is already present
+        # and no in-bounds embedded raster schedule image exists (e.g. off-crop titleblock banner image).
+        if len(vector_text_spans) > 0 and not visible_sched_imgs:
+            analysis.confidence_tier = "EXACT_VECTOR" if vec_data.has_ocg_layers else "VECTOR_STYLE_CLUSTERED"
+            analysis.tolerance_pct = 0.0 if vec_data.has_ocg_layers else 0.25
+            return analysis
+
+        # When vector text already exists and only bounded embedded image(s) need OCR, crop-render only those regions!
+        if len(vector_text_spans) > 0 and visible_sched_imgs and HAS_PYPDFIUM2 and _pdfium is not None:
+            sched_seq = 1
+            doc = _pdfium.PdfDocument(str(pdf_path))
+            try:
+                pg = doc[vec_data.page_index - 1]
+                pg_w_pt, pg_h_pt = pg.get_size()
+                scale_c = 200.0 / 72.0
+                for _im, (ix0, iy0, ix1, iy1) in visible_sched_imgs:
+                    # PDFium crop=(left, bottom, right, top) are margins removed from each upright page edge in points
+                    left_m = max(0.0, (ix0 / pw_mm) * pg_w_pt)
+                    right_m = max(0.0, ((pw_mm - ix1) / pw_mm) * pg_w_pt)
+                    bottom_m = max(0.0, (iy0 / ph_mm) * pg_h_pt)
+                    top_m = max(0.0, ((ph_mm - iy1) / ph_mm) * pg_h_pt)
+                    if left_m + right_m >= pg_w_pt - 4.0 or bottom_m + top_m >= pg_h_pt - 4.0:
+                        continue
+                    bm = pg.render(scale=scale_c, crop=(left_m, bottom_m, right_m, top_m))
+                    try:
+                        crop = np.asarray(bm.to_pil().convert("RGB"), dtype=np.uint8)
+                    finally:
+                        bm.close()
+                    if crop.shape[1] < 40 or crop.shape[0] < 25:
+                        continue
+                    c_spans, sched, eng = _reconstruct_ocr_schedule_from_crop(
+                        crop, (ix0, iy0, ix1, iy1), vec_data.page_index, x_offset_mm, sched_seq
+                    )
+                    if eng:
+                        analysis.ocr_engine_used = eng
+                    analysis.ocr_spans.extend(c_spans)
+                    if sched is not None:
+                        analysis.raster_schedules.append(sched)
+                        sched_seq += 1
+            except Exception:
+                pass
+            finally:
+                doc.close()
+            return analysis
+
         rgb = render_pdf_page_rgb(pdf_path, reader, vec_data.page_index, dpi=200)
         if rgb is None:
             return analysis
@@ -1183,14 +1241,11 @@ def analyze_pdf_page_raster_and_hybrid(
 
         # 1. OCR embedded raster image regions (e.g., raster schedules/legends)
         sched_seq = 1
-        for im in vec_data.images:
-            if im.area_ratio < 0.015 or im.area_ratio > 0.70:
-                continue
-            bx0, by0, bx1, by1 = im.bbox_mm
-            px0 = max(0, round((bx0 / max(1e-3, vec_data.paper_width_mm)) * w_px))
-            px1 = min(w_px, round((bx1 / max(1e-3, vec_data.paper_width_mm)) * w_px))
-            py0 = max(0, round(((vec_data.paper_height_mm - by1) / max(1e-3, vec_data.paper_height_mm)) * h_px))
-            py1 = min(h_px, round(((vec_data.paper_height_mm - by0) / max(1e-3, vec_data.paper_height_mm)) * h_px))
+        for _im, (bx0, by0, bx1, by1) in visible_sched_imgs:
+            px0 = max(0, round((bx0 / pw_mm) * w_px))
+            px1 = min(w_px, round((bx1 / pw_mm) * w_px))
+            py0 = max(0, round(((ph_mm - by1) / ph_mm) * h_px))
+            py1 = min(h_px, round(((ph_mm - by0) / ph_mm) * h_px))
             if px1 - px0 < 40 or py1 - py0 < 25:
                 continue
             crop = rgb[py0:py1, px0:px1]

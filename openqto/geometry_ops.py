@@ -12,7 +12,17 @@ from ezdxf import path as ezpath
 from ezdxf.entities import DXFEntity, Insert
 from ezdxf.math import Matrix44
 
-from ._geom_compat import HAS_SHAPELY, BaseGeometry, LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree
+from ._geom_compat import (
+    HAS_SHAPELY,
+    BaseGeometry,
+    LineString,
+    MultiLineString,
+    MultiPolygon,
+    Point,
+    Polygon,
+    STRtree,
+    box,
+)
 from .arabic_text import decode_cad_text, safe_cad_identifier
 
 if HAS_SHAPELY:
@@ -1230,18 +1240,26 @@ def compute_paired_wall_centerlines_from_items(
     if curved_chains:
         used_c: set[int] = set()
         c_tree = STRtree(curved_chains)
+        pad_r = max_thickness_raw * 1.15
         for i, ci in enumerate(curved_chains):
-            if i in used_c or ci.length <= min_thickness_raw:
+            len_i = ci.length
+            if i in used_c or len_i <= min_thickness_raw:
                 continue
             mid_i = ci.interpolate(0.5, normalized=True)
+            b0, b1, b2, b3 = ci.bounds
+            q_box = box(b0 - pad_r, b1 - pad_r, b2 + pad_r, b3 + pad_r)
             best_j = -1
             best_d = 1e18
-            for cand_j in c_tree.query(ci.buffer(max_thickness_raw * 1.15)):
+            for cand_j in c_tree.query(q_box):
                 j = int(cand_j)
                 if j <= i or j in used_c:
                     continue
                 cj = curved_chains[j]
-                if cj.length <= min_thickness_raw:
+                len_j = cj.length
+                if len_j <= min_thickness_raw:
+                    continue
+                ratio_len = len_j / len_i
+                if ratio_len < 0.50 or ratio_len > 2.0:
                     continue
                 # Sample 5 points along ci and measure distance to cj (constant offset = concentric curved wall!)
                 dists = [ci.interpolate(f, normalized=True).distance(cj) for f in (0.15, 0.32, 0.5, 0.68, 0.85)]
