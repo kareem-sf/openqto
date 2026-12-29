@@ -11,9 +11,7 @@ from typing import Any
 
 from . import __version__
 from .adapters import create_adapter
-from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
 from .electrical import attach_reference_inspections
-from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
 from .licensing import (
     activate_license,
     decode_license_input,
@@ -21,9 +19,8 @@ from .licensing import (
     resolve_active_license,
     verify_license_document,
 )
-from .models import EITLGateError
+from .models import EITLGateError, compute_inspection_hash
 from .updater import maybe_get_update_notice, run_self_update
-from .visualizer import render_flattened_electrical_proofs, render_layer_disambiguation
 
 
 def _flatten_ref_args(raw_refs: Sequence[Sequence[str]] | None) -> list[Path]:
@@ -144,6 +141,8 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
                 pw = float(prec.get("paper_width_mm", 297.0))
                 ph = float(prec.get("paper_height_mm", 210.0))
                 preloaded_backdrops.append({"rgb": rgb, "extent": [x0, x0 + pw, 0.0, ph], "page_index": gpi})
+    from .visualizer import render_flattened_electrical_proofs, render_layer_disambiguation
+
     results = []
     skipped = []
     for lyr in target_layers:
@@ -186,6 +185,8 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
+    from .calculator import validate_mapping_contract
+
     insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
     merged_files = list(args.pos_files or []) + list(args.files or [])
@@ -201,6 +202,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_calculate(args: argparse.Namespace) -> int:
+    from .calculator import run_calculation
+    from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
+
     insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
     if args.out_dir:
@@ -218,6 +222,12 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         explicit_key=args.license_key,
     )
 
+    sheet_spec = None
+    if args.sheet_spec:
+        sheet_spec = json.loads(Path(args.sheet_spec).read_text(encoding="utf-8"))
+    elif isinstance(mapping.get("sheet_spec"), dict):
+        sheet_spec = mapping["sheet_spec"]
+
     ref_paths = _flatten_ref_args(getattr(args, "ref", None)) or None
     try:
         qto_res = run_calculation(
@@ -228,6 +238,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
             cache_dir=Path(args.cache_dir) if args.cache_dir else (work_dir / "cache"),
             license_info=active_license,
             ref_paths=ref_paths,
+            sheet_spec=sheet_spec,
         )
     except EITLGateError as gate_err:
         print(json.dumps(gate_err.to_dict(), ensure_ascii=False, indent=2))
@@ -235,12 +246,6 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
 
     qto_json_path = work_dir / "qto_result.json"
     qto_json_path.write_text(json.dumps(qto_res.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-
-    sheet_spec = None
-    if args.sheet_spec:
-        sheet_spec = json.loads(Path(args.sheet_spec).read_text(encoding="utf-8"))
-    elif isinstance(mapping.get("sheet_spec"), dict):
-        sheet_spec = mapping["sheet_spec"]
 
     excel_out = Path(args.excel_out).resolve() if args.excel_out else (out_dir / "QTO_Takeoff.xlsx")
     excel_info = render_single_sheet_qto_excel(

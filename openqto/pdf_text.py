@@ -534,67 +534,149 @@ def _extract_spans_pypdfium2(
     return _stitch_rotated_text_spans(spans)
 
 
-_BT_BLOCK_RE = re.compile(rb"\bBT\b.*?\bET\b", re.S)
-_CTM_OR_BT_RE = re.compile(
-    rb"\bBT\b.*?\bET\b"
-    rb"|(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)\s+){6}cm\b"
-    rb"|\bq\b|\bQ\b",
-    re.S,
+_PDF_LEX_TOKEN_RE = re.compile(
+    rb"%[^\r\n]*"
+    rb"|/(?:[^\s\[\]<>(){}/%]+)"
+    rb"|<(?![<])[0-9A-Fa-f\s]*>"
+    rb"|\("
+    rb"|(?<![A-Za-z0-9_./])(?:BT|ET|cm|q|Q)(?![A-Za-z0-9_.])"
 )
+_PDF_BT_ONLY_LEX_RE = re.compile(
+    rb"%[^\r\n]*"
+    rb"|/(?:[^\s\[\]<>(){}/%]+)"
+    rb"|<(?![<])[0-9A-Fa-f\s]*>"
+    rb"|\("
+    rb"|(?<![A-Za-z0-9_./])(?:BT|ET)(?![A-Za-z0-9_.])"
+)
+_CM_SIX_NUMS_RE = re.compile(
+    rb"(?:^|[\s\[\]<>(){}/%])"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$"
+)
+
+
+def _skip_pdf_literal_string(data: bytes, start: int) -> int:
+    """Advances past a PDF literal string `(...)` starting at `data[start] == b'('[0]`, handling escapes and nesting."""
+    n = len(data)
+    pos = start + 1
+    depth = 1
+    while pos < n and depth > 0:
+        b = data[pos]
+        if b == 92:  # '\\'
+            pos += 2
+            continue
+        if b == 40:  # '('
+            depth += 1
+        elif b == 41:  # ')'
+            depth -= 1
+        pos += 1
+    return pos
+
+
+def _page_contents_has_bt(page: Any) -> bool:
+    """Fast stream check returning True iff any /Contents chunk contains a PDF BT text-object marker."""
+    return any(b"BT" in chunk for chunk in _iter_content_streams(page.get("/Contents")))
 
 
 def _extract_compact_text_stream_bytes(page: Any) -> bytes:
     """Projects a dense vector PDF page's /Contents down to only its BT..ET blocks plus active CTM state.
 
-    Turns 40+ MB / 3.5M-op CAD streams into ~80 KB text-only streams so pypdf's native ToUnicode/Identity-H/
-    WinAnsi decoder extracts every rotated text span in ~0.12s with zero LimitReachedError and ~160 MB less RSS.
+    Lexically skips PDF comments (`%`), names (`/Name`), hex strings (`<...>`), and escaped/nested literal
+    strings (`(...)`), and preserves cross-chunk `cm` / `q` / `Q` CTM state across multi-part `/Contents` arrays.
     """
     out_parts: list[bytes] = []
-    ctm: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    ident: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    ctm = ident
     stack: list[tuple[float, float, float, float, float, float]] = []
-    ident = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    in_bt = False
+    bt_ctm = ident
+    bt_chunks: list[bytes] = []
+    prev_tail = b""
 
     for chunk in _iter_content_streams(page.get("/Contents")):
         has_bt = b"BT" in chunk
-        has_cm = (b" cm" in chunk) or (b"\ncm" in chunk) or (b"\rcm" in chunk)
-        if not has_bt and not has_cm:
-            continue
-        if has_bt and not has_cm and not stack and ctm == ident:
-            for m in _BT_BLOCK_RE.finditer(chunk):
-                out_parts.append(m.group(0))
-            continue
-        if not has_bt and chunk.count(b"q") == chunk.count(b"Q") and not stack and ctm == ident:
-            # No text in this chunk: only update CTM if a real cm operator occurs outside balanced q..Q
-            # (most CAD image/pattern chunks wrap cm inside a balanced q ... Q pair leaving CTM unchanged).
-            continue
-        for m in _CTM_OR_BT_RE.finditer(chunk):
-            blk = m.group(0)
-            if blk == b"q":
-                stack.append(ctm)
-            elif blk == b"Q":
-                if stack:
-                    ctm = stack.pop()
-            elif blk.endswith(b"cm"):
-                parts = blk[:-2].split()
-                if len(parts) == 6:
-                    try:
-                        cm_m = (
-                            float(parts[0]),
-                            float(parts[1]),
-                            float(parts[2]),
-                            float(parts[3]),
-                            float(parts[4]),
-                            float(parts[5]),
-                        )
-                        ctm = _mul_ctm(cm_m, ctm)
-                    except ValueError:
-                        pass
+        has_cm = b"cm" in chunk
+        if not in_bt:
+            if not has_bt and not has_cm and (b"q" not in chunk and b"Q" not in chunk):
+                prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
+                continue
+            # Safe fast-skip when NO BT and NO cm exist in this chunk and CTM/stack are clean
+            if not has_bt and not has_cm and not stack and ctm == ident and chunk.count(b"q") == chunk.count(b"Q"):
+                prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
+                continue
+
+        # When this chunk has NO cm and CTM/stack are identity, scan lexically ONLY for BT/ET (skips 100k+ path q/Q!)
+        lex_re = (
+            _PDF_BT_ONLY_LEX_RE
+            if (not has_cm and not stack and ctm == ident and chunk.count(b"q") == chunk.count(b"Q"))
+            else _PDF_LEX_TOKEN_RE
+        )
+        pos = 0
+        bt_slice_start = 0 if in_bt else -1
+        while True:
+            m = lex_re.search(chunk, pos)
+            if m is None:
+                break
+            tok = m.group(0)
+            b0 = tok[0]
+            if b0 == 40:  # '(' literal string
+                pos = _skip_pdf_literal_string(chunk, m.start())
+                continue
+            if b0 in (37, 47, 60):  # '%' comment, '/' name, '<' hex string
+                pos = m.end()
+                continue
+            pos = m.end()
+            if in_bt:
+                if tok == b"ET":
+                    bt_chunks.append(chunk[bt_slice_start:pos])
+                    blk = b"\n".join(bt_chunks)
+                    if bt_ctm != ident:
+                        cm_line = (
+                            f"q {bt_ctm[0]:.6g} {bt_ctm[1]:.6g} {bt_ctm[2]:.6g} "
+                            f"{bt_ctm[3]:.6g} {bt_ctm[4]:.6g} {bt_ctm[5]:.6g} cm\n"
+                        ).encode("ascii")
+                        out_parts.append(cm_line + blk + b"\nQ")
+                    else:
+                        out_parts.append(blk)
+                    in_bt = False
+                    bt_chunks = []
+                    bt_slice_start = -1
             else:
-                if ctm != ident:
-                    cm_line = f"q {ctm[0]:.6g} {ctm[1]:.6g} {ctm[2]:.6g} {ctm[3]:.6g} {ctm[4]:.6g} {ctm[5]:.6g} cm\n".encode("ascii")
-                    out_parts.append(cm_line + blk + b"\nQ")
-                else:
-                    out_parts.append(blk)
+                if tok == b"BT":
+                    in_bt = True
+                    bt_ctm = ctm
+                    bt_chunks = []
+                    bt_slice_start = m.start()
+                elif tok == b"q":
+                    stack.append(ctm)
+                elif tok == b"Q":
+                    if stack:
+                        ctm = stack.pop()
+                elif tok == b"cm":
+                    s_idx = m.start()
+                    window = chunk[s_idx - 160 : s_idx] if s_idx >= 160 else (prev_tail + b" " + chunk[:s_idx])
+                    m_nums = _CM_SIX_NUMS_RE.search(window)
+                    if m_nums:
+                        try:
+                            cm_m = (
+                                float(m_nums.group(1)),
+                                float(m_nums.group(2)),
+                                float(m_nums.group(3)),
+                                float(m_nums.group(4)),
+                                float(m_nums.group(5)),
+                                float(m_nums.group(6)),
+                            )
+                            ctm = _mul_ctm(cm_m, ctm)
+                        except ValueError:
+                            pass
+        if in_bt and bt_slice_start >= 0:
+            bt_chunks.append(chunk[bt_slice_start:])
+        prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
+
     return b"\n".join(out_parts)
 
 
@@ -863,9 +945,12 @@ def extract_pdf_page_texts(
     # and <15 MB overhead; fall back to pypdfium2 if no readable spans are found (e.g. text inside Form XObjects).
     spans: list[PDFTextSpan] = []
     used_compact_fastpath = False
+    has_form_xobj = True
+    pg_obj_cached: Any = None
     if reader is not None:
         try:
             pg_obj = reader.pages[page_index_1based - 1]
+            pg_obj_cached = pg_obj
             c_raw = pg_obj.get("/Contents")
             c_obj = c_raw.get_object() if hasattr(c_raw, "get_object") else c_raw
             n_parts = len(c_obj) if isinstance(c_obj, list) else (1 if c_obj is not None else 0)
@@ -900,7 +985,7 @@ def extract_pdf_page_texts(
 
     if not used_compact_fastpath:
         spans = _extract_spans_pypdfium2(pdf_path, page_index_1based, crop_box_pt, user_unit, rotate_deg)
-        if not spans and reader is not None:
+        if not spans and reader is not None and (has_form_xobj or pg_obj_cached is None or _page_contents_has_bt(pg_obj_cached)):
             spans = _extract_spans_pypdf_fallback(reader, page_index_1based, crop_box_pt, user_unit, rotate_deg)
 
     decoded_entities: list[DecodedTextEntity] = []

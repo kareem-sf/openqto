@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
@@ -430,3 +432,17 @@ class QTOResult:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def compute_inspection_hash(inspection_dict: dict[str, Any]) -> str:
+    """Computes a canonical SHA-256 digest of an inspection JSON payload."""
+    payload: dict[str, Any] = {
+        "inspection_id": inspection_dict.get("inspection_id"),
+        "source_sha256": inspection_dict.get("source_sha256"),
+        "layers": [layer.get("name") for layer in inspection_dict.get("layers_or_classes", [])],
+    }
+    ref_files = inspection_dict.get("reference_files") or []
+    if ref_files:
+        payload["reference_sha256s"] = [str(rf.get("sha256", "")) for rf in ref_files if isinstance(rf, dict)]
+    canonical = json.dumps(payload, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

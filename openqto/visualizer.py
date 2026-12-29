@@ -532,6 +532,16 @@ def _place_non_overlapping_annotation(
         bh_px = float(th_px) + 8.0
         pad_px = 5.0
         ax_px_x0, ax_px_y0, ax_px_x1, ax_px_y1 = float(ax_bb.x0), float(ax_bb.y0), float(ax_bb.x1), float(ax_bb.y1)
+        max_avail_w = max(60.0, (ax_px_x1 - ax_px_x0) - 16.0)
+        if bw_px > max_avail_w and len(text_s) > 14:
+            ratio = max_avail_w / max(bw_px, 1.0)
+            trim_n = max(12, int(len(text_s) * ratio) - 2)
+            text_s = text_s[:trim_n].rstrip() + ".."
+            try:
+                tw_px, th_px, _ = renderer.get_text_width_height_descent(text_s, fp, ismath=False)
+            except Exception:
+                tw_px = max(36.0, len(text_s) * 5.2)
+            bw_px = float(tw_px) + 12.0
         px_a, py_a = ax.transData.transform((ax_x, ax_y))
         px_p, py_p = ax.transData.transform((ax_x + pref_dx, ax_y + pref_dy))
         pdx_px, pdy_px = float(px_p - px_a), float(py_p - py_a)
@@ -1410,7 +1420,7 @@ def render_electrical_qa_proofs(
                 elif code == "UNLINKED_CIRCUIT_TO_DB":
                     lbl = f"{fid} {ref_s}: No Parent DB"
                 elif code == "AMBIGUOUS_CIRCUIT_ASSIGNMENT":
-                    lbl = f"{fid} {ref_s}: Ambiguous Junction (0.00m)"
+                    lbl = f"{fid} {ref_s}: Ambiguous (0.00m)"
                 elif code == "SYSTEM_TYPE_MIXING":
                     lbl = f"{fid} {ref_s}: System Mixing"
                 elif code == "DB_SCHEDULE_UNEXTRACTED":
@@ -1436,6 +1446,12 @@ def render_electrical_qa_proofs(
             cx_m, cy_m = 0.5 * (gx0 + gx1), 0.5 * (gy0 + gy1)
             xlim_lo, xlim_hi = cx_m - cw * 0.72, cx_m + cw * 0.72
             ylim_lo, ylim_hi = cy_m - ch * 0.72, cy_m + ch * 0.80
+            # Aspect-safe viewport expansion so narrow portrait crops never crush horizontal callout badges
+            s_x_qa = xlim_hi - xlim_lo
+            s_y_qa = ylim_hi - ylim_lo
+            if s_x_qa / max(s_y_qa, 1e-3) < 0.85:
+                target_sx_qa = 0.85 * s_y_qa
+                xlim_lo, xlim_hi = cx_m - target_sx_qa * 0.5, cx_m + target_sx_qa * 0.5
 
         ax.set_xlim(xlim_lo, xlim_hi)
         ax.set_ylim(ylim_lo, ylim_hi)
@@ -1535,6 +1551,9 @@ def render_electrical_qa_proofs(
     return generated_paths
 
 
+SYMBOL_GALLERY_TILES_PER_PAGE = 16
+
+
 def render_flattened_electrical_proofs(
     *,
     all_items: Sequence[ExtractedGeomItem],
@@ -1544,9 +1563,10 @@ def render_flattened_electrical_proofs(
     license_info: LicenseInfo | None = None,
     pdf_backdrop_pages: list[dict[str, Any]] | None = None,
 ) -> dict[str, str]:
-    """Renders Phase 2B high-contrast numbered visual symbol gallery and color-coded traced circuit graph overlays.
+    """Renders Phase 2B full-coverage paginated numbered visual symbol gallery and traced circuit graph overlays.
 
-    Returns dict with keys 'symbol_gallery' and 'traced_circuits_overview' mapped to absolute PNG paths.
+    Returns dict with keys 'symbol_gallery' (page 1), optional 'symbol_gallery_p2'.. (remaining pages so 0 clusters
+    are ever hidden), and 'traced_circuits_overview' mapped to absolute PNG paths.
     """
     if discovery is None or not getattr(discovery, "active", False):
         return {}
@@ -1557,92 +1577,133 @@ def render_flattened_electrical_proofs(
     inst_by_id: dict[str, Any] = {s.instance_id: s for s in getattr(discovery, "symbol_instances", [])}
     edge_by_id: dict[str, Any] = {e.edge_id: e for e in getattr(discovery, "wire_edges", [])}
 
-    # 1. Numbered Visual Symbol Proof Gallery (up to 12 top clusters in a crisp 4x3 card grid for <=3-question check-in)
-    clusters = list(getattr(discovery, "symbol_clusters", []))[:12]
-    if clusters:
-        n_c = len(clusters)
-        ncols = min(4, max(1, n_c))
-        nrows = math.ceil(n_c / ncols)
-        fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.1 * nrows), dpi=170)
-        fig.patch.set_facecolor("#FFFFFF")
-        if nrows == 1 and ncols == 1:
-            ax_list = [axes]
-        elif nrows == 1 or ncols == 1:
-            ax_list = list(axes.flat)
-        else:
-            ax_list = list(axes.flat)
+    # 1. Full-Coverage Paginated Numbered Visual Symbol Proof Gallery (16 tiles/page, 0 hidden clusters!)
+    all_clusters = list(getattr(discovery, "symbol_clusters", []))
+    if all_clusters:
+        # Spatial grid over all_items so rendering 50+ gallery tiles runs in ~1s instead of scanning 85k items per tile
+        g_cell = 20.0
+        item_grid: dict[tuple[int, int], list[tuple[ExtractedGeomItem, tuple[float, float, float, float]]]] = {}
+        for it in all_items:
+            if it.geom is None or it.geom.is_empty:
+                continue
+            b = it.geom.bounds
+            gx0_i, gx1_i = int(b[0] // g_cell), int(b[2] // g_cell)
+            gy0_i, gy1_i = int(b[1] // g_cell), int(b[3] // g_cell)
+            if (gx1_i - gx0_i) * (gy1_i - gy0_i) > 120:
+                continue
+            rec = (it, b)
+            for gx in range(gx0_i, gx1_i + 1):
+                for gy in range(gy0_i, gy1_i + 1):
+                    item_grid.setdefault((gx, gy), []).append(rec)
 
-        for ax in ax_list:
-            ax.set_facecolor("#F8FAFC")
-            ax.set_xticks([])
-            ax.set_yticks([])
-
-        for idx, cl in enumerate(clusters):
-            ax = ax_list[idx]
-            cl_insts = [inst_by_id[iid] for iid in cl.instance_ids if iid in inst_by_id]
-            rep_inst = None
-            if cl_insts:
-                cl_ranked = sorted(
-                    cl_insts,
-                    key=lambda s: (
-                        len(s.item_handles),
-                        (s.bbox_mm[2] - s.bbox_mm[0]) * (s.bbox_mm[3] - s.bbox_mm[1]),
-                    ),
-                )
-                rep_inst = cl_ranked[(len(cl_ranked) * 3) // 4]
-            if rep_inst is not None:
-                bx0, by0, bx1, by1 = rep_inst.bbox_mm
-                span = max(4.5, bx1 - bx0, by1 - by0)
-                cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
-                pad = span * 0.85
-                wx0, wy0, wx1, wy1 = cx - pad, cy - pad, cx + pad, cy + pad
-                sym_hset = set(rep_inst.item_handles)
-
-                bg_s: list[list[tuple[float, float]]] = []
-                fg_s: list[list[tuple[float, float]]] = []
-                fg_p: list[list[tuple[float, float]]] = []
-                for it in all_items:
-                    if it.geom is None or it.geom.is_empty:
-                        continue
-                    b = it.geom.bounds
-                    if b[2] < wx0 or b[0] > wx1 or b[3] < wy0 or b[1] > wy1:
-                        continue
-                    if it.handle in sym_hset:
-                        if it.geom.geom_type == "Polygon":
-                            fg_p.append(list(it.geom.exterior.coords))
-                        else:
-                            fg_s.extend(_iter_xy_lines(it.geom))
-                    else:
-                        bg_s.extend(_iter_xy_lines(it.geom))
-                if bg_s:
-                    ax.add_collection(LineCollection(bg_s, colors="#94A3B8", linewidths=0.5, alpha=0.35, zorder=1))
-                for ring in fg_p:
-                    ax.fill([p[0] for p in ring], [p[1] for p in ring], fc="#DC2626", ec="#991B1B", alpha=0.65, lw=1.2, zorder=3)
-                if fg_s:
-                    ax.add_collection(LineCollection(fg_s, colors="#DC2626", linewidths=1.8, alpha=0.95, zorder=4))
-                ax.set_xlim(wx0, wx1)
-                ax.set_ylim(wy0, wy1)
-                ax.set_aspect("equal", adjustable="box")
-            title_c = f"#{cl.cluster_no} {cl.type_code or cl.cluster_id} ({cl.count} nos)"
-            sub_lbl = _sanitize_mpl_text(cl.label.replace("\u2014", "-").replace("|", "-"))[:34]
-            ax.set_title(f"{title_c}\n{sub_lbl}", fontsize=7.6, fontweight="bold", color="#0F172A", pad=4)
-
-        for idx in range(n_c, len(ax_list)):
-            ax_list[idx].axis("off")
-
+        total_c = len(all_clusters)
+        per_page = SYMBOL_GALLERY_TILES_PER_PAGE
+        total_pages = max(1, math.ceil(total_c / per_page))
         mode_lbl = "Legend-Anchored" if discovery.discovery_mode == "LEGEND_ANCHORED" else "Visual Proof Gallery"
-        fig.suptitle(
-            f"Discovered Electrical Symbol Clusters - {mode_lbl} ({len(getattr(discovery, 'symbol_clusters', []))} clusters)",
-            fontsize=10,
-            fontweight="bold",
-            color="#0F172A",
-        )
-        fig.tight_layout(rect=(0.0, 0.02, 1.0, 0.94))
-        gal_png = out_dir / "proof_symbol_gallery.png"
-        png_meta = _apply_proof_attribution(fig, active_license, group_key="phase2b:symbol_gallery")
-        fig.savefig(str(gal_png), dpi=170, metadata=png_meta)
-        plt.close(fig)
-        out_paths["symbol_gallery"] = str(gal_png.resolve())
+
+        for page_idx in range(total_pages):
+            page_no = page_idx + 1
+            page_clusters = all_clusters[page_idx * per_page : (page_idx + 1) * per_page]
+            n_c = len(page_clusters)
+            ncols = min(4, max(1, n_c))
+            nrows = math.ceil(n_c / ncols)
+            fig, axes = plt.subplots(nrows, ncols, figsize=(3.4 * ncols, 3.05 * nrows), dpi=165)
+            fig.patch.set_facecolor("#FFFFFF")
+            if nrows == 1 and ncols == 1:
+                ax_list = [axes]
+            else:
+                ax_list = list(axes.flat)
+
+            for ax in ax_list:
+                ax.set_facecolor("#F8FAFC")
+                ax.set_xticks([])
+                ax.set_yticks([])
+
+            for idx, cl in enumerate(page_clusters):
+                ax = ax_list[idx]
+                cl_insts = [inst_by_id[iid] for iid in cl.instance_ids if iid in inst_by_id]
+                rep_inst = None
+                if cl_insts:
+                    cl_ranked = sorted(
+                        cl_insts,
+                        key=lambda s: (
+                            len(s.item_handles),
+                            (s.bbox_mm[2] - s.bbox_mm[0]) * (s.bbox_mm[3] - s.bbox_mm[1]),
+                        ),
+                    )
+                    rep_inst = cl_ranked[(len(cl_ranked) * 3) // 4]
+                if rep_inst is not None:
+                    bx0, by0, bx1, by1 = rep_inst.bbox_mm
+                    span = max(4.5, bx1 - bx0, by1 - by0)
+                    cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+                    pad = span * 0.85
+                    wx0, wy0, wx1, wy1 = cx - pad, cy - pad, cx + pad, cy + pad
+                    sym_hset = set(rep_inst.item_handles)
+
+                    bg_s: list[list[tuple[float, float]]] = []
+                    fg_s: list[list[tuple[float, float]]] = []
+                    fg_p: list[list[tuple[float, float]]] = []
+                    seen_ids: set[int] = set()
+                    for gx in range(int(wx0 // g_cell), int(wx1 // g_cell) + 1):
+                        for gy in range(int(wy0 // g_cell), int(wy1 // g_cell) + 1):
+                            for it, b in item_grid.get((gx, gy), ()):
+                                oid = id(it)
+                                if oid in seen_ids:
+                                    continue
+                                seen_ids.add(oid)
+                                if b[2] < wx0 or b[0] > wx1 or b[3] < wy0 or b[1] > wy1:
+                                    continue
+                                if it.handle in sym_hset:
+                                    if it.geom.geom_type == "Polygon":
+                                        fg_p.append(list(it.geom.exterior.coords))
+                                    else:
+                                        fg_s.extend(_iter_xy_lines(it.geom))
+                                else:
+                                    bg_s.extend(_iter_xy_lines(it.geom))
+                    if bg_s:
+                        ax.add_collection(LineCollection(bg_s, colors="#94A3B8", linewidths=0.5, alpha=0.35, zorder=1))
+                    for ring in fg_p:
+                        ax.fill([p[0] for p in ring], [p[1] for p in ring], fc="#DC2626", ec="#991B1B", alpha=0.65, lw=1.2, zorder=3)
+                    if fg_s:
+                        ax.add_collection(LineCollection(fg_s, colors="#DC2626", linewidths=1.8, alpha=0.95, zorder=4))
+                    ax.set_xlim(wx0, wx1)
+                    ax.set_ylim(wy0, wy1)
+                    ax.set_aspect("equal", adjustable="box")
+                title_c = f"#{cl.cluster_no} {cl.type_code or cl.cluster_id} ({cl.count} nos)"
+                sub_lbl = _sanitize_mpl_text(cl.label.replace("\u2014", "-").replace("|", "-"))[:34]
+                ax.set_title(f"{title_c}\n{sub_lbl}", fontsize=7.6, fontweight="bold", color="#0F172A", pad=4)
+
+            for idx in range(n_c, len(ax_list)):
+                ax_list[idx].axis("off")
+
+            first_no = page_clusters[0].cluster_no
+            last_no = page_clusters[-1].cluster_no
+            if total_pages == 1:
+                sup_txt = f"Discovered Electrical Symbol Clusters - {mode_lbl} ({total_c} clusters)"
+                fig.suptitle(sup_txt, fontsize=9.8, fontweight="bold", color="#0F172A", y=0.98)
+                fig.tight_layout(rect=(0.0, 0.025, 1.0, 0.94))
+            else:
+                sup_txt = (
+                    f"Discovered Electrical Symbol Clusters - {mode_lbl} "
+                    f"(Page {page_no}/{total_pages}: #{first_no}-#{last_no} of {total_c})"
+                )
+                fig.suptitle(sup_txt, fontsize=9.8, fontweight="bold", color="#0F172A", y=0.985)
+                fig.text(
+                    0.015,
+                    0.012,
+                    f"Complete gallery ({total_pages} pages): proof_symbol_gallery.png .. proof_symbol_gallery_p{total_pages}.png (0 hidden clusters)",
+                    ha="left",
+                    fontsize=7.3,
+                    color="#475569",
+                )
+                fig.tight_layout(rect=(0.0, 0.035, 1.0, 0.945))
+            gal_fname = "proof_symbol_gallery.png" if page_no == 1 else f"proof_symbol_gallery_p{page_no}.png"
+            gal_png = out_dir / gal_fname
+            png_meta = _apply_proof_attribution(fig, active_license, group_key=f"phase2b:symbol_gallery:p{page_no}")
+            fig.savefig(str(gal_png), dpi=165, metadata=png_meta)
+            plt.close(fig)
+            out_key = "symbol_gallery" if page_no == 1 else f"symbol_gallery_p{page_no}"
+            out_paths[out_key] = str(gal_png.resolve())
 
     # 2. Color-Coded Traced Circuit Graph Overview (Normal solid, Emergency dashed, zone dividers, arrows & ambiguous junctions)
     traced = list(getattr(discovery, "traced_circuits", []))
@@ -1727,9 +1788,11 @@ def render_flattened_electrical_proofs(
         else:
             span_x, span_y = 20.0, 20.0
 
-        # Zone labels with lightweight collision nudging so adjacent wing badges stay 100% readable
+        # Zone labels with lightweight collision nudging (show primary multi-DB zones cleanly)
         placed_z: list[tuple[float, float]] = []
         for z in getattr(discovery, "proposed_db_zones", []):
+            if not (z.proposed_normal_db or z.proposed_emergency_db or z.anchor_count >= 2):
+                continue
             zx, zy = z.centroid_mm[0] * unit_scale_to_m, z.centroid_mm[1] * unit_scale_to_m
             for px_z, py_z in placed_z:
                 if abs(zx - px_z) < span_x * 0.45 and abs(zy - py_z) < span_y * 0.10:

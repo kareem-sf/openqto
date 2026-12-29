@@ -115,12 +115,25 @@ def _localize_electrical_system(raw_sys: str, *, is_rtl: bool) -> str:
         return ""
     if not is_rtl:
         return s
-    return {
+    base_map = {
         "Normal": "عادي",
         "Emergency": "طوارئ",
         "CBS": "بطارية مركزية (CBS)",
         "Uncategorized": "غير مصنف",
-    }.get(s, s)
+    }
+    if s in base_map:
+        return base_map[s]
+    # Localize compound mixing strings like "Normal (SOLID) on Emergency", "Emergency (DASHED) on Normal", "CBS on Emergency"
+    out = s
+    out = re.sub(r"\(\s*SOLID\s*\)", "(متصل)", out, flags=re.IGNORECASE)
+    out = re.sub(r"\(\s*DASHED\s*\)", "(متقطع)", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bUncategorized\b", "غير مصنف", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bEmergency\b", "طوارئ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bNormal\b", "عادي", out, flags=re.IGNORECASE)
+    out = re.sub(r"\bCBS\b", "بطارية مركزية (CBS)", out)
+    out = re.sub(r"\s+on\s+", " على ", out, flags=re.IGNORECASE)
+    out = re.sub(r"\s+vs\.?\s+", " مقابل ", out, flags=re.IGNORECASE)
+    return out
 
 
 def _localize_electrical_category(raw_cat: str, *, is_rtl: bool) -> str:

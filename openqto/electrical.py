@@ -1051,16 +1051,13 @@ def attach_reference_inspections(
             ref_tpls = extract_legend_symbol_templates(
                 legend_schedules=ref_insp.intelligence.schedules,
                 legend_texts=ref_texts,
+                ref_view_titles=[v.title for v in ref_insp.views if getattr(v, "title", None)],
             )
             if ref_tpls:
                 merged_tpls = dict(epd.get("legend_templates") or {})
                 merged_tpls.update(ref_tpls)
                 epd["legend_templates"] = merged_tpls
-                epd["discovery_mode"] = "LEGEND_ANCHORED"
-                l_refs = list(epd.get("legend_ref_ids") or [])
-                if ref_id not in l_refs:
-                    l_refs.append(ref_id)
-                epd["legend_ref_ids"] = l_refs
+                matched_clusters = 0
                 for cl in epd.get("symbol_clusters") or []:
                     if not isinstance(cl, dict):
                         continue
@@ -1075,6 +1072,19 @@ def attach_reference_inspections(
                         cl["self_contained_emergency"] = bool(tpl.get("self_contained_emergency", False))
                         if tpl.get("is_switch"):
                             cl["is_switch"] = True
+                    if not cl.get("is_panel") and bool(cl.get("legend_description")):
+                        matched_clusters += 1
+                if matched_clusters >= 1:
+                    epd["discovery_mode"] = "LEGEND_ANCHORED"
+                    for cl in epd.get("symbol_clusters") or []:
+                        if isinstance(cl, dict):
+                            cl["discovery_mode"] = "LEGEND_ANCHORED"
+                    l_refs = list(epd.get("legend_ref_ids") or [])
+                    if ref_id not in l_refs:
+                        l_refs.append(ref_id)
+                    epd["legend_ref_ids"] = l_refs
+                else:
+                    epd["discovery_mode"] = "VISUAL_GALLERY"
 
     return primary
 

@@ -432,9 +432,27 @@ def _infer_system_from_panel_and_style(panel_id: str, wire_style: str) -> str:
 
 
 def _db_family_key(panel_id: str) -> str:
-    """Extracts numeric zone suffix from paired panel names ('DB-G-1L' / 'EDB-G-01' -> '1')."""
-    nums = re.findall(r"\d+", (panel_id or "").upper())
-    return str(int(nums[-1])) if nums else ""
+    """Normalizes system prefixes (E/EM/N/L before DB, CBS -> DB) for cross-system zone pairing
+    while preserving wing/floor tokens so distinct Normal DBs like DB-N-01 vs DB-S-01 never collide.
+    """
+    up = re.sub(r"\s+", "", (panel_id or "").upper())
+    if not up:
+        return ""
+    up = re.sub(r"^(?:EM|E|N|L)DB(?=[-_0-9]|$)", "DB", up)
+    up = re.sub(r"^CBS(?=[-_0-9]|$)", "DB", up)
+    parts = [p for p in re.split(r"[-_]+", up) if p]
+    norm_parts: list[str] = []
+    for idx, part in enumerate(parts):
+        m_num = re.fullmatch(r"0*(\d+)([A-Z]?)", part)
+        if m_num and idx == len(parts) - 1:
+            num_s = str(int(m_num.group(1)))
+            suf = m_num.group(2)
+            norm_parts.append(num_s if suf in ("", "L") else f"{num_s}{suf}")
+        elif m_num and not m_num.group(2):
+            norm_parts.append(str(int(m_num.group(1))))
+        else:
+            norm_parts.append(part)
+    return "-".join(norm_parts)
 
 
 def has_flattened_electrical_cues(
@@ -1287,24 +1305,61 @@ def _descriptor_distance(a: SymbolDescriptor, b: SymbolDescriptor) -> float:
     return 1.3 * d_maj + 1.1 * d_min + 0.9 * d_asp + d_rad + d_fill + d_cross + d_loop
 
 
+_LEGEND_ALLOWED_SCHED_TYPES = frozenset({"", "GENERIC", "MEP", "ELECTRICAL", "LEGEND", "SYMBOL_LEGEND", "LIGHTING_LEGEND"})
+_NON_LEGEND_SCHED_RE = re.compile(
+    r"(?:\b(?:DISTRIBUTION\s+BOARD|LOAD\s+SCHEDULE|PANEL\s+SCHEDULE|PANELBOARD|SWITCHBOARD|"
+    r"BREAKER|MCB|MCCB|RCBO|CIRCUIT\s+NO|CKT\s*NO|FEEDER|DOOR\s+SCHEDULE|WINDOW\s+SCHEDULE|"
+    r"FINISH(?:ES)?\s+SCHEDULE|REBAR\s+SCHEDULE|BAR\s+BENDING|COLUMN\s+SCHEDULE|BEAM\s+SCHEDULE|"
+    r"FOOTING\s+SCHEDULE|ROOM\s+SCHEDULE|REVISION|DRAWING\s+LIST|SHEET\s+INDEX|"
+    r"BUILDING\s+SECTION|CROSS\s+SECTION|ELEVATION)\b|"
+    r"لوحة\s+توزيع|جدول\s+الأحمال|جدول\s+الأبواب|جدول\s+الشبابيك|جدول\s+التشطيبات|قائمة\s+اللوحات|قطاع)",
+    re.IGNORECASE,
+)
+_EXPLICIT_LEGEND_CUE_RE = re.compile(
+    r"(?:\b(?:LEGEND|SYMBOLS?|LUMINAIRE\s+(?:SCHEDULE|LEGEND|TYPES?|LIST)|"
+    r"FIXTURE\s+(?:SCHEDULE|LEGEND|TYPES?|LIST)|LIGHTING\s+(?:LEGEND|FIXTURE|SYMBOL|SCHEDULE)|"
+    r"ELECTRICAL\s+(?:LEGEND|SYMBOLS?))\b|"
+    r"دليل\s*الرموز|رموز\s*(?:الإنارة|الكهرباء)|جدول\s*(?:الكشافات|الإنارة|الرموز))",
+    re.IGNORECASE,
+)
+_ELEVATION_OR_FLOOR_DESC_RE = re.compile(
+    r"(?:[+-]\s*\d+(?:\.\d+)?\s*(?:m|mm|cm)\b|"
+    r"\b(?:ground|first|second|third|fourth|fifth|roof|basement|mezzanine|typical|upper|lower)?\s*floor\s+level\b|"
+    r"\b(?:ffl|ssl|tos|toc|f\.f\.l|s\.s\.l|el\.|elev\.?|elevation|datum|soffit|slab\s+level|parapet|section\s+[a-z0-9])\b|"
+    r"منسوب|سطح|الدور\s+(?:الأرضي|الأول|الثاني|الثالث|المتكرر))",
+    re.IGNORECASE,
+)
+_CIRCUIT_WAY_ONLY_RE = re.compile(r"^\d+[RYB]?$", re.IGNORECASE)
+_DB_HEADER_COL_RE = re.compile(r"\b(?:BREAKER|MCB|MCCB|RCBO|PHASE|AMPS|KVA|KW|CKT|CIRCUIT)\b", re.IGNORECASE)
+
+
 def extract_legend_symbol_templates(
     legend_schedules: Sequence[Any] | None = None,
     legend_texts: Sequence[Any] | None = None,
+    ref_view_titles: Sequence[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Extracts symbol type-code templates (code -> description, system, self-contained) from --ref Legend sources."""
+    """Extracts verified symbol type-code templates from explicit --ref Legend sheets/tables only."""
     templates: dict[str, dict[str, Any]] = {}
     for sched in legend_schedules or []:
         if isinstance(sched, dict):
+            s_type = str(sched.get("schedule_type") or "").strip().upper()
+            s_ckts = sched.get("electrical_circuits") or []
             s_title = str(sched.get("title") or "")
             s_headers = [str(h) for h in (sched.get("headers") or [])]
             s_rows = sched.get("rows") or []
         else:
+            s_type = str(getattr(sched, "schedule_type", "") or "").strip().upper()
+            s_ckts = getattr(sched, "electrical_circuits", None) or []
             s_title = str(getattr(sched, "title", "") or "")
             s_headers = [str(h) for h in (getattr(sched, "headers", None) or [])]
             s_rows = getattr(sched, "rows", None) or []
-        title_u = s_title.upper()
-        headers_u = " ".join(s_headers).upper()
-        if not any(k in title_u or k in headers_u for k in ("LEGEND", "SYMBOL", "LUMINAIRE", "FIXTURE", "LIGHTING", "الرموز", "الكشاف")):
+        if s_type not in _LEGEND_ALLOWED_SCHED_TYPES or s_ckts:
+            continue
+        headers_u = " ".join(s_headers)
+        meta_txt = f"{s_title} {headers_u}".strip()
+        if _NON_LEGEND_SCHED_RE.search(meta_txt) or _DB_HEADER_COL_RE.search(headers_u):
+            continue
+        if not _EXPLICIT_LEGEND_CUE_RE.search(meta_txt):
             continue
         code_col = next((h for h in s_headers if any(k in h.upper() for k in ("CODE", "TYPE", "MARK", "TAG", "SYMBOL", "الرمز", "النوع"))), "")
         desc_col = next((h for h in s_headers if any(k in h.upper() for k in ("DESC", "DETAIL", "NAME", "SPEC", "البيان", "الوصف"))), "")
@@ -1319,10 +1374,16 @@ def extract_legend_symbol_templates(
             raw_desc = str(row.get(desc_col, "") or "").strip()
             if not raw_code:
                 continue
-            m_c = FIXTURE_TYPE_CODE_RE.match(raw_code)
-            key = raw_code if m_c else raw_code.split()[0]
-            if not key or len(key) > 12:
+            tok = raw_code.split()[0]
+            if not tok or len(tok) > 12:
                 continue
+            if ROOM_CODE_RE.match(tok) or _CIRCUIT_WAY_ONLY_RE.match(tok):
+                continue
+            if not (FIXTURE_TYPE_CODE_RE.match(tok) or tok in _SWITCH_TYPE_CODES):
+                continue
+            if raw_desc and _ELEVATION_OR_FLOOR_DESC_RE.search(raw_desc):
+                continue
+            key = tok
             is_sc = bool(_SELF_CONTAINED_RE.search(raw_desc))
             sys_hint = (
                 "CBS"
@@ -1337,34 +1398,60 @@ def extract_legend_symbol_templates(
                 "is_switch": key in _SWITCH_TYPE_CODES or any(w in raw_desc.lower() for w in ("switch", "push button", "dimmer", "sensor", "مفتاح")),
             }
 
-    # Also support plain text Legend lines ("L01 : 600x600 LED Panel", "D01 - Recessed Downlight 18W")
-    for t in legend_texts or []:
-        if isinstance(t, dict):
-            if not t.get("is_readable", True):
-                continue
-            txt = str(t.get("text") or "").strip()
-        else:
-            if not getattr(t, "is_readable", True):
-                continue
-            txt = str(getattr(t, "text", "") or "").strip()
-        m_ln = re.match(r"^([A-Z]{1,3}\d{1,2}[A-Z]?|PB)\s*[:=\-]\s*(.{4,100})$", txt, re.IGNORECASE)
-        if m_ln:
-            key = m_ln.group(1).upper()
-            desc = m_ln.group(2).strip()
-            if key not in templates and FIXTURE_TYPE_CODE_RE.match(key):
-                is_sc = bool(_SELF_CONTAINED_RE.search(desc))
-                sys_hint = (
-                    "CBS"
-                    if _CBS_DB_RE.search(desc)
-                    else ("Normal" if is_sc else ("Emergency" if _EMERGENCY_DB_RE.search(desc) else ""))
-                )
-                templates[key] = {
-                    "type_code": key,
-                    "description": desc,
-                    "electrical_system_hint": sys_hint,
-                    "self_contained_emergency": is_sc,
-                    "is_switch": key in _SWITCH_TYPE_CODES or "switch" in desc.lower(),
-                }
+    # Support plain-text Legend lines ONLY on sheets carrying explicit Legend cues (never Sections/DB schedules)
+    has_sheet_legend_cue = bool(templates)
+    if not has_sheet_legend_cue and ref_view_titles:
+        for vt in ref_view_titles:
+            vt_s = str(vt or "").strip()
+            if vt_s and _EXPLICIT_LEGEND_CUE_RE.search(vt_s) and not _NON_LEGEND_SCHED_RE.search(vt_s):
+                has_sheet_legend_cue = True
+                break
+    if not has_sheet_legend_cue and legend_texts:
+        for t in legend_texts:
+            if isinstance(t, dict):
+                if not t.get("is_readable", True):
+                    continue
+                txt = str(t.get("text") or "").strip()
+            else:
+                if not getattr(t, "is_readable", True):
+                    continue
+                txt = str(getattr(t, "text", "") or "").strip()
+            if txt and _EXPLICIT_LEGEND_CUE_RE.search(txt) and not _NON_LEGEND_SCHED_RE.search(txt):
+                has_sheet_legend_cue = True
+                break
+
+    if has_sheet_legend_cue:
+        for t in legend_texts or []:
+            if isinstance(t, dict):
+                if not t.get("is_readable", True):
+                    continue
+                txt = str(t.get("text") or "").strip()
+            else:
+                if not getattr(t, "is_readable", True):
+                    continue
+                txt = str(getattr(t, "text", "") or "").strip()
+            m_ln = re.match(r"^([A-Z]{1,3}\d{1,2}[A-Z]?|PB\d?|S[1-3]?|SW|DIM|OS|MS)\s*[:=\-]\s*(.{4,100})$", txt, re.IGNORECASE)
+            if m_ln:
+                key = m_ln.group(1).upper()
+                desc = m_ln.group(2).strip()
+                if ROOM_CODE_RE.match(key) or _CIRCUIT_WAY_ONLY_RE.match(key):
+                    continue
+                if _ELEVATION_OR_FLOOR_DESC_RE.search(desc):
+                    continue
+                if key not in templates and (FIXTURE_TYPE_CODE_RE.match(key) or key in _SWITCH_TYPE_CODES):
+                    is_sc = bool(_SELF_CONTAINED_RE.search(desc))
+                    sys_hint = (
+                        "CBS"
+                        if _CBS_DB_RE.search(desc)
+                        else ("Normal" if is_sc else ("Emergency" if _EMERGENCY_DB_RE.search(desc) else ""))
+                    )
+                    templates[key] = {
+                        "type_code": key,
+                        "description": desc,
+                        "electrical_system_hint": sys_hint,
+                        "self_contained_emergency": is_sc,
+                        "is_switch": key in _SWITCH_TYPE_CODES or "switch" in desc.lower(),
+                    }
     return templates
 
 
@@ -1698,6 +1785,11 @@ def discover_flattened_symbols(
             )
         )
 
+    matched_legend_clusters = sum(1 for c in clusters if not c.is_panel and bool(c.legend_description))
+    eff_mode = "LEGEND_ANCHORED" if matched_legend_clusters >= 1 else "VISUAL_GALLERY"
+    for c in clusters:
+        c.discovery_mode = eff_mode
+
     return clusters, instances, consumed_sym_handles
 
 
@@ -1744,21 +1836,6 @@ def detect_db_zones(
 
     # Extract DB anchor seeds from plan texts: DB callouts AND explicit <way>/<DB> tags
     seeds: list[tuple[float, float, str, str]] = []
-    paired_families: dict[str, dict[str, str]] = defaultdict(dict)  # family_key -> {"Normal": ..., "Emergency": ..., "CBS": ...}
-
-    for pid in sched_normal_dbs:
-        fk = _db_family_key(pid)
-        if fk:
-            paired_families[fk]["Normal"] = pid
-    for pid in sched_emerg_dbs:
-        fk = _db_family_key(pid)
-        if fk:
-            paired_families[fk]["Emergency"] = pid
-    for pid in sched_cbs_dbs:
-        fk = _db_family_key(pid)
-        if fk:
-            paired_families[fk]["CBS"] = pid
-
     for t in texts:
         if not t.is_readable:
             continue
@@ -1769,9 +1846,6 @@ def detect_db_zones(
         if is_exp and pid_e:
             sys_k = "CBS" if _CBS_DB_RE.search(pid_e) else ("Emergency" if _EMERGENCY_DB_RE.search(pid_e) else "Normal")
             seeds.append((float(t.x), float(t.y), pid_e, sys_k))
-            fk = _db_family_key(pid_e)
-            if fk and sys_k not in paired_families[fk]:
-                paired_families[fk][sys_k] = pid_e
             continue
         found_dbs = DB_PANEL_CALLOUT_RE.findall(txt)
         if found_dbs:
@@ -1779,15 +1853,39 @@ def detect_db_zones(
                 du = d_tok.upper()
                 sys_k = "CBS" if _CBS_DB_RE.search(du) else ("Emergency" if _EMERGENCY_DB_RE.search(du) else "Normal")
                 seeds.append((float(t.x), float(t.y), du, sys_k))
-                fk = _db_family_key(du)
-                if fk and sys_k not in paired_families[fk]:
-                    paired_families[fk][sys_k] = du
 
-    # Group seeds by family key (or exact panel name if no numeric suffix) to build clean zone proposals
+    # Never merge two distinct panels of the SAME system (e.g. distinct Normal panels) into one zone!
+    panels_by_fam_sys: dict[tuple[str, str], set[str]] = defaultdict(set)
+    for pid in sched_normal_dbs:
+        panels_by_fam_sys[(_db_family_key(pid) or pid, "Normal")].add(pid)
+    for pid in sched_emerg_dbs:
+        panels_by_fam_sys[(_db_family_key(pid) or pid, "Emergency")].add(pid)
+    for pid in sched_cbs_dbs:
+        panels_by_fam_sys[(_db_family_key(pid) or pid, "CBS")].add(pid)
+    for _sx, _sy, pid, sk in seeds:
+        panels_by_fam_sys[(_db_family_key(pid) or pid, sk)].add(pid)
+    colliding_fams = {fk for (fk, _sk), pset in panels_by_fam_sys.items() if len(pset) > 1}
+
+    def _zone_key(pid: str) -> str:
+        fk = _db_family_key(pid) or pid
+        return pid if fk in colliding_fams else fk
+
+    paired_families: dict[str, dict[str, str]] = defaultdict(dict)
+    for pid in sorted(sched_normal_dbs):
+        paired_families[_zone_key(pid)]["Normal"] = pid
+    for pid in sorted(sched_emerg_dbs):
+        paired_families[_zone_key(pid)]["Emergency"] = pid
+    for pid in sorted(sched_cbs_dbs):
+        paired_families[_zone_key(pid)]["CBS"] = pid
+    for _sx, _sy, pid, sk in seeds:
+        zk = _zone_key(pid)
+        if sk not in paired_families[zk]:
+            paired_families[zk][sk] = pid
+
+    # Group seeds by collision-free zone key to build clean zone proposals
     by_fam: dict[str, list[tuple[float, float, str, str]]] = defaultdict(list)
     for sx, sy, pid, sk in seeds:
-        fk = _db_family_key(pid) or pid
-        by_fam[fk].append((sx, sy, pid, sk))
+        by_fam[_zone_key(pid)].append((sx, sy, pid, sk))
 
     zones: list[DBZoneProposal] = []
     for z_idx, fk in enumerate(sorted(by_fam.keys()), start=1):
@@ -1812,7 +1910,7 @@ def detect_db_zones(
                 anchor_count=len(pts),
                 centroid_mm=(cx, cy),
                 bbox_mm=(min(xs), min(ys), max(xs), max(ys)),
-                confidence="HIGH" if (zone_dividers or len(pts) >= 2) else "MEDIUM",
+                confidence="HIGH" if len(pts) >= 2 else "MEDIUM",
             )
         )
 
@@ -1843,6 +1941,15 @@ def resolve_short_tag_zone_binding(
     want_emerg = wire_style == "DASHED"
     confirmed = confirmed_zone_bindings or {}
 
+    # Filter eligible zones by matching electrical system so a stray CBS-only riser callout never hijacks
+    # or ambiguates Normal SOLID / Emergency DASHED multi-DB zone resolution!
+    if want_emerg and any(z.proposed_emergency_db for z in zones):
+        eligible_zones = [z for z in zones if z.proposed_emergency_db]
+    elif not want_emerg and any(z.proposed_normal_db for z in zones):
+        eligible_zones = [z for z in zones if z.proposed_normal_db]
+    else:
+        eligible_zones = list(zones)
+
     def _zone_db(z: DBZoneProposal) -> str:
         if z.zone_id in confirmed and str(confirmed[z.zone_id]).strip():
             return str(confirmed[z.zone_id]).strip().upper()
@@ -1851,9 +1958,9 @@ def resolve_short_tag_zone_binding(
         return z.proposed_normal_db or z.proposed_emergency_db or z.proposed_cbs_db
 
     # Single-zone / single-DB packet: unambiguous!
-    distinct_dbs = {db for z in zones if (db := _zone_db(z))}
+    distinct_dbs = {db for z in eligible_zones if (db := _zone_db(z))}
     if len(distinct_dbs) == 1:
-        z0 = zones[0]
+        z0 = eligible_zones[0]
         return next(iter(distinct_dbs)), z0.zone_id, "SINGLE_DB_INFERRED"
 
     p_geom = Point(pt_mm[0], pt_mm[1])
@@ -1863,18 +1970,16 @@ def resolve_short_tag_zone_binding(
         if div.distance(p_geom) <= boundary_margin_mm:
             return "", "", "AMBIGUOUS_BOUNDARY"
 
-    # Score each zone by visible (non-divider-crossing) seeds first, falling back to centroid distance
-    fam_to_zone: dict[str, DBZoneProposal] = {}
-    for z in zones:
+    # Score each eligible zone by visible (non-divider-crossing) seeds matched by exact panel ID
+    pid_to_zone: dict[str, DBZoneProposal] = {}
+    for z in eligible_zones:
         for db in (z.proposed_normal_db, z.proposed_emergency_db, z.proposed_cbs_db):
             if db:
-                fk = _db_family_key(db) or db
-                fam_to_zone[fk] = z
+                pid_to_zone[db.upper()] = z
 
     visible_dists: dict[str, list[float]] = defaultdict(list)
     for sx, sy, pid, _sk in seeds:
-        fk = _db_family_key(pid) or pid
-        z_match = fam_to_zone.get(fk)
+        z_match = pid_to_zone.get(pid.upper())
         if z_match is None:
             continue
         ray = LineString([pt_mm, (sx, sy)])
@@ -1884,7 +1989,7 @@ def resolve_short_tag_zone_binding(
 
     ranked: list[tuple[float, DBZoneProposal]] = []
     if visible_dists:
-        for z in zones:
+        for z in eligible_zones:
             dlist = visible_dists.get(z.zone_id)
             if dlist:
                 # Use median of 3 nearest visible seeds for robustness against outliers
@@ -1892,7 +1997,7 @@ def resolve_short_tag_zone_binding(
                 top_k = dlist[:3]
                 ranked.append((sum(top_k) / len(top_k), z))
     else:
-        for z in zones:
+        for z in eligible_zones:
             ranked.append((math.hypot(z.centroid_mm[0] - pt_mm[0], z.centroid_mm[1] - pt_mm[1]), z))
 
     if not ranked:
@@ -1953,6 +2058,16 @@ def trace_drawn_circuit_graph(
         if slen < 0.35:
             continue
         pts = [(float(x), float(y)) for x, y in it.geom.coords]
+        # Reject giant sparse architectural outer-border / building-envelope / matchline polylines
+        # (>= 180 mm paper length with >= 150 mm straight span and a >= 65 mm unbroken straight leg)
+        if not is_pdf_d and slen >= 180.0 and len(pts) >= 2:
+            straight_span = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+            max_seg = max(
+                math.hypot(pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
+                for k in range(len(pts) - 1)
+            )
+            if straight_span >= 150.0 and max_seg >= 65.0:
+                continue
         solid_seq += 1
         all_edges.append(
             LogicalWireEdge(
@@ -2069,6 +2184,7 @@ def trace_drawn_circuit_graph(
     # 3B. Connect same-style wire endpoints meeting in open space; track degree >= 3 non-fixture junctions!
     junction_nodes: list[tuple[tuple[float, float], list[int]]] = []
     visited_ep: set[tuple[int, int]] = set()
+    x_crossing_eps: set[tuple[int, int]] = set()
 
     def _edge_end_tangent(ei: int, end_k: int) -> tuple[float, float]:
         pts = all_edges[ei].points_mm
@@ -2111,6 +2227,8 @@ def trace_drawn_circuit_graph(
                     if dot1 <= cos_158 and dot2 <= cos_158:
                         _uunion(cluster[0][0], cluster[p_b][0])
                         _uunion(cluster[rem[0]][0], cluster[rem[1]][0])
+                        for c_item in cluster:
+                            x_crossing_eps.add((c_item[0], c_item[1]))
                         paired_x = True
                         break
                 if paired_x:
@@ -2158,7 +2276,7 @@ def trace_drawn_circuit_graph(
     tj_tol_sq = 0.70 * 0.70
     for ei, edge in enumerate(all_edges):
         for end_k, pt in ((0, edge.start_mm), (1, edge.end_mm)):
-            if (ei, end_k) in edge_ep_at_sym:
+            if (ei, end_k) in edge_ep_at_sym or (ei, end_k) in x_crossing_eps:
                 continue
             px, py = pt
             gx, gy = int(px // wire_cell), int(py // wire_cell)
@@ -2167,6 +2285,11 @@ def trace_drawn_circuit_graph(
                     continue
                 bx0, by0, bx1, by1 = edge_bbs[ej]
                 if px < bx0 - 0.85 or px > bx1 + 0.85 or py < by0 - 0.85 or py > by1 + 0.85:
+                    continue
+                # Strictly require interior T-junction (endpoint-to-endpoint meetings & X-crossings are resolved in Step 3B)
+                ej_s = all_edges[ej].start_mm
+                ej_e = all_edges[ej].end_mm
+                if math.hypot(px - ej_s[0], py - ej_s[1]) <= ep_tol or math.hypot(px - ej_e[0], py - ej_e[1]) <= ep_tol:
                     continue
                 if _pt_to_polyline_dist_sq(px, py, all_edges[ej].points_mm) <= tj_tol_sq:
                     _uunion(ei, ej)
@@ -2182,22 +2305,32 @@ def trace_drawn_circuit_graph(
         if je:
             juncs_by_root[_ufind(je[0])].append(jpos)
 
-    # Also bridge short dark-emergency homerun arrow stubs (<= 6.5 mm SOLID 1-dash leg attached to a dark arrowhead
-    # and touching a fixture that has a DASHED emergency circuit!) directly onto that DASHED subgraph.
+    # Also bridge isolated 1-edge short dark-emergency homerun arrow stubs (<= 8.0 mm SOLID single-dash leg
+    # attached to a dark arrowhead and touching a fixture that has a DASHED emergency circuit) onto that DASHED
+    # subgraph. Guard strictly so monochrome BLACK Normal circuits touching a shared fixture NEVER merge with DASHED!
     for ai, arr in enumerate(homerun_arrowheads):
         if not arr.is_dark_emergency_fill:
             continue
-        # Find short SOLID edges touching this dark emergency arrowhead
+        arr_pid, _arr_cno, arr_is_exp = parse_circuit_tag_text(arr.nearby_tag_text or "")
+        if arr_is_exp and arr_pid and not _EMERGENCY_DB_RE.search(arr_pid):
+            continue
+        # Find short isolated SOLID 1-edge stubs touching this dark emergency arrowhead
         arr_e = [ei for ei, aset in edge_arrows.items() if ai in aset]
         if any(all_edges[ei].wire_style == "DASHED" for ei in arr_e):
             continue
         for ei in arr_e:
-            if all_edges[ei].length_mm <= 8.0:
-                for si in edge_symbols.get(ei, ()):
-                    dashed_peers = [pe for pe in sym_edges.get(si, ()) if all_edges[pe].wire_style == "DASHED"]
-                    if dashed_peers:
-                        _uunion(ei, dashed_peers[0])
-                        break
+            if all_edges[ei].wire_style != "SOLID" or all_edges[ei].length_mm > 8.0:
+                continue
+            if len(subgraphs[_ufind(ei)]) != 1:
+                continue
+            syms_on_stub = edge_symbols.get(ei, ())
+            if len(syms_on_stub) != 1:
+                continue
+            for si in syms_on_stub:
+                dashed_peers = [pe for pe in sym_edges.get(si, ()) if all_edges[pe].wire_style == "DASHED"]
+                if dashed_peers:
+                    _uunion(ei, dashed_peers[0])
+                    break
     # Rebuild subgraphs & juncs_by_root cleanly after emergency stub attachment
     subgraphs = defaultdict(list)
     for ei in range(n_edges):
@@ -2603,7 +2736,8 @@ def analyze_flattened_electrical_pdf(
 
     solid_count = sum(1 for e in all_edges if e.wire_style == "SOLID")
     dashed_count = sum(1 for e in all_edges if e.wire_style == "DASHED")
-    disc_mode = "LEGEND_ANCHORED" if legend_templates else "VISUAL_GALLERY"
+    matched_legend_clusters = sum(1 for c in clusters if not c.is_panel and bool(c.legend_description))
+    disc_mode = "LEGEND_ANCHORED" if matched_legend_clusters >= 1 else "VISUAL_GALLERY"
     stats = {
         "symbol_cluster_count": len(clusters),
         "symbol_instance_count": len(instances),

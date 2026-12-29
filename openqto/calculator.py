@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import re
 import uuid
@@ -45,15 +43,22 @@ from .models import (
     VisualProofMode,
     build_quantity_provenance_summary,
     classify_quantity_provenance,
+    compute_inspection_hash,
 )
 from .mom_rules import resolve_mom_rules
 from .pdf_scale import ANISOTROPIC_DRIFT_BLOCK_PCT, resolve_manual_calibration_anchors
 from .visualizer import (
+    SYMBOL_GALLERY_TILES_PER_PAGE,
     render_dxf_quantity_proofs,
     render_electrical_qa_proofs,
     render_flattened_electrical_proofs,
     render_ifc_quantity_proofs,
 )
+
+
+def _symbol_gallery_page_name(cluster_no: int) -> str:
+    page_idx = max(1, ((max(1, int(cluster_no)) - 1) // SYMBOL_GALLERY_TILES_PER_PAGE) + 1)
+    return "proof_symbol_gallery.png" if page_idx == 1 else f"proof_symbol_gallery_p{page_idx}.png"
 
 
 def _tag_scope_provenance(
@@ -1093,20 +1098,6 @@ def _validate_dispositions_block(
                         )
 
 
-def compute_inspection_hash(inspection_dict: dict[str, Any]) -> str:
-    """Computes a canonical SHA-256 digest of an inspection JSON payload."""
-    payload: dict[str, Any] = {
-        "inspection_id": inspection_dict.get("inspection_id"),
-        "source_sha256": inspection_dict.get("source_sha256"),
-        "layers": [layer.get("name") for layer in inspection_dict.get("layers_or_classes", [])],
-    }
-    ref_files = inspection_dict.get("reference_files") or []
-    if ref_files:
-        payload["reference_sha256s"] = [str(rf.get("sha256", "")) for rf in ref_files if isinstance(rf, dict)]
-    canonical = json.dumps(payload, sort_keys=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
 def validate_mapping_contract(
     inspection_dict: dict[str, Any],
     mapping: dict[str, Any],
@@ -1315,7 +1306,7 @@ def validate_mapping_contract(
             p2b_mode = str(p2b_disc_meta.get("discovery_mode") or "VISUAL_GALLERY")
             if bool(p2b_cfg.get("auto_emit_symbol_counts", True)) and p2b_mode != "LEGEND_ANCHORED":
                 has_gallery_ok = bool(p2b_cfg.get("gallery_confirmed", False)) or bool(p2b_cfg.get("confirmed_clusters"))
-                if not has_gallery_ok or (approval_mode != "STRICT_EITL" and not bool(p2b_cfg.get("gallery_confirmed", False))):
+                if not (has_gallery_ok and approval_mode == "STRICT_EITL"):
                     violations.append(
                         f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: flattened_pdf_electrical symbol discovery in "
                         "Legend-Less VISUAL_GALLERY mode requires either attaching a --ref Legend OR confirming the "
@@ -1776,6 +1767,7 @@ def run_calculation(
     cache_dir: Path | None = None,
     license_info: LicenseInfo | None = None,
     ref_paths: Sequence[str | Path] | None = None,
+    sheet_spec: dict[str, Any] | None = None,
 ) -> QTOResult:
     """Executes 100% deterministic QTO calculation after verifying the Hard Engine Lock Gate."""
     resolved_paths = [Path(p).resolve() for p in source_paths]
@@ -1787,14 +1779,20 @@ def run_calculation(
         actual_ref_paths=resolved_refs,
     )
 
-    adapter = create_adapter(resolved_paths, cache_dir=cache_dir)
-    unit_scale = float(mapping["unit_scale_to_m"])
-    mom_rules = resolve_mom_rules(str(mapping["mom_standard"]), mapping.get("mom_overrides"))
-    coding_system = str(mapping.get("coding_system", "NATIVE_DRAWING"))
-    approval_mode = str(mapping["approval"]["mode"]).upper()
-    proof_mode: VisualProofMode = mapping.get("visual_proof_mode", "embedded_summary")
+    eff_mapping = mapping
+    if isinstance(sheet_spec, dict):
+        merged_spec = dict(mapping.get("sheet_spec") or {}) if isinstance(mapping.get("sheet_spec"), dict) else {}
+        merged_spec.update(sheet_spec)
+        eff_mapping = {**mapping, "sheet_spec": merged_spec}
 
-    top_disps: dict[str, dict[str, Any]] = mapping.get("dispositions") or {}
+    adapter = create_adapter(resolved_paths, cache_dir=cache_dir)
+    unit_scale = float(eff_mapping["unit_scale_to_m"])
+    mom_rules = resolve_mom_rules(str(eff_mapping["mom_standard"]), eff_mapping.get("mom_overrides"))
+    coding_system = str(eff_mapping.get("coding_system", "NATIVE_DRAWING"))
+    approval_mode = str(eff_mapping["approval"]["mode"]).upper()
+    proof_mode: VisualProofMode = eff_mapping.get("visual_proof_mode", "embedded_summary")
+
+    top_disps: dict[str, dict[str, Any]] = eff_mapping.get("dispositions") or {}
     excluded_layers = sorted(k for k, v in top_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
     deferred_layers = sorted(k for k, v in top_disps.items() if isinstance(v, dict) and str(v.get("status", "")).upper() == "DEFERRED")
 
@@ -1802,7 +1800,7 @@ def run_calculation(
         return _calculate_ifc(
             adapter=adapter,
             inspection_dict=inspection_dict,
-            mapping=mapping,
+            mapping=eff_mapping,
             mom_rules=mom_rules,
             coding_system=coding_system,
             approval_mode=approval_mode,
@@ -1817,7 +1815,7 @@ def run_calculation(
     return _calculate_dxf(
         adapter=adapter,
         inspection_dict=inspection_dict,
-        mapping=mapping,
+        mapping=eff_mapping,
         unit_scale=unit_scale,
         mom_rules=mom_rules,
         coding_system=coding_system,
@@ -3849,7 +3847,7 @@ def _calculate_dxf(
                 or (location_default if location_default != "Main Level" else ("المستوى الرئيسي" if is_rtl_p2b else "Main Level"))
             )
             p2b_dec_src = (
-                "Legend-Anchored Flattened PDF Discovery"
+                ("اكتشاف رموز موثّق بدليل الرموز" if is_rtl_p2b else "Legend-Anchored Flattened PDF Discovery")
                 if phase2b_disc.discovery_mode == "LEGEND_ANCHORED"
                 else ("مؤكد عبر معرض الرموز (EITL)" if is_rtl_p2b else "Confirmed Visual Symbol Gallery (EITL)")
             )
@@ -3878,8 +3876,16 @@ def _calculate_dxf(
                     g_title = str(
                         cl_override.get("title")
                         or (
-                            f"كشاف {cl.type_code}" + (f" - {cl.legend_description}" if cl.legend_description else "")
-                            if (is_rtl_p2b and cl.type_code and not cl.is_switch)
+                            (
+                                f"مفتاح / تحكم {cl.type_code or cl.cluster_id}"
+                                if cl.is_switch
+                                else (
+                                    f"كشاف {cl.type_code}" + (f" - {cl.legend_description}" if cl.legend_description else "")
+                                    if cl.type_code
+                                    else f"كشاف غير مسمّى ({cl.cluster_id})"
+                                )
+                            )
+                            if is_rtl_p2b
                             else cl.label
                         )
                     )
@@ -3888,6 +3894,7 @@ def _calculate_dxf(
                         g_sys = "Normal"
                     g_key = f"{group_prefix}_P2B_SYM_{cl.cluster_id}".strip("_")
                     c_rows: list[QTOEntityRow] = []
+                    gal_page_rel = _symbol_gallery_page_name(cl.cluster_no)
                     for inst in cl_insts:
                         ib = list(inst.bbox_mm)
                         ig = box(ib[0], ib[1], ib[2], ib[3]) if (ib[2] > ib[0] and ib[3] > ib[1]) else Point(inst.centroid_mm[0], inst.centroid_mm[1])
@@ -3918,9 +3925,9 @@ def _calculate_dxf(
                                 ),
                                 decision_source=p2b_dec_src,
                                 bbox_m=[round(v * scope_unit_scale, 4) for v in ib],
-                                proof_image_rel="proof_symbol_gallery.png",
+                                proof_image_rel=gal_page_rel,
                                 notes=f"Cluster {cl.cluster_id} ({inst.bound_circuit_id or 'Unbound'})",
-                                metadata={"phase2b_cluster_id": cl.cluster_id},
+                                metadata={"phase2b_cluster_id": cl.cluster_id, "phase2b_cluster_no": cl.cluster_no},
                             )
                         )
                         row_seq += 1
@@ -3946,6 +3953,7 @@ def _calculate_dxf(
                             "phase2b_auto_group": True,
                             "phase2b_kind": "symbol_cluster",
                             "phase2b_cluster_id": cl.cluster_id,
+                            "phase2b_cluster_no": cl.cluster_no,
                             "electrical_system": g_sys,
                             "electrical_category": "Fixtures / Devices",
                             "self_contained_emergency": bool(cl_override.get("self_contained_emergency", cl.self_contained_emergency)),
@@ -3983,11 +3991,13 @@ def _calculate_dxf(
                         continue
                     npid = re.sub(r"\s+", "", tc.panel_id or "").upper()
                     ncno = re.sub(r"\s+", "", tc.circuit_no or "").upper()
+                    is_confirmed_db_binding = tc.binding_status in ("EXPLICIT_DB", "ZONE_CONFIRMED", "SINGLE_DB_INFERRED")
                     matched_db: dict[str, Any] | None = None
-                    if npid and ncno and (npid, ncno) in db_ckt_by_pair:
-                        matched_db = db_ckt_by_pair[(npid, ncno)]
-                    elif not npid and ncno and len(db_ckt_by_cno.get(ncno, [])) == 1:
-                        matched_db = db_ckt_by_cno[ncno][0]
+                    if is_confirmed_db_binding:
+                        if npid and ncno and (npid, ncno) in db_ckt_by_pair:
+                            matched_db = db_ckt_by_pair[(npid, ncno)]
+                        elif not npid and ncno and len(db_ckt_by_cno.get(ncno, [])) == 1:
+                            matched_db = db_ckt_by_cno[ncno][0]
 
                     sys_lbl = str(
                         (matched_db or {}).get("electrical_system")
@@ -4155,7 +4165,11 @@ def _calculate_dxf(
                             deduction_qty=0.0,
                             net_qty=w_total,
                             unit="m",
-                            dimension_source=f"DB Schedule {db_sid} ({db_spec or f'{db_cores}x1C'})",
+                            dimension_source=(
+                                f"جدول الأحمال {db_sid} ({db_spec or f'{db_cores}x1C'})"
+                                if is_rtl_p2b
+                                else f"DB Schedule {db_sid} ({db_spec or f'{db_cores}x1C'})"
+                            ),
                             decision_source=p2b_dec_src,
                             bbox_m=run_row.bbox_m,
                             proof_image_rel="proof_traced_circuits_overview.png",
@@ -4250,7 +4264,11 @@ def _calculate_dxf(
                             deduction_qty=0.0,
                             net_qty=cpc_total,
                             unit="m",
-                            dimension_source=f"DB Schedule {db_sid} (CPC {db_cpc_spec or f'{db_cpc_cores}x'})",
+                            dimension_source=(
+                                f"جدول الأحمال {db_sid} (تأريض {db_cpc_spec or f'{db_cpc_cores}x'})"
+                                if is_rtl_p2b
+                                else f"DB Schedule {db_sid} (CPC {db_cpc_spec or f'{db_cpc_cores}x'})"
+                            ),
                             decision_source=p2b_dec_src,
                             bbox_m=run_row.bbox_m,
                             proof_image_rel="proof_traced_circuits_overview.png",
@@ -4334,17 +4352,23 @@ def _calculate_dxf(
                 )
                 gal_png = p2b_imgs.get("symbol_gallery")
                 ov_png = p2b_imgs.get("traced_circuits_overview")
+                gal_by_name: dict[str, str] = {}
+                for k_img, p_img in p2b_imgs.items():
+                    if k_img == "symbol_gallery" or k_img.startswith("symbol_gallery_p"):
+                        phase2b_proof_paths.append(p_img)
+                        gal_by_name[Path(p_img).name] = p_img
                 if gal_png:
-                    phase2b_proof_paths.append(gal_png)
                     for sg in phase2b_sym_groups:
-                        sg.proof_images = [gal_png]
+                        cno_sg = int((sg.metadata or {}).get("phase2b_cluster_no", 1) or 1)
+                        pg_name = _symbol_gallery_page_name(cno_sg)
+                        sg.proof_images = [gal_by_name.get(pg_name, gal_png)]
                 if ov_png:
                     phase2b_proof_paths.append(ov_png)
                     for cg in phase2b_ckt_groups:
                         cg.proof_images = [ov_png]
                 for r in ledger_rows:
-                    if r.proof_image_rel == "proof_symbol_gallery.png" and not gal_png:
-                        r.proof_image_rel = Path(ov_png).name if ov_png else ""
+                    if r.proof_image_rel.startswith("proof_symbol_gallery") and r.proof_image_rel not in gal_by_name:
+                        r.proof_image_rel = Path(gal_png).name if gal_png else (Path(ov_png).name if ov_png else "")
                     elif r.proof_image_rel == "proof_traced_circuits_overview.png" and not ov_png:
                         r.proof_image_rel = Path(gal_png).name if gal_png else ""
 
