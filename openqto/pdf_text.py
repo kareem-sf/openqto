@@ -313,8 +313,14 @@ def extract_pdf_page_texts(
     rotate_deg: int,
     *,
     x_offset_mm: float = 0.0,
+    raw_text_op_count: int | None = None,
 ) -> tuple[list[PDFTextSpan], list[DecodedTextEntity], dict[str, int]]:
     """Extracts positioned PDF text spans (pypdfium2 primary, pypdf pure-Python fallback) + DecodedTextEntities."""
+    # Outlined-text / pure-vector CAD pages with 0 PDF text operators (Tj/TJ/'/") have no embedded PDF text;
+    # skipping the pypdf ContentStream AST fallback avoids 3-5s + >500 MB RSS overhead on 1.5M-op CAD sheets.
+    if raw_text_op_count == 0:
+        return [], [], {}
+
     spans = _extract_spans_pypdfium2(pdf_path, page_index_1based, crop_box_pt, user_unit, rotate_deg)
     if not spans:
         spans = _extract_spans_pypdf_fallback(reader, page_index_1based, crop_box_pt, user_unit, rotate_deg)
@@ -615,14 +621,22 @@ def reconstruct_pdf_schedules(
             if ra != rb:
                 parent_r[rb] = ra
 
-        for a_i in range(n_rem):
+        # Sweep sorted by cy_mm so dy monotonically increases and stops at max_dy_cap (exact equivalence, O(N log N + kN))
+        order_y = sorted(range(n_rem), key=lambda idx: rem_spans[idx].cy_mm)
+        max_h_global = max((max(sp.height_mm, 2.0) for sp in rem_spans), default=2.0)
+        max_dy_cap = max(14.0, max_h_global * 4.5)
+        for pos_a in range(n_rem):
+            a_i = order_y[pos_a]
             sa = rem_spans[a_i]
             ha = max(sa.height_mm, 2.0)
-            for b_i in range(a_i + 1, n_rem):
+            for pos_b in range(pos_a + 1, n_rem):
+                b_i = order_y[pos_b]
                 sb = rem_spans[b_i]
+                dy = sb.cy_mm - sa.cy_mm
+                if dy > max_dy_cap:
+                    break
                 hb = max(sb.height_mm, 2.0)
-                hm = max(ha, hb)
-                dy = abs(sa.cy_mm - sb.cy_mm)
+                hm = ha if ha >= hb else hb
                 h_gap = max(0.0, sb.x0_mm - sa.x1_mm, sa.x0_mm - sb.x1_mm)
                 if (dy <= max(2.2, hm * 0.85) and h_gap <= max(90.0, hm * 24.0)) or (
                     dy <= max(14.0, hm * 4.5) and (h_gap <= max(10.0, hm * 3.0) or abs(sa.x0_mm - sb.x0_mm) <= max(10.0, hm * 3.0))

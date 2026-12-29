@@ -12,11 +12,58 @@ from ezdxf import path as ezpath
 from ezdxf.entities import DXFEntity, Insert
 from ezdxf.math import Matrix44
 
-from ._geom_compat import BaseGeometry, LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree
+from ._geom_compat import HAS_SHAPELY, BaseGeometry, LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree
 from .arabic_text import decode_cad_text, safe_cad_identifier
 
+if HAS_SHAPELY:
+    try:
+        from shapely import get_coordinates as _shp_get_coordinates  # type: ignore[import-not-found]
+        from shapely import get_num_points as _shp_get_num_points  # type: ignore[import-not-found]
+    except Exception:
+        _shp_get_coordinates = None
+        _shp_get_num_points = None
+else:
+    _shp_get_coordinates = None
+    _shp_get_num_points = None
 
-@dataclass
+
+def _fast_linestring_endpoints(segments: list[LineString]) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Extracts (start, end) 2D coordinates for a list of LineStrings in one C pass when Shapely 2 is active."""
+    if not segments:
+        return []
+    if _shp_get_coordinates is not None and _shp_get_num_points is not None and len(segments) >= 64:
+        try:
+            out: list[tuple[tuple[float, float], tuple[float, float]]] = []
+            chunk_sz = 4096
+            for start in range(0, len(segments), chunk_sz):
+                seg_chunk = segments[start : start + chunk_sz]
+                counts = _shp_get_num_points(seg_chunk)
+                coords = _shp_get_coordinates(seg_chunk)
+                offset = 0
+                for cnt in counts:
+                    c_int = int(cnt)
+                    if c_int >= 2:
+                        p1 = (float(coords[offset, 0]), float(coords[offset, 1]))
+                        p2 = (float(coords[offset + c_int - 1, 0]), float(coords[offset + c_int - 1, 1]))
+                    else:
+                        p1 = p2 = (0.0, 0.0)
+                    out.append((p1, p2))
+                    offset += c_int
+                del coords, counts
+            return out
+        except Exception:
+            pass
+    out_fb: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for ls in segments:
+        c = list(ls.coords)
+        if len(c) >= 2:
+            out_fb.append(((float(c[0][0]), float(c[0][1])), (float(c[-1][0]), float(c[-1][1]))))
+        else:
+            out_fb.append(((0.0, 0.0), (0.0, 0.0)))
+    return out_fb
+
+
+@dataclass(slots=True)
 class ExtractedGeomItem:
     handle: str
     root_handle: str
@@ -702,10 +749,9 @@ def compute_paired_wall_centerlines(
     angle_tol = 2e-3
     by_angle: dict[int, list[tuple[float, float, float, float, float, int]]] = defaultdict(list)
     seg_lengths: list[float] = []
+    endpoints = _fast_linestring_endpoints(segments)
 
-    for idx, ls in enumerate(segments):
-        c = list(ls.coords)
-        p1, p2 = c[0], c[-1]
+    for idx, (p1, p2) in enumerate(endpoints):
         dx, dy = p2[0] - p1[0], p2[1] - p1[1]
         slen = math.hypot(dx, dy)
         seg_lengths.append(slen)

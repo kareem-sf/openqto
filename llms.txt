@@ -1,5 +1,5 @@
-# OpenQTO (v0.0.6)
-> Prompt-first deterministic 2D AutoCAD (DWG/DXF including 2D electrical vertical drops, section risers, native ACAD_TABLE DB schedules, and wire-core expansion), PDF construction drawings (vector, flattened, hybrid, scanned blueprints, multi-page/multi-PDF packets), and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine and Universal Agent Skill for Quantity Surveyors and Engineers.
+# OpenQTO (v0.0.7)
+> Prompt-first deterministic 2D AutoCAD (DWG/DXF including 2D electrical vertical drops, section risers, native ACAD_TABLE DB schedules, and wire-core expansion), accelerated PDF construction drawings (vector, flattened, hybrid, scanned blueprints, multi-page/multi-PDF packets, electrical lighting PDF drops, Normal/Emergency/CBS SUMIFS summaries, and Plan-vs-DB visual QA), and 3D OpenBIM (IFC2x3/IFC4/IFC4.3) Quantity Take-Off (QTO) Engine and Universal Agent Skill for Quantity Surveyors and Engineers.
 
 ## 1-Line Agent Bootstrap Protocol (Start Here When an Engineer Pastes This Repo URL)
 When an engineer pastes `Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.` (or Arabic equivalent), detect your runtime and follow the matching path immediately without asking the engineer to hunt through Settings menus:
@@ -19,7 +19,7 @@ When an engineer pastes `Set up OpenQTO from https://github.com/kareem-sf/openqt
 - [Agent Skill Instructions](https://raw.githubusercontent.com/kareem-sf/openqto/main/skills/openqto/SKILL.md)
 - [Mapping & Dynamic Excel Schema Reference](https://raw.githubusercontent.com/kareem-sf/openqto/main/skills/openqto/references/mapping_and_sheetspec.md)
 - [Unified PDF Adapter (Vector OCG, Flattened Style Clusters, Hybrid, Scanned CV/OCR & Calibration Lock)](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/adapters/pdf_adapter.py)
-- [Electrical DB Schedule Parser, Conductor Classifier & Multi-File --ref Reference Inspector](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/electrical.py)
+- [Electrical DB Schedule Parser, Normal/Emergency/CBS Classifier, Plan-vs-DB QA & Multi-File --ref Inspector](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/electrical.py)
 - [Deterministic QTO Calculator & Lock Gate](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/calculator.py)
 - [DWG/DXF Converter Chain & Pre/Post Entity-Loss Audit (ODA / pycadkit / cadkit-wasm / LibreDWG)](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/converter.py)
 - [Adaptive Tufte/Few Minimal Horizontal Excel Renderer & Multi-Tab Summary](https://raw.githubusercontent.com/kareem-sf/openqto/main/openqto/excel_renderer.py)

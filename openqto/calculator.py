@@ -19,6 +19,11 @@ if TYPE_CHECKING:
     from .adapters.dxf_adapter import DXFAdapter
     from .adapters.ifc_adapter import IFCAdapter
     from .adapters.pdf_adapter import PDFAdapter
+from .electrical import (
+    classify_electrical_system,
+    normalize_electrical_system_override,
+    reconcile_plan_vs_db_schedules,
+)
 from .geometry_ops import (
     ExtractedGeomItem,
     analyze_and_deduplicate_lines,
@@ -40,7 +45,7 @@ from .models import (
 )
 from .mom_rules import resolve_mom_rules
 from .pdf_scale import ANISOTROPIC_DRIFT_BLOCK_PCT, resolve_manual_calibration_anchors
-from .visualizer import render_dxf_quantity_proofs, render_ifc_quantity_proofs
+from .visualizer import render_dxf_quantity_proofs, render_electrical_qa_proofs, render_ifc_quantity_proofs
 
 
 def _discipline_sort_rank(discipline: str) -> int:
@@ -381,6 +386,78 @@ def _validate_electrical_conductor_cfg(
         )
 
 
+def _is_electrical_disposition(lname: str, dcfg: dict[str, Any]) -> bool:
+    mode = str(dcfg.get("measurement_mode", "")).strip()
+    if mode in ("electrical_device_drop", "electrical_section_riser", "electrical_circuit_wire"):
+        return True
+    disc = str(dcfg.get("discipline", "")).strip().lower()
+    if disc in ("electrical", "كهرباء", "أعمال كهربائية", "اعمال كهربائية"):
+        return True
+    return bool(dcfg.get("electrical_system") or dcfg.get("circuit_no") or dcfg.get("schedule_ref"))
+
+
+def _resolve_layer_electrical_system(
+    lname: str,
+    dcfg: dict[str, Any],
+    inspection_dict: dict[str, Any],
+    scope_disps_view: dict[str, Any],
+) -> dict[str, str]:
+    """Deterministically resolves Normal / Emergency / CBS / Uncategorized for a mapped electrical layer."""
+    sched_ref = str(dcfg.get("schedule_ref") or "").strip()
+    circuit_no = str(dcfg.get("circuit_no") or "").strip()
+    panel_id = str(dcfg.get("panel_id") or "").strip()
+    sched_obj, ckt_obj = _resolve_schedule_circuit(inspection_dict, sched_ref, circuit_no, panel_id) if sched_ref else (None, None)
+
+    cls = classify_electrical_system(
+        explicit_system=dcfg.get("electrical_system"),
+        panel_id=panel_id or (str(ckt_obj.get("panel_id") or "") if ckt_obj else ""),
+        circuit_no=circuit_no or (str(ckt_obj.get("circuit_no") or "") if ckt_obj else ""),
+        description=str(ckt_obj.get("description") or "") if ckt_obj else "",
+        layer_name=lname,
+        title=str(dcfg.get("title") or ""),
+        schedule_title=str(sched_obj.get("title") or "") if sched_obj else "",
+    )
+    if cls["system"] != "Uncategorized" or cls["source"] == "CONFLICT":
+        return cls
+
+    # Inherit verified system from parent electrical_circuit_wire linking this drop/fixture/riser layer (only if unambiguous!)
+    parent_systems: set[str] = set()
+    for p_lname, p_cfg in scope_disps_view.items():
+        if p_lname == lname or not isinstance(p_cfg, dict) or str(p_cfg.get("status", "")).upper() != "MAPPED":
+            continue
+        linked = (
+            [str(x) for x in (p_cfg.get("linked_drop_layers") or [])]
+            + [str(x) for x in (p_cfg.get("linked_fixture_layers") or [])]
+            + [str(x) for x in (p_cfg.get("linked_riser_layers") or [])]
+        )
+        if lname in linked:
+            p_sched_ref = str(p_cfg.get("schedule_ref") or "").strip()
+            p_ckt_no = str(p_cfg.get("circuit_no") or "").strip()
+            p_pid = str(p_cfg.get("panel_id") or "").strip()
+            p_sobj, p_cobj = _resolve_schedule_circuit(inspection_dict, p_sched_ref, p_ckt_no, p_pid) if p_sched_ref else (None, None)
+            p_cls = classify_electrical_system(
+                explicit_system=p_cfg.get("electrical_system"),
+                panel_id=p_pid or (str(p_cobj.get("panel_id") or "") if p_cobj else ""),
+                circuit_no=p_ckt_no or (str(p_cobj.get("circuit_no") or "") if p_cobj else ""),
+                description=str(p_cobj.get("description") or "") if p_cobj else "",
+                layer_name=p_lname,
+                title=str(p_cfg.get("title") or ""),
+                schedule_title=str(p_sobj.get("title") or "") if p_sobj else "",
+            )
+            if p_cls["system"] != "Uncategorized":
+                parent_systems.add(p_cls["system"])
+    if len(parent_systems) == 1:
+        sys_val = next(iter(parent_systems))
+        return {"system": sys_val, "source": "LINKED_PARENT_CIRCUIT", "evidence": f"Inherited from linked circuit ({sys_val})"}
+    if len(parent_systems) > 1:
+        return {
+            "system": "Uncategorized",
+            "source": "CONFLICT",
+            "evidence": f"Linked to circuits across multiple systems: {sorted(parent_systems)}",
+        }
+    return cls
+
+
 def _validate_dispositions_block(
     dispositions: dict[str, Any],
     inspection_dict: dict[str, Any],
@@ -390,12 +467,20 @@ def _validate_dispositions_block(
     violations: list[str],
     scope_label: str = "",
     all_scope_dispositions: dict[str, Any] | None = None,
+    mapping_cfg: dict[str, Any] | None = None,
+    validate_system_split: bool = True,
 ) -> None:
     """Validates each layer disposition entry against mode, view-type extrusion lock, and dimension evidence rules."""
     prefix = f"[{scope_label}] " if scope_label else ""
     allowed_modes = VALID_CAD_MEASUREMENT_MODES if is_cad else VALID_IFC_MEASUREMENT_MODES
     scope_disps_view = all_scope_dispositions if all_scope_dispositions is not None else dispositions
     seen_explicit_rule_ids: dict[str, str] = {}
+    is_pdf_src = str(inspection_dict.get("source_format", "")).upper() in ("PDF", "PDF_PACKET")
+    layer_profiles = {
+        str(lp.get("name")): lp
+        for lp in (inspection_dict.get("layers_or_classes") or [])
+        if isinstance(lp, dict)
+    }
     for lname, dcfg in dispositions.items():
         if not isinstance(dcfg, dict):
             violations.append(f"{prefix}Disposition entry for '{lname}' must be an object.")
@@ -420,13 +505,73 @@ def _validate_dispositions_block(
             )
             continue
 
-        # Prevent silent 0-row PDF drop when an agent mistakenly uses CAD-only block modes on a PDF
-        if mode in ("block_count", "electrical_device_drop") and str(inspection_dict.get("source_format", "")).upper() in ("PDF", "PDF_PACKET"):
+        # Validate explicit electrical_system override if provided
+        if dcfg.get("electrical_system") is not None and str(dcfg.get("electrical_system")).strip():
+            try:
+                normalize_electrical_system_override(dcfg.get("electrical_system"))
+            except ValueError as exc:
+                violations.append(f"{prefix}E_UNCATEGORIZED_ELECTRICAL_SYSTEM: Layer '{lname}': {exc}")
+
+        # Prevent silent 0-row PDF drop when an agent mistakenly uses CAD-only block_count on a PDF
+        if mode == "block_count" and is_pdf_src:
             violations.append(
-                f"{prefix}Layer '{lname}' uses '{mode}' on a PDF drawing, which has zero CAD INSERT blocks. "
+                f"{prefix}Layer '{lname}' uses 'block_count' on a PDF drawing, which has zero CAD INSERT blocks. "
                 "Use 'entity_count' for PDF symbols or supply a 2D DWG/DXF electrical plan."
             )
             continue
+
+        # Phase 2A Verified PDF Vertical Device Drops hard gate: allow clean vector discrete point symbols,
+        # strictly block scanned rasters and shattered flattened multi-stroke symbols without silent guessing.
+        if mode == "electrical_device_drop" and is_pdf_src:
+            lprof = layer_profiles.get(lname) or {}
+            src_kind = str(lprof.get("source_kind") or "")
+            conf_tier = str(lprof.get("confidence_tier") or "")
+            etypes = lprof.get("entity_types") or {}
+            open_stroke_cnt = int(etypes.get("PDF_LINE", 0)) + int(etypes.get("PDF_PATH", 0))
+            discrete_closed_cnt = int(etypes.get("PDF_POLY", 0)) + int(etypes.get("PDF_FILL", 0))
+            sym_confirmed = bool(dcfg.get("pdf_symbol_count_confirmed", False))
+
+            if src_kind == "PDF_RASTER_CLASS" or conf_tier == "RASTER_CALIBRATED":
+                violations.append(
+                    f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: Layer '{lname}' is a scanned raster layer; "
+                    "PDF 'electrical_device_drop' requires verified discrete vector point symbols."
+                )
+                continue
+            if src_kind == "PDF_STYLE_CLUSTER":
+                if open_stroke_cnt > 0 or discrete_closed_cnt == 0:
+                    violations.append(
+                        f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: Flattened PDF style cluster '{lname}' contains "
+                        f"{open_stroke_cnt} open vector stroke(s) and cannot be safely counted as discrete point symbols "
+                        "without flattened symbol matching. Use a clean vector OCG symbol layer or CAD DWG/DXF plan."
+                    )
+                    continue
+                if not (sym_confirmed and approval_mode == "STRICT_EITL"):
+                    violations.append(
+                        f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: Flattened PDF style cluster '{lname}' ({discrete_closed_cnt} closed/filled shapes) "
+                        "requires visual verification via 'disambiguate' and explicit pdf_symbol_count_confirmed=true under approval.mode='STRICT_EITL'."
+                    )
+                    continue
+            else:
+                # Clean vector PDF_OCG_LAYER: discrete closed/filled point symbols are allowed directly;
+                # open strokes on an OCG layer require explicit STRICT_EITL engineer confirmation so shattered glyphs never guess.
+                if open_stroke_cnt > 0 and not (sym_confirmed and approval_mode == "STRICT_EITL"):
+                    violations.append(
+                        f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: PDF OCG layer '{lname}' contains {open_stroke_cnt} open vector stroke(s) "
+                        "which may represent shattered multi-stroke symbols. Visually verify discrete point count via 'disambiguate' "
+                        "and confirm pdf_symbol_count_confirmed=true under approval.mode='STRICT_EITL'."
+                    )
+                    continue
+                if discrete_closed_cnt == 0 and open_stroke_cnt == 0:
+                    violations.append(
+                        f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: PDF layer '{lname}' has zero discrete vector symbols to anchor 'electrical_device_drop'."
+                    )
+                    continue
+            if dcfg.get("confirmed_symbol_count") is not None:
+                csc = dcfg.get("confirmed_symbol_count")
+                if isinstance(csc, bool) or not isinstance(csc, int) or csc <= 0:
+                    violations.append(
+                        f"{prefix}E_PDF_SHATTERED_SYMBOL_BLOCKED: Layer '{lname}' confirmed_symbol_count must be a positive integer (got {csc!r})."
+                    )
 
         # Hard block 2D floor height extrusion & parametric plan drops on Elevation or Section views
         if (
@@ -578,6 +723,52 @@ def _validate_dispositions_block(
                     violations.append(
                         f"{prefix}Layer '{lname}' linked_riser_layers references '{lriser}', which must be MAPPED as 'electrical_section_riser' in the same scope."
                     )
+            for lfix in dcfg.get("linked_fixture_layers") or []:
+                lf_cfg = scope_disps_view.get(str(lfix))
+                if (
+                    not isinstance(lf_cfg, dict)
+                    or str(lf_cfg.get("status", "")).upper() != "MAPPED"
+                    or str(lf_cfg.get("measurement_mode", "")).strip() not in ("entity_count", "block_count", "electrical_device_drop")
+                ):
+                    violations.append(
+                        f"{prefix}Layer '{lname}' linked_fixture_layers references '{lfix}', which must be MAPPED as 'entity_count', 'block_count', or 'electrical_device_drop' in the same scope."
+                    )
+
+    # Normal / Emergency / CBS System Split Zero-Guess Gate:
+    # Active whenever mapping requests electrical_system_split=true OR any mapped electrical layer/circuit resolves to Normal/Emergency/CBS.
+    elec_mapped = (
+        [
+            (ln, dc)
+            for ln, dc in scope_disps_view.items()
+            if isinstance(dc, dict) and str(dc.get("status", "")).upper() == "MAPPED" and _is_electrical_disposition(ln, dc)
+        ]
+        if validate_system_split
+        else []
+    )
+    if elec_mapped:
+        resolved_systems: list[tuple[str, dict[str, Any], dict[str, str]]] = []
+        any_classified = False
+        for ln, dc in elec_mapped:
+            try:
+                sys_info = _resolve_layer_electrical_system(ln, dc, inspection_dict, scope_disps_view)
+            except ValueError:
+                continue
+            resolved_systems.append((ln, dc, sys_info))
+            if sys_info["system"] in ("Normal", "Emergency", "CBS"):
+                any_classified = True
+        split_requested = bool((mapping_cfg or {}).get("electrical_system_split", False))
+        if split_requested or any_classified:
+            allow_uncat_top = bool((mapping_cfg or {}).get("allow_uncategorized_electrical_system", False)) and approval_mode == "STRICT_EITL"
+            for ln, dc, sys_info in resolved_systems:
+                if sys_info["system"] == "Uncategorized":
+                    allow_uncat_layer = bool(dc.get("allow_uncategorized_electrical_system", False)) and approval_mode == "STRICT_EITL"
+                    if not (allow_uncat_top or allow_uncat_layer):
+                        reason = f" ({sys_info['evidence']})" if sys_info.get("evidence") else ""
+                        violations.append(
+                            f"{prefix}E_UNCATEGORIZED_ELECTRICAL_SYSTEM: Electrical layer '{ln}' could not be deterministically classified "
+                            f"into Normal, Emergency, or CBS{reason}. Never default unknown systems to Normal; confirm explicitly with the engineer "
+                            f"and set electrical_system='Normal'|'Emergency'|'CBS' inside dispositions['{ln}']."
+                        )
 
 
 def compute_inspection_hash(inspection_dict: dict[str, Any]) -> str:
@@ -994,6 +1185,8 @@ def validate_mapping_contract(
                 selected_view_types=["PLAN"],
                 violations=violations,
                 scope_label="default",
+                mapping_cfg=mapping,
+                validate_system_split=False,
             )
 
         accounted_layers: set[str] = set(base_disps.keys())
@@ -1057,6 +1250,7 @@ def validate_mapping_contract(
                 violations=violations,
                 scope_label=p_label,
                 all_scope_dispositions=effective_disps,
+                mapping_cfg=mapping,
             )
             eff_p_scale = float(p_scale) if isinstance(p_scale, (int, float)) and not isinstance(p_scale, bool) else (
                 float(raw_scale) if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool) else None
@@ -1110,6 +1304,7 @@ def validate_mapping_contract(
                 selected_view_types=selected_view_types,
                 violations=violations,
                 all_scope_dispositions=dispositions,
+                mapping_cfg=mapping,
             )
             eff_top_scale = float(raw_scale) if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool) else None
             _validate_cad_nts_scope_gate(mapping, dispositions, "")
@@ -1126,6 +1321,10 @@ def validate_mapping_contract(
             err_code = "E_UNPARSED_CONDUCTOR_SPEC"
         elif any("E_MULTICORE_MULTIPLIER_VIOLATION" in v for v in violations):
             err_code = "E_MULTICORE_MULTIPLIER_VIOLATION"
+        elif any("E_PDF_SHATTERED_SYMBOL_BLOCKED" in v for v in violations):
+            err_code = "E_PDF_SHATTERED_SYMBOL_BLOCKED"
+        elif any("E_UNCATEGORIZED_ELECTRICAL_SYSTEM" in v for v in violations):
+            err_code = "E_UNCATEGORIZED_ELECTRICAL_SYSTEM"
         elif any("E_NTS_SLD_BLOCKED" in v for v in violations):
             err_code = "E_NTS_SLD_BLOCKED"
         elif any("E_PDF_NTS_BLOCKED" in v for v in violations):
@@ -1444,7 +1643,7 @@ def _calculate_dxf(
         scope_unit_scale: float,
         scope_anchors: list[dict[str, Any]] | None = None,
         used_rule_ids: set[str] | None = None,
-    ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int, list[dict[str, Any]]]:
+    ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int, list[dict[str, Any]], dict[str, Any]]:
         collinear_tol_raw = max(1e-4, 0.001 / scope_unit_scale)
         # True geometric clipping on region_bbox / view_id crop_poly (prevents boundary-straddling elements from leaking!)
         filtered_items: list[ExtractedGeomItem] = []
@@ -1554,6 +1753,29 @@ def _calculate_dxf(
             return cand
 
         row_seq = row_seq_start
+
+        # Precompute Normal / Emergency / CBS electrical system assignments across this scope
+        scope_layer_systems: dict[str, dict[str, str]] = {}
+        scope_has_classified_sys = False
+        for d_ln, d_cfg in dispositions.items():
+            if isinstance(d_cfg, dict) and str(d_cfg.get("status", "")).upper() == "MAPPED" and _is_electrical_disposition(d_ln, d_cfg):
+                s_info = _resolve_layer_electrical_system(d_ln, d_cfg, inspection_dict, dispositions)
+                scope_layer_systems[d_ln] = s_info
+                if s_info["system"] in ("Normal", "Emergency", "CBS"):
+                    scope_has_classified_sys = True
+        scope_sys_split_active = bool(mapping.get("electrical_system_split", False)) or scope_has_classified_sys
+
+        def _elec_group_meta(
+            layer_name_k: str,
+            category_name: str,
+            base_meta: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            m_out = dict(base_meta or {})
+            if scope_sys_split_active and layer_name_k in scope_layer_systems:
+                m_out["electrical_system"] = scope_layer_systems[layer_name_k]["system"]
+                m_out["electrical_system_source"] = scope_layer_systems[layer_name_k]["source"]
+                m_out["electrical_category"] = category_name
+            return m_out
 
         # Process electrical_circuit_wire AFTER device drops & section risers so linked drop/riser totals resolve cleanly
         ordered_disps = sorted(
@@ -2199,54 +2421,117 @@ def _calculate_dxf(
                         "evidence_basis": ev_basis,
                     }
                 )
-                target_blocks = cfg.get("block_filter")
-                for br in l_brefs:
-                    bname = br.effective_block_name or br.block_name
-                    if target_blocks and bname not in target_blocks:
-                        continue
-                    raw_b = list(br.geom.bounds) if br.geom else [0.0, 0.0, 0.0, 0.0]
-                    if br.geom is not None:
-                        measured_geoms_by_group[group_key].append(br.geom)
-                    attr_note = ""
-                    if br.attributes:
-                        kv_s = ", ".join(f"{ak}={av}" for ak, av in sorted(br.attributes.items())[:3] if av)
-                        if kv_s:
-                            attr_note = f"; {kv_s}"
-                    group_rows.append(
-                        QTOEntityRow(
-                            row_id=f"R{row_seq:04d}",
-                            group_key=group_key,
-                            group_title=group_title,
-                            code=code,
-                            discipline=discipline,
-                            location_storey=location,
-                            grid_ref=locate_on_grid(grid_sys, raw_b),
-                            room_ref=_find_room(br.geom),
-                            layer_or_class=lname,
-                            entity_handle_or_id=br.handle,
-                            entity_type=f"BLOCK:{bname}",
-                            measurement_mode=mode,
-                            count=1.0,
-                            length_m=0.0,
-                            width_or_thk_m=0.0,
-                            height_m=drop_per_pt,
-                            gross_qty=per_pt_total,
-                            deduction_qty=0.0,
-                            net_qty=per_pt_total,
-                            unit=unit_str,
-                            dimension_source=dim_source,
-                            decision_source=dec_source,
-                            bbox_m=_bbox_m(br.geom, scope_unit_scale),
-                            notes=f"Routing {r_elev:.2f} m to Mounting {m_elev:.2f} m ({bname}){attr_note}",
-                            metadata={
-                                "formula_kind": "device_drop",
-                                "param_rule_id": rule_id,
-                                "include_tail": inc_tail and tail_m > 0,
-                                "tail_m": tail_m,
-                            },
-                        )
+                if is_pdf:
+                    # Phase 2A Verified PDF Vertical Device Drops anchored to discrete vector point symbols
+                    discrete_closed = [
+                        it
+                        for it in l_items
+                        if it.geom is not None and not it.geom.is_empty and it.geom_kind in ("closed_poly", "hatch")
+                    ]
+                    pdf_sym_items = (
+                        discrete_closed
+                        if discrete_closed
+                        else [it for it in l_items if it.geom is not None and not it.geom.is_empty]
                     )
-                    row_seq += 1
+                    if cfg.get("confirmed_symbol_count") is not None:
+                        exp_cnt = int(cfg["confirmed_symbol_count"])
+                        if len(pdf_sym_items) != exp_cnt:
+                            raise EITLGateError(
+                                "E_PDF_SHATTERED_SYMBOL_BLOCKED",
+                                f"PDF layer '{lname}' counted {len(pdf_sym_items)} discrete symbol(s), "
+                                f"which disagrees with confirmed_symbol_count={exp_cnt}.",
+                                [
+                                    f"E_PDF_SHATTERED_SYMBOL_BLOCKED: Layer '{lname}' counted {len(pdf_sym_items)} vs confirmed_symbol_count={exp_cnt}."
+                                ],
+                            )
+                    for sym in pdf_sym_items:
+                        raw_b = list(sym.geom.bounds) if sym.geom else [0.0, 0.0, 0.0, 0.0]
+                        if sym.geom is not None:
+                            measured_geoms_by_group[group_key].append(sym.geom)
+                        group_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=group_key,
+                                group_title=group_title,
+                                code=code,
+                                discipline=discipline,
+                                location_storey=location,
+                                grid_ref=locate_on_grid(grid_sys, raw_b),
+                                room_ref=_find_room(sym.geom),
+                                layer_or_class=lname,
+                                entity_handle_or_id=sym.root_handle,
+                                entity_type=f"PDF_SYMBOL:{sym.dxftype}",
+                                measurement_mode=mode,
+                                count=1.0,
+                                length_m=0.0,
+                                width_or_thk_m=0.0,
+                                height_m=drop_per_pt,
+                                gross_qty=per_pt_total,
+                                deduction_qty=0.0,
+                                net_qty=per_pt_total,
+                                unit=unit_str,
+                                dimension_source=dim_source,
+                                decision_source=dec_source,
+                                bbox_m=_bbox_m(sym.geom, scope_unit_scale),
+                                notes=f"Routing {r_elev:.2f} m to Mounting {m_elev:.2f} m (PDF Vector Symbol)",
+                                metadata={
+                                    "formula_kind": "device_drop",
+                                    "param_rule_id": rule_id,
+                                    "include_tail": inc_tail and tail_m > 0,
+                                    "tail_m": tail_m,
+                                },
+                            )
+                        )
+                        row_seq += 1
+                else:
+                    target_blocks = cfg.get("block_filter")
+                    for br in l_brefs:
+                        bname = br.effective_block_name or br.block_name
+                        if target_blocks and bname not in target_blocks:
+                            continue
+                        raw_b = list(br.geom.bounds) if br.geom else [0.0, 0.0, 0.0, 0.0]
+                        if br.geom is not None:
+                            measured_geoms_by_group[group_key].append(br.geom)
+                        attr_note = ""
+                        if br.attributes:
+                            kv_s = ", ".join(f"{ak}={av}" for ak, av in sorted(br.attributes.items())[:3] if av)
+                            if kv_s:
+                                attr_note = f"; {kv_s}"
+                        group_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=group_key,
+                                group_title=group_title,
+                                code=code,
+                                discipline=discipline,
+                                location_storey=location,
+                                grid_ref=locate_on_grid(grid_sys, raw_b),
+                                room_ref=_find_room(br.geom),
+                                layer_or_class=lname,
+                                entity_handle_or_id=br.handle,
+                                entity_type=f"BLOCK:{bname}",
+                                measurement_mode=mode,
+                                count=1.0,
+                                length_m=0.0,
+                                width_or_thk_m=0.0,
+                                height_m=drop_per_pt,
+                                gross_qty=per_pt_total,
+                                deduction_qty=0.0,
+                                net_qty=per_pt_total,
+                                unit=unit_str,
+                                dimension_source=dim_source,
+                                decision_source=dec_source,
+                                bbox_m=_bbox_m(br.geom, scope_unit_scale),
+                                notes=f"Routing {r_elev:.2f} m to Mounting {m_elev:.2f} m ({bname}){attr_note}",
+                                metadata={
+                                    "formula_kind": "device_drop",
+                                    "param_rule_id": rule_id,
+                                    "include_tail": inc_tail and tail_m > 0,
+                                    "tail_m": tail_m,
+                                },
+                            )
+                        )
+                        row_seq += 1
                 scope_drop_registry[lname] = {
                     "group_key": group_key,
                     "title": group_title,
@@ -2445,7 +2730,11 @@ def _calculate_dxf(
                                 net_total=wire_total,
                                 dimension_source=w_row.dimension_source,
                                 decision_source=dec_source,
-                                metadata={"sort_order": 1, "conductor_basis": "single_core_wire", "core_multiplier": riser_core_mult},
+                                metadata=_elec_group_meta(
+                                    lname,
+                                    "Wire",
+                                    {"sort_order": 1, "conductor_basis": "single_core_wire", "core_multiplier": riser_core_mult},
+                                ),
                             )
                         )
                     if cpc_cores > 0:
@@ -2521,7 +2810,11 @@ def _calculate_dxf(
                                 net_total=cpc_total,
                                 dimension_source=c_row.dimension_source,
                                 decision_source=dec_source,
-                                metadata={"sort_order": 2, "conductor_basis": "cpc_earth", "core_multiplier": cpc_cores},
+                                metadata=_elec_group_meta(
+                                    lname,
+                                    "CPC / Earth",
+                                    {"sort_order": 2, "conductor_basis": "cpc_earth", "core_multiplier": cpc_cores},
+                                ),
                             )
                         )
 
@@ -2801,14 +3094,18 @@ def _calculate_dxf(
                             net_total=run_net_total,
                             dimension_source=f"Drawn Runs + Linked Drops ({ev_basis})",
                             decision_source=dec_source,
-                            metadata={
-                                "sort_order": 0,
-                                "conductor_basis": basis,
-                                "core_multiplier": 1,
-                                "horiz_row_count": len(horiz_rows),
-                                "schedule_ref": sched_ref,
-                                "circuit_no": circuit_no,
-                            },
+                            metadata=_elec_group_meta(
+                                lname,
+                                "Conduit" if basis == "single_core_wire" else "Cable",
+                                {
+                                    "sort_order": 0,
+                                    "conductor_basis": basis,
+                                    "core_multiplier": 1,
+                                    "horiz_row_count": len(horiz_rows),
+                                    "schedule_ref": sched_ref,
+                                    "circuit_no": circuit_no,
+                                },
+                            ),
                         )
                     )
 
@@ -2877,13 +3174,17 @@ def _calculate_dxf(
                                 net_total=wire_total_m,
                                 dimension_source=w_row.dimension_source,
                                 decision_source=dec_source,
-                                metadata={
-                                    "sort_order": 1,
-                                    "conductor_basis": "single_core_wire",
-                                    "core_multiplier": core_mult,
-                                    "schedule_ref": sched_ref,
-                                    "circuit_no": circuit_no,
-                                },
+                                metadata=_elec_group_meta(
+                                    lname,
+                                    "Wire",
+                                    {
+                                        "sort_order": 1,
+                                        "conductor_basis": "single_core_wire",
+                                        "core_multiplier": core_mult,
+                                        "schedule_ref": sched_ref,
+                                        "circuit_no": circuit_no,
+                                    },
+                                ),
                             )
                         )
 
@@ -2969,13 +3270,17 @@ def _calculate_dxf(
                                 net_total=cpc_total_m,
                                 dimension_source=c_row.dimension_source,
                                 decision_source=dec_source,
-                                metadata={
-                                    "sort_order": 2,
-                                    "conductor_basis": "cpc_earth",
-                                    "core_multiplier": cpc_cores,
-                                    "schedule_ref": sched_ref,
-                                    "circuit_no": circuit_no,
-                                },
+                                metadata=_elec_group_meta(
+                                    lname,
+                                    "CPC / Earth",
+                                    {
+                                        "sort_order": 2,
+                                        "conductor_basis": "cpc_earth",
+                                        "core_multiplier": cpc_cores,
+                                        "schedule_ref": sched_ref,
+                                        "circuit_no": circuit_no,
+                                    },
+                                ),
                             )
                         )
 
@@ -2988,6 +3293,14 @@ def _calculate_dxf(
 
             if group_rows:
                 ledger_rows.extend(group_rows)
+                if mode == "electrical_device_drop":
+                    cat_lbl = "Vertical Drops"
+                elif mode == "electrical_section_riser":
+                    cat_lbl = "Risers"
+                elif mode in ("entity_count", "block_count"):
+                    cat_lbl = "Fixtures / Devices"
+                else:
+                    cat_lbl = "Conduit"
                 groups.append(
                     QTOGroupSummary(
                         group_key=group_key,
@@ -3004,6 +3317,7 @@ def _calculate_dxf(
                         net_total=round(sum(r.net_qty for r in group_rows), 4),
                         dimension_source=dim_source,
                         decision_source=dec_source,
+                        metadata=_elec_group_meta(lname, cat_lbl),
                     )
                 )
 
@@ -3022,7 +3336,32 @@ def _calculate_dxf(
                 pdf_backdrop_pages=pdf_backdrop_pages if is_pdf else None,
                 calibration_anchors=scope_anchors,
             )
-        return groups, ledger_rows, quarantined, row_seq, electrical_params
+
+        # Automatic Bidirectional Plan-vs-DB Load Schedule Cross-Check & 5 Color-Coded Visual QA Proof Overlays
+        qa_report, qa_flag_geoms, qa_defects = reconcile_plan_vs_db_schedules(
+            inspection_dict=inspection_dict,
+            dispositions=dispositions,
+            items_by_layer=items_by_layer,
+            brefs_by_layer=brefs_by_layer,
+            texts=texts,
+            scope_unit_scale=scope_unit_scale,
+            crop_poly=crop_poly,
+            mapping=mapping,
+        )
+        if qa_report.get("active") and qa_report.get("flags"):
+            quarantined.extend(qa_defects)
+            if scope_proofs_dir is not None:
+                render_electrical_qa_proofs(
+                    all_items=filtered_items + filtered_brefs,
+                    qa_report=qa_report,
+                    flag_geoms_by_id=qa_flag_geoms,
+                    unit_scale_to_m=scope_unit_scale,
+                    out_dir=scope_proofs_dir,
+                    license_info=license_info,
+                    pdf_backdrop_pages=pdf_backdrop_pages if is_pdf else None,
+                )
+
+        return groups, ledger_rows, quarantined, row_seq, electrical_params, qa_report
 
     raw_plans = mapping.get("plans")
     if isinstance(raw_plans, list) and len(raw_plans) > 0:
@@ -3035,6 +3374,7 @@ def _calculate_dxf(
         all_mapped_any: set[str] = set()
         all_elec_params: list[dict[str, Any]] = []
         elec_params_by_plan: dict[str, list[dict[str, Any]]] = {}
+        qa_audits_by_plan: dict[str, dict[str, Any]] = {}
         use_subdirs = len(raw_plans) >= 2
         row_seq = 1
         shared_rule_ids: set[str] = set()
@@ -3061,7 +3401,7 @@ def _calculate_dxf(
             g_prefix = _safe_plan_folder_name(idx, plan_id, plan_title) if use_subdirs else ""
             p_anchors = _collect_scope_anchors(p_cfg, p_crop)
 
-            p_groups, p_rows, p_quar, row_seq, p_elec = _run_dxf_scope(
+            p_groups, p_rows, p_quar, row_seq, p_elec, p_qa = _run_dxf_scope(
                 dispositions=eff_disps,
                 crop_poly=p_crop,
                 location_default=plan_title,
@@ -3078,6 +3418,8 @@ def _calculate_dxf(
             if p_elec:
                 all_elec_params.extend(p_elec)
                 elec_params_by_plan[plan_id] = p_elec
+            if p_qa.get("active"):
+                qa_audits_by_plan[plan_id] = p_qa
             plan_sections.append(
                 QTOPlanSection(
                     plan_id=plan_id,
@@ -3107,6 +3449,29 @@ def _calculate_dxf(
             audit_meta["electrical_parameters"] = all_elec_params
             audit_meta["electrical_parameters_by_plan"] = elec_params_by_plan
             audit_meta["electrical_drawn_runs_disclosure"] = True
+        sys_present = sorted({str(g.metadata.get("electrical_system")) for g in all_groups if g.metadata.get("electrical_system")})
+        if sys_present:
+            audit_meta["electrical_system_split_active"] = True
+            audit_meta["electrical_systems_present"] = sys_present
+            audit_meta["electrical_drawn_runs_disclosure"] = True
+        if qa_audits_by_plan:
+            all_qa_flags = [fl for qa in qa_audits_by_plan.values() for fl in (qa.get("flags") or [])]
+            all_qa_proofs = [p for qa in qa_audits_by_plan.values() for p in (qa.get("proof_images") or [])]
+            by_code_agg: dict[str, int] = defaultdict(int)
+            for fl in all_qa_flags:
+                by_code_agg[str(fl.get("code") or "")] += 1
+            audit_meta["electrical_qa_audit_by_plan"] = qa_audits_by_plan
+            audit_meta["electrical_qa_audit"] = {
+                "active": True,
+                "summary": {
+                    "total_flags": len(all_qa_flags),
+                    "by_code": dict(by_code_agg),
+                    "added_estimated_route_m": 0.0,
+                },
+                "flags": all_qa_flags,
+                "proof_images": all_qa_proofs,
+            }
+            audit_meta["electrical_drawn_runs_disclosure"] = True
         if inspection_dict.get("reference_files"):
             audit_meta["reference_files"] = [
                 {"ref_id": r.get("ref_id"), "file_name": r.get("file_name"), "sha256": r.get("sha256")}
@@ -3135,7 +3500,7 @@ def _calculate_dxf(
 
     crop_poly, _, _, _ = _resolve_plan_crop_info(mapping, views)
     top_anchors = _collect_scope_anchors(mapping, crop_poly)
-    groups, ledger_rows, scope_quar, _, top_elec = _run_dxf_scope(
+    groups, ledger_rows, scope_quar, _, top_elec, top_qa = _run_dxf_scope(
         dispositions=base_disps,
         crop_poly=crop_poly,
         location_default="Main Level",
@@ -3153,6 +3518,14 @@ def _calculate_dxf(
     }
     if top_elec:
         top_audit_meta["electrical_parameters"] = top_elec
+        top_audit_meta["electrical_drawn_runs_disclosure"] = True
+    top_sys_present = sorted({str(g.metadata.get("electrical_system")) for g in groups if g.metadata.get("electrical_system")})
+    if top_sys_present:
+        top_audit_meta["electrical_system_split_active"] = True
+        top_audit_meta["electrical_systems_present"] = top_sys_present
+        top_audit_meta["electrical_drawn_runs_disclosure"] = True
+    if top_qa.get("active"):
+        top_audit_meta["electrical_qa_audit"] = top_qa
         top_audit_meta["electrical_drawn_runs_disclosure"] = True
     if inspection_dict.get("reference_files"):
         top_audit_meta["reference_files"] = [
