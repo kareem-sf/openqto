@@ -42,11 +42,17 @@ import openpyxl
 import pytest
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject
 
 from openqto.cli import main as cli_main
 from openqto.electrical import extract_electrical_db_circuits, reconcile_plan_vs_db_schedules
-from openqto.electrical_pdf import analyze_flattened_electrical_pdf
+from openqto.electrical_pdf import (
+    _db_family_key,
+    analyze_flattened_electrical_pdf,
+    detect_db_zones,
+    extract_legend_symbol_templates,
+    resolve_short_tag_zone_binding,
+)
 from openqto.models import ExtractedSchedule
 from openqto.pdf_stream import (
     ColumnarVectorBatch,
@@ -55,7 +61,11 @@ from openqto.pdf_stream import (
     clear_pdf_stream_cache,
     parse_pdf_page_vectors,
 )
-from openqto.pdf_text import _extract_spans_pypdf_fallback, extract_pdf_page_texts
+from openqto.pdf_text import (
+    _extract_compact_text_stream_bytes,
+    _extract_spans_pypdf_fallback,
+    extract_pdf_page_texts,
+)
 
 MM_TO_PT = 72.0 / 25.4
 
@@ -952,3 +962,602 @@ def test_change_reviewer_low_cbs_panel_conflict_self_contained_still_flags_mixin
     chk6 = next(c for c in pdv["checks"] if c["check_no"] == 6)
     assert chk6["status"] == "ACTION REQUIRED"
     assert any(f["code"] == "SYSTEM_TYPE_MIXING" for f in qa_report["flags"])
+
+
+def test_legend_anchor_rejects_db_and_section_and_enforces_strict_eitl_gallery(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regressions #1 & #7: DB/Section/unmatched refs stay VISUAL_GALLERY; gallery_confirmed requires STRICT_EITL."""
+    pkt = _build_calibrated_multi_wing_flattened_packet(tmp_path)
+
+    # 1. --ref DB schedule explicitly titled "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-G-1L"
+    ltg_db_stream = _draw_pdf_table(
+        15.0,
+        265.0,
+        [18, 22, 34, 48, 22],
+        9.0,
+        [
+            ["CKT NO", "BREAKER", "WIRE SIZE (mm2) CU/PVC", "LOAD DESCRIPTION", "POINTS"],
+            ["1", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 1", "5"],
+            ["1 R", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 1 Lighting", "5"],
+        ],
+        "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-G-1L",
+    )
+    ltg_db_pdf = _write_flat_pdf(tmp_path / "Lighting_DB_Schedule.pdf", 210.0, 297.0, ltg_db_stream)
+
+    # 2. --ref Building Section PDF containing "F1 - First Floor Level +3.60m" (no Legend cues)
+    sec_stream = (
+        "0 0 0 RG 0 0 0 rg 0.5 w\n"
+        + _pdf_text(20.0, 260.0, "BUILDING SECTION A-A - SCALE 1:100", size=10.0)
+        + _pdf_text(25.0, 210.0, "F1 - First Floor Level +3.60m", size=7.5)
+        + _pdf_text(25.0, 170.0, "F2 - Roof Floor Level +7.20m", size=7.5)
+        + _pdf_line(20.0, 205.0, 180.0, 205.0)
+        + _pdf_line(20.0, 165.0, 180.0, 165.0)
+    )
+    sec_pdf = _write_flat_pdf(tmp_path / "Building_Section.pdf", 210.0, 297.0, sec_stream)
+
+    # 3. --ref Legend PDF with ONLY unrelated fixture codes that match 0 plan clusters
+    unrelated_leg_stream = _draw_pdf_table(
+        15.0,
+        260.0,
+        [24, 110],
+        10.0,
+        [
+            ["SYMBOL CODE", "LUMINAIRE DESCRIPTION"],
+            ["FL99", "Exterior Pole Floodlight 150W IP66"],
+        ],
+        "LIGHTING SYMBOL LEGEND",
+    )
+    unrelated_leg_pdf = _write_flat_pdf(tmp_path / "Unrelated_Legend.pdf", 210.0, 297.0, unrelated_leg_stream)
+
+    for label, ref_list in (
+        ("ltg_db", [ltg_db_pdf]),
+        ("section", [sec_pdf]),
+        ("ltg_db_and_section", [ltg_db_pdf, sec_pdf]),
+        ("unrelated_legend", [unrelated_leg_pdf]),
+    ):
+        insp_p = tmp_path / f"insp_{label}.json"
+        cmd = ["inspect", str(pkt["plan"])]
+        for rf in ref_list:
+            cmd.extend(["--ref", str(rf)])
+        cmd.extend(["-o", str(insp_p)])
+        assert cli_main(cmd) == 0
+        _ = capsys.readouterr()
+        insp = json.loads(insp_p.read_text(encoding="utf-8"))
+        epd = insp["intelligence"]["electrical_pdf_discovery"]
+        assert epd["discovery_mode"] == "VISUAL_GALLERY", f"{label} falsely promoted to {epd['discovery_mode']}"
+        for cl in epd["symbol_clusters"]:
+            assert not cl.get("legend_description"), f"{label} corrupted cluster label: {cl}"
+
+        # Under DELEGATED_BEST_PRACTICES, unconfirmed flattened_pdf_electrical MUST block (and even gallery_confirmed=True MUST block!)
+        disps = {lp["name"]: {"status": "EXCLUDED"} for lp in insp["layers_or_classes"]}
+        for g_conf in (False, True):
+            map_p = tmp_path / f"map_{label}_{g_conf}.json"
+            map_p.write_text(
+                json.dumps(
+                    {
+                        "inspection_id": insp["inspection_id"],
+                        "source_sha256": insp["source_sha256"],
+                        "reference_sha256s": [rf["sha256"] for rf in insp["reference_files"]],
+                        "unit_scale_to_m": 0.100,
+                        "mom_standard": "POMI",
+                        "coding_system": "CSI_MASTERFORMAT",
+                        "approval": {
+                            "status": "APPROVED",
+                            "mode": "DELEGATED_BEST_PRACTICES",
+                            "authorized_by": "QS",
+                            "confirmation_statement": "OK",
+                        },
+                        "flattened_pdf_electrical": {"enabled": True, "gallery_confirmed": g_conf},
+                        "dispositions": disps,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            vcmd = ["validate", str(pkt["plan"])]
+            for rf in ref_list:
+                vcmd.extend(["--ref", str(rf)])
+            vcmd.extend(["--inspection", str(insp_p), "--mapping", str(map_p)])
+            assert cli_main(vcmd) == 2, f"{label} gallery_confirmed={g_conf} bypassed DELEGATED_BEST_PRACTICES gate"
+            err = json.loads(capsys.readouterr().out)
+            assert err["error_code"] == "E_PDF_SHATTERED_SYMBOL_BLOCKED"
+
+    # Also verify extract_legend_symbol_templates directly rejects DB rows & floor lines
+    direct_db_tpls = extract_legend_symbol_templates(
+        legend_schedules=[
+            {
+                "schedule_type": "ELECTRICAL_DB",
+                "title": "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-G-1L",
+                "headers": ["CKT NO", "LOAD DESCRIPTION"],
+                "rows": [{"CKT NO": "1", "LOAD DESCRIPTION": "Normal Wing 1"}],
+            }
+        ],
+        legend_texts=[{"text": "F1 - First Floor Level +3.60m", "is_readable": True}],
+    )
+    assert direct_db_tpls == {}
+
+
+def test_unconfirmed_multi_db_short_tag_emits_zero_calculated_wire_or_cpc(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression #2: Unconfirmed multi-DB short tag MUST NOT silently bind to another panel with a unique active circuit."""
+    s: list[str] = [
+        "0 0 0 RG 0 0 0 rg 0.45 w\n",
+        _pdf_text(30, 260, "GROUND FLOOR LIGHTING LAYOUT - SCALE 1:100", size=10.0),
+        _pdf_line(40, 25, 160, 25),
+        _pdf_line(40, 22, 40, 28),
+        _pdf_line(160, 22, 160, 28),
+        _pdf_text(92, 27, "12000", size=7.5),
+        # Thick zone divider at x = 200
+        "0 0 0 RG 1.85 w\n",
+        _pdf_line(200, 40, 200, 240),
+        "0 0 0 rg\n",
+        _pdf_text(55, 225, "ZONE 1 - DB-G-1L", size=7.5),
+        _pdf_text(255, 225, "ZONE 2 - DB-G-2L", size=7.5),
+        # Circuit in ZONE 1 with UNCONFIRMED short tag "2R" (DB-G-1L has 2R=SPARE; DB-G-2L has 2R=active 4x1C 4.0mm2)
+        "0 0 0 RG 0 0 0 rg 0.57 w\n",
+        _pdf_circle(60, 150, 1.8),
+        _pdf_text(60, 153.5, "D01", size=5.5),
+        _pdf_circle(110, 150, 1.8),
+        _pdf_text(110, 153.5, "D01", size=5.5),
+        _pdf_line(60, 150, 110, 150),
+        _pdf_line(53, 150, 60, 150),
+        _pdf_triangle(51.5, 150, 180.0),
+        _pdf_text(48, 153.5, "2R", size=6.0),
+    ]
+    plan_pdf = _write_flat_pdf(tmp_path / "Unconf_ShortTag_Plan.pdf", 420.0, 297.0, "".join(s))
+
+    db_stream = (
+        _draw_pdf_table(
+            15.0,
+            265.0,
+            [18, 22, 36, 48, 22],
+            9.0,
+            [
+                ["CKT NO", "BREAKER", "WIRE SIZE (mm2) CU/PVC", "LOAD DESCRIPTION", "POINTS"],
+                ["1 R", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 1 Office", "2"],
+                ["2 R", "1P 10A RCBO", "-", "SPARE", "0"],
+            ],
+            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-G-1L (NORMAL)",
+        )
+        + _draw_pdf_table(
+            15.0,
+            195.0,
+            [18, 22, 36, 48, 22],
+            9.0,
+            [
+                ["CKT NO", "BREAKER", "WIRE SIZE (mm2) CU/PVC", "LOAD DESCRIPTION", "POINTS"],
+                ["1 Y", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 2 Lobby", "2"],
+                ["2 R", "1P 16A RCBO", "4x1C 4.0mm2 + 1x4.0mm2 CPC", "Normal Wing 2 Lighting", "2"],
+            ],
+            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-G-2L (NORMAL)",
+        )
+    )
+    db_pdf = _write_flat_pdf(tmp_path / "Unconf_ShortTag_DB.pdf", 210.0, 297.0, db_stream)
+
+    out_dir = tmp_path / "out_unconf"
+    work_dir = out_dir / ".openqto_work"
+    work_dir.mkdir(parents=True)
+    insp_p = work_dir / "inspection.json"
+    map_p = work_dir / "mapping.json"
+
+    assert cli_main(["inspect", str(plan_pdf), "--ref", str(db_pdf), "-o", str(insp_p)]) == 0
+    _ = capsys.readouterr()
+    insp = json.loads(insp_p.read_text(encoding="utf-8"))
+    disps = {lp["name"]: {"status": "EXCLUDED"} for lp in insp["layers_or_classes"]}
+    map_p.write_text(
+        json.dumps(
+            {
+                "inspection_id": insp["inspection_id"],
+                "source_sha256": insp["source_sha256"],
+                "reference_sha256s": [rf["sha256"] for rf in insp["reference_files"]],
+                "unit_scale_to_m": 0.100,
+                "mom_standard": "POMI",
+                "coding_system": "CSI_MASTERFORMAT",
+                "approval": {"status": "APPROVED", "mode": "STRICT_EITL", "authorized_by": "QS", "confirmation_statement": "OK"},
+                "flattened_pdf_electrical": {
+                    "enabled": True,
+                    "gallery_confirmed": True,
+                    "auto_emit_symbol_counts": True,
+                    "auto_emit_traced_circuits": True,
+                },
+                "dispositions": disps,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(
+        [
+            "calculate",
+            str(plan_pdf),
+            "--ref",
+            str(db_pdf),
+            "--inspection",
+            str(insp_p),
+            "--mapping",
+            str(map_p),
+            "--out-dir",
+            str(out_dir),
+        ]
+    ) == 0
+    calc_out = json.loads(capsys.readouterr().out)
+    assert calc_out["quantity_provenance_summary"]["Calculated"]["groups"] == 0
+    assert calc_out["quantity_provenance_summary"]["Calculated"]["rows"] == 0
+    assert calc_out["quantity_provenance_summary"]["Measured"]["groups"] >= 2
+    qto_json = json.loads((work_dir / "qto_result.json").read_text(encoding="utf-8"))
+    qa_flags = (qto_json.get("audit_metadata") or {}).get("electrical_qa_audit", {}).get("flags", [])
+    flag_codes = {f.get("code") for f in qa_flags}
+    assert "UNLINKED_CIRCUIT_TO_DB" in flag_codes
+    assert "MISSING_PLAN_CIRCUIT" in flag_codes
+
+
+def test_open_space_x_crossing_4_segments_stays_two_separate_circuits(tmp_path: Path) -> None:
+    """Regression #3: Step 3C T-junction loop MUST NOT re-merge a 4-segment open-space X-crossing resolved in Step 3B."""
+    from openqto.adapters.pdf_adapter import PDFAdapter
+
+    s: list[str] = [
+        "0 0 0 RG 0 0 0 rg 0.57 w\n",
+        _pdf_text(20, 220, "LIGHTING LAYOUT - SCALE 1:100", size=9.0),
+        # Horizontal circuit 1R/DB-G-1L: (50,100) -> (100,100) -> (150,100) = 100 mm = 10.0 m
+        _pdf_circle(50, 100, 1.8),
+        _pdf_text(50, 104, "D01", size=5.5),
+        _pdf_circle(150, 100, 1.8),
+        _pdf_text(150, 104, "D01", size=5.5),
+        _pdf_line(50, 100, 100, 100),
+        _pdf_line(100, 100, 150, 100),
+        _pdf_text(62, 95, "1R/DB-G-1L", size=5.5),
+        # Vertical circuit 1Y/DB-G-1L: (100,50) -> (100,100) -> (100,150) = 100 mm = 10.0 m (4 segments meet at (100,100))
+        _pdf_circle(100, 50, 1.8),
+        _pdf_text(104, 50, "D02", size=5.5),
+        _pdf_circle(100, 150, 1.8),
+        _pdf_text(104, 150, "D02", size=5.5),
+        _pdf_line(100, 50, 100, 100),
+        _pdf_line(100, 100, 100, 150),
+        _pdf_text(103, 128, "1Y/DB-G-1L", size=5.5, deg=90.0),
+    ]
+    pdf_p = _write_flat_pdf(tmp_path / "X_Crossing_4Seg.pdf", 250.0, 250.0, "".join(s))
+    ad = PDFAdapter([pdf_p])
+    items, _, texts = ad.extract_entities()
+    disc = analyze_flattened_electrical_pdf(
+        items=items,
+        texts=texts,
+        style_signatures=ad.get_style_signatures(),
+        unit_scale_to_m=0.100,
+        force_active=True,
+    )
+    assert all(not c.is_ambiguous for c in disc.traced_circuits)
+    by_tag = {(c.panel_id, c.circuit_no): c for c in disc.traced_circuits}
+    assert ("DB-G-1L", "1 R") in by_tag and ("DB-G-1L", "1 Y") in by_tag
+    assert abs(by_tag[("DB-G-1L", "1 R")].drawn_length_m - 10.0) <= 0.05
+    assert abs(by_tag[("DB-G-1L", "1 Y")].drawn_length_m - 10.0) <= 0.05
+
+
+def test_monochrome_black_normal_homerun_stub_never_merges_with_emergency_dashed(tmp_path: Path) -> None:
+    """Regression #4: Monochrome BLACK Normal homerun stub touching a shared fixture MUST NOT merge Normal SOLID with Emergency DASHED."""
+    from openqto.adapters.pdf_adapter import PDFAdapter
+
+    s: list[str] = [
+        "0 0 0 RG 0 0 0 rg 0.57 w\n",
+        _pdf_text(20, 220, "LIGHTING LAYOUT - SCALE 1:100", size=9.0),
+        # Shared fixture at (60,120) + Normal fixture at (106,120) + Emergency fixture at (60,120)->(60,34)
+        _pdf_circle(60, 120, 1.8),
+        _pdf_text(63, 123, "D01", size=5.5),
+        _pdf_circle(106, 120, 1.8),
+        _pdf_text(106, 124, "D01", size=5.5),
+        _pdf_circle(60, 34, 1.8),
+        _pdf_text(64, 34, "D02", size=5.5),
+        # Normal SOLID circuit (4.6 m run + 6 mm BLACK filled homerun stub at shared fixture (60,120), short tag "1R")
+        _pdf_line(60, 120, 106, 120),
+        _pdf_line(54, 120, 60, 120),
+        _pdf_triangle(52.5, 120, 180.0),
+        _pdf_text(44, 124, "1R/DB-G-1L", size=5.5),
+        # Emergency DASHED circuit (8.6 m exploded-dash) touching the same fixture (60,120)
+        _pdf_exploded_dashed_polyline([(60, 120), (60, 34)], dash_mm=1.6, gap_mm=1.4),
+        _pdf_text(63, 68, "1R/EDB-G-01", size=5.5, deg=90.0),
+        # Second monochrome shared fixture pair with UNQUALIFIED short tag "3R" (tests 1-edge guard without explicit DB!)
+        _pdf_circle(160, 180, 1.8),
+        _pdf_text(163, 183, "D01", size=5.5),
+        _pdf_circle(206, 180, 1.8),
+        _pdf_text(206, 184, "D01", size=5.5),
+        _pdf_circle(160, 150, 1.8),
+        _pdf_text(163, 150, "D02", size=5.5),
+        _pdf_line(160, 180, 206, 180),
+        _pdf_line(154, 180, 160, 180),
+        _pdf_triangle(152.5, 180, 180.0),
+        _pdf_text(147, 184, "3R", size=5.5),
+        _pdf_exploded_dashed_polyline([(160, 180), (160, 150)], dash_mm=1.6, gap_mm=1.4),
+        _pdf_text(163, 158, "3R/EDB-G-01", size=5.5, deg=90.0),
+        # Also verify an isolated 1-edge short (5 mm) dark emergency arrow stub on a DASHED-only fixture still attaches cleanly!
+        _pdf_circle(160, 110, 1.8),
+        _pdf_text(160, 114, "D03", size=5.5),
+        _pdf_circle(200, 110, 1.8),
+        _pdf_text(200, 114, "D03", size=5.5),
+        _pdf_exploded_dashed_polyline([(160, 110), (200, 110)], dash_mm=1.6, gap_mm=1.4),
+        _pdf_line(155, 110, 160, 110),
+        _pdf_triangle(153.5, 110, 180.0),
+        _pdf_text(145, 115, "2R/EDB-G-01", size=5.5),
+    ]
+    pdf_p = _write_flat_pdf(tmp_path / "Monochrome_Shared_Fixture.pdf", 250.0, 250.0, "".join(s))
+    ad = PDFAdapter([pdf_p])
+    items, _, texts = ad.extract_entities()
+    disc = analyze_flattened_electrical_pdf(
+        items=items,
+        texts=texts,
+        style_signatures=ad.get_style_signatures(),
+        unit_scale_to_m=0.100,
+        force_active=True,
+    )
+    assert all(not c.is_ambiguous for c in disc.traced_circuits)
+    by_tag = {(c.panel_id, c.circuit_no): c for c in disc.traced_circuits}
+    assert ("DB-G-1L", "1 R") in by_tag
+    assert ("EDB-G-01", "1 R") in by_tag
+    assert ("EDB-G-01", "2 R") in by_tag
+    assert ("EDB-G-01", "3 R") in by_tag
+    assert any(c.circuit_no == "3 R" and c.wire_style == "SOLID" for c in disc.traced_circuits)
+    assert by_tag[("DB-G-1L", "1 R")].wire_style == "SOLID"
+    assert by_tag[("EDB-G-01", "1 R")].wire_style == "DASHED"
+    assert abs(by_tag[("DB-G-1L", "1 R")].drawn_length_m - 5.20) <= 0.15
+    assert abs(by_tag[("EDB-G-01", "1 R")].drawn_length_m - 8.60) <= 0.15
+    assert by_tag[("EDB-G-01", "2 R")].has_homerun_arrow is True
+
+
+def test_compact_text_stream_preserves_cross_chunk_ctm_and_embedded_et_string(tmp_path: Path) -> None:
+    """Regression #5: Compact BT..ET projector preserves cross-chunk cm CTM and never truncates on string literal 'ET'."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=200.0 * MM_TO_PT, height=200.0 * MM_TO_PT)
+    font_ref = writer._add_object(
+        DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+    )
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): font_ref})})
+
+    # Chunk 1: CTM transform with NO BT and 0 q/Q
+    s1 = DecodedStreamObject()
+    s1.set_data(b"0.5 0 0 0.5 100 100 cm\n")
+    # Chunk 2: BT..ET block containing string literal "ET", escaped parens, and nested parens
+    s2 = DecodedStreamObject()
+    s2.set_data(
+        b"BT /F1 10 Tf 20 20 Td (PANEL ET 01) Tj 0 -15 Td (3B/EDB-G-02) Tj "
+        b"0 -15 Td (A (ET) \\) q) Tj ET\n"
+    )
+    page[NameObject("/Contents")] = ArrayObject([writer._add_object(s1), writer._add_object(s2)])
+    pdf_p = tmp_path / "CrossChunk_CTM_ET.pdf"
+    with pdf_p.open("wb") as fh:
+        writer.write(fh)
+
+    reader = PdfReader(str(pdf_p))
+    cb = tuple(float(x) for x in reader.pages[0].cropbox)
+    full_spans = _extract_spans_pypdf_fallback(reader, 1, cb, 1.0, 0)
+    compact_bytes = _extract_compact_text_stream_bytes(reader.pages[0])
+    compact_spans = _extract_spans_pypdf_fallback(reader, 1, cb, 1.0, 0, compact_stream_bytes=compact_bytes)
+
+    assert len(full_spans) == len(compact_spans) == 3
+    for fs, cs in zip(full_spans, compact_spans, strict=True):
+        assert fs.text == cs.text
+        assert abs(fs.x0_mm - cs.x0_mm) < 0.01
+        assert abs(fs.y0_mm - cs.y0_mm) < 0.01
+    texts = [s.text for s in compact_spans]
+    assert "PANEL ET 01" in texts
+    assert "3B/EDB-G-02" in texts
+    assert "A (ET) ) q" in texts
+
+
+def test_cli_separate_sheet_spec_rtl_localizes_phase2b_boq_rows(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression #6: Canonical CLI --sheet-spec with rtl:true (absent from mapping.json) localizes all Phase 2B BOQ rows."""
+    pkt = _build_calibrated_multi_wing_flattened_packet(tmp_path)
+    out_dir = tmp_path / "QTO_SepSpec_AR"
+    work_dir = out_dir / ".openqto_work"
+    work_dir.mkdir(parents=True)
+    insp_p = work_dir / "inspection.json"
+    map_p = work_dir / "mapping.json"
+    spec_p = work_dir / "ar_spec.json"
+
+    assert cli_main(["inspect", str(pkt["plan"]), "--ref", str(pkt["db"]), "--ref", str(pkt["legend"]), "-o", str(insp_p)]) == 0
+    _ = capsys.readouterr()
+    insp = json.loads(insp_p.read_text(encoding="utf-8"))
+    disps = {lp["name"]: {"status": "EXCLUDED"} for lp in insp["layers_or_classes"]}
+
+    # Explicitly OMIT sheet_spec from mapping.json and pass it strictly via --sheet-spec
+    map_p.write_text(
+        json.dumps(
+            {
+                "inspection_id": insp["inspection_id"],
+                "source_sha256": insp["source_sha256"],
+                "reference_sha256s": [rf["sha256"] for rf in insp["reference_files"]],
+                "unit_scale_to_m": 0.100,
+                "mom_standard": "POMI",
+                "coding_system": "CSI_MASTERFORMAT",
+                "electrical_system_split": True,
+                "approval": {"status": "APPROVED", "mode": "STRICT_EITL", "authorized_by": "QS", "confirmation_statement": "OK"},
+                "flattened_pdf_electrical": {
+                    "enabled": True,
+                    "gallery_confirmed": True,
+                    "zone_db_bindings": {"ZONE_1": "DB-G-1L", "ZONE_2": "DB-G-2L"},
+                    "auto_emit_symbol_counts": True,
+                    "auto_emit_traced_circuits": True,
+                },
+                "dispositions": disps,
+            }
+        ),
+        encoding="utf-8",
+    )
+    spec_p.write_text(
+        json.dumps({"rtl": True, "sheet_title": "حصر_الكهرباء", "banner_title": "حصر الإنارة"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert cli_main(
+        [
+            "calculate",
+            str(pkt["plan"]),
+            "--ref",
+            str(pkt["db"]),
+            "--ref",
+            str(pkt["legend"]),
+            "--inspection",
+            str(insp_p),
+            "--mapping",
+            str(map_p),
+            "--sheet-spec",
+            str(spec_p),
+            "--out-dir",
+            str(out_dir),
+        ]
+    ) == 0
+    _ = capsys.readouterr()
+
+    qto_res = json.loads((work_dir / "qto_result.json").read_text(encoding="utf-8"))
+    p2b_groups = [g for g in qto_res["groups"] if (g.get("metadata") or {}).get("phase2b_auto_group")]
+    assert len(p2b_groups) >= 8
+    for g in p2b_groups:
+        assert g["discipline"] == "أعمال كهربائية", f"Unlocalized discipline: {g}"
+        assert g["location_storey"] != "Main Level", f"Unlocalized location: {g}"
+        assert re.search(r"[\u0600-\u06FF]", g["title"]), f"Unlocalized Phase 2B title: {g['title']}"
+        assert re.search(r"[\u0600-\u06FF]", g["dimension_source"]), f"Unlocalized dim source: {g['dimension_source']}"
+        assert re.search(r"[\u0600-\u06FF]", g["decision_source"]), f"Unlocalized dec source: {g['decision_source']}"
+
+
+def test_outlined_text_zero_bt_pdf_skips_pypdf_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression #8: Pure-vector 0-BT CAD PDF under 6 MB MUST skip _extract_spans_pypdf_fallback (call_count == 0)."""
+    import openqto.pdf_text as pdf_text_mod
+
+    vec_stream = "0 0 0 RG 0.5 w\n" + "".join(_pdf_line(10.0, 10.0 + i * 2.0, 150.0, 10.0 + i * 2.0) for i in range(40))
+    pdf_p = _write_flat_pdf(tmp_path / "PureVector_NoText.pdf", 200.0, 200.0, vec_stream)
+    reader = PdfReader(str(pdf_p))
+    cb = tuple(float(x) for x in reader.pages[0].cropbox)
+
+    call_count = 0
+    orig_fn = pdf_text_mod._extract_spans_pypdf_fallback
+
+    def _spy(*args: object, **kwargs: object) -> list[object]:
+        nonlocal call_count
+        call_count += 1
+        return orig_fn(*args, **kwargs)  # type: ignore[arg-type,return-value]
+
+    monkeypatch.setattr(pdf_text_mod, "_extract_spans_pypdf_fallback", _spy)
+    spans, decoded, _ = extract_pdf_page_texts(pdf_p, reader, 1, cb, 1.0, 0)
+    assert spans == []
+    assert decoded == []
+    assert call_count == 0
+
+
+def test_db_family_key_never_collides_distinct_normal_dbs() -> None:
+    """Regression #9: Distinct Normal DBs sharing a trailing digit (DB-N-01 vs DB-S-01) stay separate zones."""
+    from openqto._geom_compat import LineString
+    from openqto.intelligence import DecodedTextEntity
+
+    assert _db_family_key("DB-N-01") != _db_family_key("DB-S-01")
+    assert _db_family_key("DB-N-01") == _db_family_key("EDB-N-01")
+    assert _db_family_key("DB-G-1L") == _db_family_key("EDB-G-01")
+    assert _db_family_key("DB-1") == _db_family_key("CBS-01")
+
+    texts = [
+        DecodedTextEntity(
+            handle="T1", layer="PDF_TEXT", text="DB-N-01", x=60.0, y=150.0, height=3.0,
+            is_readable=True, is_arabic=False, encoding_method="test",
+        ),
+        DecodedTextEntity(
+            handle="T2", layer="PDF_TEXT", text="DB-S-01", x=260.0, y=150.0, height=3.0,
+            is_readable=True, is_arabic=False, encoding_method="test",
+        ),
+    ]
+    divider = LineString([(160.0, 20.0), (160.0, 260.0)])
+    zones, seeds = detect_db_zones(texts, [divider])
+    assert len(zones) == 2
+    norm_dbs = {z.proposed_normal_db for z in zones}
+    assert norm_dbs == {"DB-N-01", "DB-S-01"}
+
+    # Short tag in North wing without engineer confirmation MUST NOT fire SINGLE_DB_INFERRED!
+    pid, zid, status = resolve_short_tag_zone_binding((80.0, 120.0), "SOLID", zones, seeds, [divider])
+    assert pid == ""
+    assert zid != ""
+    assert status == "ZONE_PROPOSED_UNCONFIRMED"
+
+    # Also verify two distinct Normal panels that normalize similarly (DB-1 vs NDB-1) never merge into one zone
+    texts_same = [
+        DecodedTextEntity(
+            handle="T3", layer="PDF_TEXT", text="DB-1", x=60.0, y=150.0, height=3.0,
+            is_readable=True, is_arabic=False, encoding_method="test",
+        ),
+        DecodedTextEntity(
+            handle="T4", layer="PDF_TEXT", text="NDB-1", x=260.0, y=150.0, height=3.0,
+            is_readable=True, is_arabic=False, encoding_method="test",
+        ),
+    ]
+    zones_same, _ = detect_db_zones(texts_same, [divider])
+    assert len(zones_same) == 2
+    assert {z.proposed_normal_db for z in zones_same} == {"DB-1", "NDB-1"}
+
+
+def test_paginated_visual_gallery_and_arabic_compound_mixing_localization(tmp_path: Path) -> None:
+    """Regressions QA-02 & QA-05: gallery paginates >16 clusters with 0 hidden tiles; Arabic mixing strings fully localized."""
+    from openqto.electrical_pdf import (
+        DiscoveredSymbolCluster,
+        DiscoveredSymbolInstance,
+        FlattenedElectricalDiscoveryResult,
+        SymbolDescriptor,
+    )
+    from openqto.excel_renderer import _localize_electrical_system
+    from openqto.visualizer import render_flattened_electrical_proofs
+
+    assert _localize_electrical_system("Normal (SOLID) on Emergency", is_rtl=True) == "عادي (متصل) على طوارئ"
+    assert _localize_electrical_system("Emergency (DASHED) on Normal", is_rtl=True) == "طوارئ (متقطع) على عادي"
+    assert _localize_electrical_system("CBS on Emergency", is_rtl=True) == "بطارية مركزية (CBS) على طوارئ"
+
+    desc = SymbolDescriptor(4.0, 4.0, 1.0, 1, 1, 12.0, 12.0, 0.05, 0.2, False, False, 0.0)
+    clusters = []
+    instances = []
+    for k in range(1, 21):
+        cid = f"SYM_U{k:02d}"
+        iid = f"SYMI_{k:04d}"
+        clusters.append(
+            DiscoveredSymbolCluster(
+                cluster_id=cid,
+                cluster_no=k,
+                label=f"Untagged Fixture ({cid})",
+                type_code="",
+                count=2,
+                is_switch=False,
+                is_panel=False,
+                discovery_mode="VISUAL_GALLERY",
+                representative_descriptor=desc,
+                instance_ids=[iid],
+            )
+        )
+        instances.append(
+            DiscoveredSymbolInstance(
+                instance_id=iid,
+                cluster_id=cid,
+                label=f"Untagged Fixture ({cid})",
+                type_code="",
+                is_switch=False,
+                is_panel=False,
+                centroid_mm=(k * 10.0, 20.0),
+                bbox_mm=(k * 10.0 - 2.0, 18.0, k * 10.0 + 2.0, 22.0),
+                rotation_deg=0.0,
+                descriptor=desc,
+                item_handles=[],
+            )
+        )
+    disc = FlattenedElectricalDiscoveryResult(
+        active=True,
+        discovery_mode="VISUAL_GALLERY",
+        unit_scale_to_m=0.100,
+        symbol_clusters=clusters,
+        symbol_instances=instances,
+    )
+    imgs = render_flattened_electrical_proofs(all_items=[], discovery=disc, unit_scale_to_m=0.100, out_dir=tmp_path)
+    assert "symbol_gallery" in imgs and Path(imgs["symbol_gallery"]).is_file()
+    assert "symbol_gallery_p2" in imgs and Path(imgs["symbol_gallery_p2"]).is_file()
