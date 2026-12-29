@@ -279,6 +279,7 @@ class DrawingIntelligence:
     unit_evidence: dict[str, Any] = field(default_factory=dict)
     pdf_calibration: dict[str, Any] = field(default_factory=dict)
     block_attributes: list[dict[str, Any]] = field(default_factory=list)
+    electrical_pdf_discovery: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

@@ -115,6 +115,7 @@ class PDFAdapter(BaseQTOAdapter):
         self._layer_source_kind: dict[str, str] = {}
         self._layer_confidence: dict[str, tuple[str, float | None]] = {}
         self._off_ocgs: set[str] = set()
+        self._electrical_pdf_discovery: Any = None
         self._parsed = False
         self._elapsed_sec = 0.0
 
@@ -154,6 +155,23 @@ class PDFAdapter(BaseQTOAdapter):
             for local_p in range(1, n_pages_doc + 1):
                 global_page_idx += 1
                 x_off = x_cursor_mm
+                # Extract PDF text spans BEFORE allocating 50k-85k vector Shapely objects so PDFium/text
+                # temporary buffers and the vector stream peak never overlap in RAM!
+                page_obj_pre = reader.pages[local_p - 1]
+                pre_cb = tuple(float(x) for x in page_obj_pre.cropbox)
+                pre_uu = float(page_obj_pre.get("/UserUnit", 1.0) or 1.0)
+                pre_rot = int(page_obj_pre.get("/Rotate", 0) or 0)
+                pre_spans, pre_decoded, pre_enc_stats = extract_pdf_page_texts(
+                    src_path,
+                    reader,
+                    local_p,
+                    (pre_cb[0], pre_cb[1], pre_cb[2], pre_cb[3]),
+                    pre_uu,
+                    pre_rot,
+                    x_offset_mm=x_off,
+                )
+                gc.collect()
+
                 vd: PDFPageVectorData = parse_pdf_page_vectors(
                     reader,
                     local_p,
@@ -164,20 +182,10 @@ class PDFAdapter(BaseQTOAdapter):
                 self._off_ocgs.update(vd.off_ocg_names)
                 self._style_signatures.update(vd.style_signatures)
 
-                vec_spans, vec_decoded, enc_stats = extract_pdf_page_texts(
-                    src_path,
-                    reader,
-                    local_p,
-                    (vd.crop_box_pt[0], vd.crop_box_pt[1], vd.crop_box_pt[2], vd.crop_box_pt[3]),
-                    vd.user_unit,
-                    vd.rotate_deg,
-                    x_offset_mm=x_off,
-                    raw_text_op_count=vd.raw_text_op_count,
-                )
+                vec_spans, vec_decoded, enc_stats = pre_spans, pre_decoded, pre_enc_stats
                 for k, v in enc_stats.items():
                     enc_acc[k] += v
 
-                # Reclaim raw PDF stream & PdfReader buffers before PDFium rasterization on dense sheets
                 if vd.raw_path_op_count >= 100_000:
                     if local_p == n_pages_doc and len(vd.images) == 0:
                         reader.close()
@@ -883,6 +891,10 @@ class PDFAdapter(BaseQTOAdapter):
                         "raw_path_op_count": vd.raw_path_op_count,
                         "raw_text_op_count": vd.raw_text_op_count,
                         "clipped_out_count": vd.clipped_out_count,
+                        "foreground_item_count": vd.foreground_item_count,
+                        "background_item_count": vd.background_item_count,
+                        "foreground_truncated_count": vd.foreground_truncated_count,
+                        "background_truncated_count": vd.background_truncated_count,
                         "form_xobject_count": vd.form_xobject_count,
                         "effective_dpi": rast.effective_dpi,
                         "skew_deg_corrected": round(rast.skew_deg_corrected, 3),
@@ -919,6 +931,14 @@ class PDFAdapter(BaseQTOAdapter):
     def get_page_records(self) -> list[dict[str, Any]]:
         self._ensure_parsed()
         return list(self._page_records)
+
+    def get_electrical_pdf_discovery(self) -> Any:
+        self._ensure_parsed()
+        return self._electrical_pdf_discovery
+
+    def get_style_signatures(self) -> dict[str, str]:
+        self._ensure_parsed()
+        return dict(self._style_signatures)
 
     def inspect(self) -> CanonicalInspection:
         self._ensure_parsed()
@@ -1044,7 +1064,7 @@ class PDFAdapter(BaseQTOAdapter):
 
             pair_ratio = 0.0
             wall_thks: list[float] = []
-            if lines_and_curves:
+            if lines_and_curves and lname != "PDF_OUTLINED_TEXT":
                 if len(lines_and_curves) <= 4000:
                     pw_l, ov, _ = compute_paired_wall_centerlines_from_items(
                         lines_and_curves,
@@ -1173,8 +1193,32 @@ class PDFAdapter(BaseQTOAdapter):
         }
 
         from ..electrical import enrich_electrical_schedules
+        from ..electrical_pdf import analyze_flattened_electrical_pdf, has_flattened_electrical_cues
 
         defects.extend(enrich_electrical_schedules(self._page_schedules))
+
+        # Phase 2B Flattened-PDF Electrical Symbol Discovery & Drawn Circuit Graph Tracing
+        # Auto-activates strictly on flattened (0-OCG) vector electrical plans; clean OCG-layered plans keep
+        # Phase 2A explicit OCG layer precision (and can still opt in via flattened_pdf_electrical.enabled=true).
+        # Fast O(N_text) gate skips non-electrical architectural/structural PDFs with 0.000% overhead or delta.
+        elec_pdf_summary: dict[str, Any] = {}
+        has_flattened_vector_plan = any(
+            str(pr.get("page_mode") or "") != "SCANNED_RASTER"
+            and not bool(pr.get("has_ocg_layers", False))
+            and str(pr.get("sheet_role") or "") in ("PLAN", "DETAIL_OR_NTS", "UNKNOWN")
+            for pr in self._page_records
+        )
+        if has_flattened_vector_plan and has_flattened_electrical_cues(items, texts, self._page_schedules):
+            disc = analyze_flattened_electrical_pdf(
+                items=items,
+                texts=texts,
+                style_signatures=self._style_signatures,
+                schedules=self._page_schedules,
+                unit_scale_to_m=rep_scale,
+            )
+            if disc.active:
+                self._electrical_pdf_discovery = disc
+                elec_pdf_summary = disc.to_summary_dict()
 
         intel = DrawingIntelligence(
             spot_levels=spot_levels[:60],
@@ -1186,6 +1230,7 @@ class PDFAdapter(BaseQTOAdapter):
             dimension_checks=[],
             unit_evidence=unit_ev,
             pdf_calibration=pdf_cal_summary,
+            electrical_pdf_discovery=elec_pdf_summary,
         )
 
         caps = probe_pdf_capabilities()
