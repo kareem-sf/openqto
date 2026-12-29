@@ -43,7 +43,7 @@ Your agent reads [`llms.txt`](llms.txt) and [`skills/openqto/SKILL.md`](skills/o
 <details>
 <summary>Offline browser chat fallback (if ChatGPT Web, Claude Web, or Gemini Web blocks GitHub)</summary>
 
-If your browser chat sandbox blocks outbound GitHub access, your agent will guide you in one step:
+If your browser chat sandbox blocks outbound GitHub access, use this 2-step offline fallback:
 
 1. Grab the latest offline skill bundle from the [**OpenQTO Releases page**](https://github.com/kareem-sf/openqto/releases/latest) (keep it zipped).
 2. Drop it directly into your chat (or upload it once in your app's **Skills** / **Project** files) alongside your `.dwg`, `.dxf`, `.pdf`, or `.ifc` drawing and write:
