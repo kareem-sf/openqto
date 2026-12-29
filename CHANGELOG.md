@@ -2,6 +2,26 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.8] - 2026-12-29
+
+### Added
+- **Mandatory 4-Tier Quantity Provenance (`Measured` / `Calculated` / `Estimated` / `Unresolved`)**:
+  - Added explicit provenance classification to every JSON row, group summary, and Excel workbook (`Provenance` / `مصدر الكمية`) across AutoCAD, PDF, and IFC takeoffs, with `Estimated` hard-locked to `0` rows by an engine invariant (`assert_zero_estimated_provenance`) and `Unresolved` items quarantined at `0.00` guessed quantity (`openqto/models.py`, `openqto/calculator.py`, `openqto/excel_renderer.py`, `openqto/cli.py`).
+- **Automated 6-Check Pre-Delivery Electrical Validation Gate (Soft Gate) & Dedicated Live-Formula Excel Tab**:
+  - Evaluates all 6 pre-delivery electrical integrity checks (`UNASSIGNED_SYMBOL`, `UNLINKED_CIRCUIT_TO_DB`, `MISSING_PLAN_CIRCUIT`, `HOMERUN_NOT_DRAWN` / `INCOMPLETE_OR_ESTIMATED_ROUTE` with `0.00 m` added, `CIRCUIT_POINT_COUNT_MISMATCH` with compound luminaire parsing, and `SYSTEM_TYPE_MIXING` permitting self-contained battery-pack emergency luminaires on normal lighting circuits) and exports an inspectable workbook with a dedicated English (`Pre-Delivery Validation`) or Arabic RTL (`التحقق_قبل_التسليم`) tab driven by live `=COUNTIFS` / `=SUMIFS` / `=IF` formulas and clickable `proofs/...` overlays (`openqto/electrical.py`, `openqto/visualizer.py`, `openqto/excel_renderer.py`).
+  - Added three new color-coded visual proof overlays: `UNLINKED_CIRCUIT_TO_DB`, `SYSTEM_TYPE_MIXING`, and `DB_SCHEDULE_UNEXTRACTED`, while omitting the electrical validation tab cleanly on non-electrical workbooks.
+- **Hardened Real-World Excel-Exported TPN DB Load Schedule Parser & Unextracted Fail-Safe**:
+  - Upgraded bordered vector-grid schedule reconstruction and pure-Python `pypdf` span splitting for multi-row merged headers (`RCBO`, `WIRE SIZE (mm2) CU/PVC`, `CONTROLLED BY`, `LOAD (WATT) [R | Y | B]`), header-inherited bare `mm2` specs requiring explicit phase/pole evidence (row-level poles overriding headers), 3-phase `Section + Phase` circuit IDs (`1 R`..`12 B`), `FUTURE LOAD` spares, and compound luminaire count expressions, achieving exact byte-for-byte SHA-256 parity between bare `pypdf` and `pypdfium2` (`openqto/pdf_text.py`, `openqto/electrical.py`).
+  - Added fail-safe `DB_SCHEDULE_UNEXTRACTED` quarantine so a `0`-circuit `GENERIC` DB fallback raises `ACTION REQUIRED` / `Unresolved` instead of false `PASS`.
+
+### Changed
+- Updated `skills/openqto/SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `skills/openqto/references/mapping_and_sheetspec.md`, `README.md`, `README.ar.md`, and `llms.txt` with plain-language Pre-Delivery Readiness Summary reporting, 4-tier provenance rules, Soft Gate guidance, self-contained emergency luminaire permissions, and honest Phase 2A granularity disclosures.
+
+### Fixed
+- **Excel Formula-Injection Safety & Mixed-Unit Provenance Formulas**: Routed all non-formula BOQ text cells through safe text escaping (`0` injected formula cells) and auto-inserted the `unit` column next to `net_qty` in single-sheet workbooks when omitted by custom specs so mixed-unit `=COUNTIFS` / `=SUMIFS` provenance totals never double-count.
+- **Arabic RTL Unresolved Localization & Multi-Floor Summary Consistency**: Localized `Unresolved` BOQ rows, `التحقق_قبل_التسليم`, and `QA Flags` details on Arabic RTL workbooks while preserving unified Arabic discipline totals on multi-floor `Summary` (`ملخص_الحصر`) with zero `Main` level leaks.
+- **Non-Electrical Drawing Grid & Layer-Name Guards**: Tightened bordered-table geometry, sub-header filters, and trailing token boundaries so legends, revision blocks, architectural/door/finish schedules, and layers such as `A-DETAIL` or `A-DOOR-SWING` never trigger false electrical flags (`48 / 48` PDF corpus view-scale, calibration, and vector-geometry parity preserved at `0.000000%` max delta).
+
 ## [0.0.7] - 2026-12-29
 
 ### Added
