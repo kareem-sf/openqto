@@ -640,7 +640,30 @@ def reconstruct_pdf_schedules(
             return True
         return len(non_empty) <= 2 and _row_kw_hits(non_empty) == 0
 
-    def _looks_like_subheader_row(row_vals: list[str]) -> bool:
+    _subheader_part_re = re.compile(
+        r"^(?:"
+        r"[RYB]|L[123]|N|PE|BY|NO\.?|NOS\.?|QTY\.?|PHASE|PH\.?|UNIT|REF\.?|ID|"
+        r"SIZE|TYPE|RATING|LOAD|TOTAL|AMPS?|WATTS?|KW|KVA|VA|MM|MM2|MM²|M|M2|M3|CM|FT|IN|"
+        r"CU/PVC|CU/XLPE|PVC|XLPE|SWA|EMT|CPC|ECC|EARTH|CONDUIT|WIRE|CABLE|"
+        r"[1234]P|SP|DP|TP|TPN|\d+mA|"
+        r"\([A-Za-z0-9/.,\- ]{1,18}\)|"
+        r"الطور|فاز|مقاس|العدد|الوحدة|أمبير|امبير|وات|مم2|مم²|م"
+        r")$",
+        re.IGNORECASE,
+    )
+    _strict_unit_phase_cell_re = re.compile(
+        r"^(?:[RYB]|L[123]|N|PE|\([A-Za-z0-9/.,\- ]{1,18}\)|MM|MM2|MM²|M|M2|M3|CM|FT|IN|"
+        r"AMPS?|WATTS?|KW|KVA|VA|NO\.?|NOS\.?|QTY\.?|UNIT|PHASE|PH\.?|الطور|فاز|الوحدة|مم2|مم²|م)$",
+        re.IGNORECASE,
+    )
+
+    def _is_subheader_cell(val: str) -> bool:
+        parts = re.findall(r"\([^)]+\)|[^\s,;]+", val.strip())
+        if not parts or len(parts) > 4:
+            return False
+        return all(bool(_subheader_part_re.fullmatch(p)) for p in parts)
+
+    def _looks_like_subheader_row(row_vals: list[str], hdr_cells: list[str] | None = None) -> bool:
         non_empty = [v.strip() for v in row_vals if v.strip()]
         if not non_empty:
             return False
@@ -652,13 +675,17 @@ def reconstruct_pdf_schedules(
             return False
         if any(re.fullmatch(r"\d+(?:\.\d+)?", v) for v in non_empty):
             return False
-        sub_tokens = sum(
-            1
-            for v in non_empty
-            if re.fullmatch(r"(?:[RYB]|L[123]|BY|\([A-Za-z0-9/ ]+\)|CU/PVC|XLPE|SIZE\s*\(mm2\)|2P,?\s*\d+mA|PHASE|NO\.?|QTY)", v, re.IGNORECASE)
-            or _row_kw_hits([v]) >= 1
-        )
-        return sub_tokens >= max(1, math.ceil(len(non_empty) * 0.6))
+        sub_tokens = sum(1 for v in non_empty if _is_subheader_cell(v))
+        if hdr_cells is not None and len(hdr_cells) == len(row_vals):
+            fills_blank_parent = any(
+                row_vals[ci].strip() and not str(hdr_cells[ci] or "").strip() for ci in range(len(row_vals))
+            )
+            if len(non_empty) == len(row_vals) and not fills_blank_parent:
+                # Full-width row completely overlapping populated parent headers: accept ONLY pure unit/phase rows
+                return sub_tokens == len(non_empty) and all(
+                    bool(_strict_unit_phase_cell_re.fullmatch(v)) for v in non_empty
+                )
+        return sub_tokens >= max(1, math.ceil(len(non_empty) * 0.75))
 
     grid_bubble_re = re.compile(r"^(?:[A-Z]{1,2}|\d{1,2})$")
     bordered_candidates: list[tuple[float, Polygon, ExtractedSchedule]] = []
@@ -698,17 +725,23 @@ def reconstruct_pdf_schedules(
             continue
 
         # General physical filter: real engineering schedule rows are 3-22 mm tall on paper;
-        # giant bays (median > 22 mm or sparse bays > 45 mm) are structural column grids / sheet frames!
+        # giant bays (median > 22 mm, sparse bays > 45 mm, or huge empty drawing gaps > 60 mm) are floor plans / frames!
         row_heights = [ys[ri] - ys[ri + 1] for ri in range(len(ys) - 1)]
         med_row_h = sorted(row_heights)[len(row_heights) // 2]
-        if med_row_h > 22.0 or (len(row_heights) <= 6 and max(row_heights) > 45.0):
+        if med_row_h > 22.0 or max(row_heights) > 60.0 or (len(row_heights) <= 6 and max(row_heights) > 45.0):
             continue
 
-        # Accept vertical column borders covering >= 25% of table height (handles top title banners & bottom totals!)
+        # Require vertical column borders covering >= 45% of table height (prevents merging separate stacked tables or plan walls);
+        # compact tables (h <= 85 mm) with full-height outer box walls (>= 85% of h) may have top banners + totals leaving ~35-44% inner column height.
+        has_full_outer_walls = (
+            any(abs(vx - xmin) <= max(1.5, w * 0.04) and (min(vy1, ymax) - max(vy0, ymin)) >= 0.85 * h for vx, vy0, vy1 in vert_segs)
+            and any(abs(vx - xmax) <= max(1.5, w * 0.04) and (min(vy1, ymax) - max(vy0, ymin)) >= 0.85 * h for vx, vy0, vy1 in vert_segs)
+        )
+        min_vert_frac = 0.35 if (h <= 85.0 and has_full_outer_walls) else 0.45
         xs_raw = sorted(
             vx
             for vx, vy0, vy1 in vert_segs
-            if (xmin - w * 0.04) <= vx <= (xmax + w * 0.04) and (min(vy1, ymax) - max(vy0, ymin)) >= 0.25 * h
+            if (xmin - w * 0.04) <= vx <= (xmax + w * 0.04) and (min(vy1, ymax) - max(vy0, ymin)) >= min_vert_frac * h
         )
         xs: list[float] = []
         for vx in xs_raw:
@@ -801,7 +834,7 @@ def reconstruct_pdf_schedules(
         # Build header row (and merge an immediate continuation sub-header row if present)
         hdr_cells = list(matrix[start_r])
         data_start_r = start_r + 1
-        if data_start_r < len(matrix) - 1 and _looks_like_subheader_row(matrix[data_start_r]):
+        if data_start_r < len(matrix) - 1 and _looks_like_subheader_row(matrix[data_start_r], hdr_cells):
             sub_row = matrix[data_start_r]
             # Inherit parent group header (e.g. "LOAD (WATT)") across adjacent R/Y/B child sub-columns when blank above
             for ci in range(len(hdr_cells)):

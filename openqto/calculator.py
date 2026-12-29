@@ -81,6 +81,38 @@ def _tag_scope_provenance(
         )
 
 
+def _localized_unresolved_flag_label(eff_code: str, *, is_rtl: bool) -> str:
+    """Returns a clean plain-language QA flag title in Arabic (RTL) or English (LTR)."""
+    key = (eff_code or "").upper()
+    if is_rtl:
+        return {
+            "UNMATCHED_PLAN_CIRCUIT": "دائرة بالمخطط غير موجودة بجدول الأحمال",
+            "UNLINKED_CIRCUIT_TO_DB": "دائرة غير مربوطة بلوحة توزيع",
+            "MISSING_PLAN_CIRCUIT": "دائرة بجدول الأحمال مفقودة من المخطط",
+            "CIRCUIT_POINT_COUNT_MISMATCH": "اختلاف عدد النقاط بين المخطط وجدول الأحمال",
+            "UNASSIGNED_SYMBOL": "رمز كهربائي غير مربوط بدائرة",
+            "HOMERUN_NOT_DRAWN": "هوم ران غير مرسوم (0.00 م مضافة)",
+            "BROKEN_DRAWN_ROUTE": "انقطاع في المسار المرسوم",
+            "INCOMPLETE_OR_ESTIMATED_ROUTE": "مسار غير مكتمل (0.00 م مضافة)",
+            "SYSTEM_TYPE_MIXING": "خلط بين أنظمة العادي والطوارئ والبطارية المركزية",
+            "DB_SCHEDULE_UNEXTRACTED": "تعذر استخراج دوائر جدول الأحمال",
+            "UNPARSED_CONDUCTOR_SPEC": "توصيف موصل كهربائي غير مقروء",
+        }.get(key, key)
+    return {
+        "UNMATCHED_PLAN_CIRCUIT": "Unmatched Plan Circuit",
+        "UNLINKED_CIRCUIT_TO_DB": "Unlinked Circuit (No Parent DB)",
+        "MISSING_PLAN_CIRCUIT": "Missing Plan Circuit (In DB)",
+        "CIRCUIT_POINT_COUNT_MISMATCH": "Circuit Point Count Mismatch",
+        "UNASSIGNED_SYMBOL": "Unassigned Symbol",
+        "HOMERUN_NOT_DRAWN": "Homerun Not Drawn (0.00 m added)",
+        "BROKEN_DRAWN_ROUTE": "Broken Drawn Route",
+        "INCOMPLETE_OR_ESTIMATED_ROUTE": "Incomplete Route (0.00 m added)",
+        "SYSTEM_TYPE_MIXING": "System Type Mixing (N/E/CBS)",
+        "DB_SCHEDULE_UNEXTRACTED": "DB Load Schedule Unextracted",
+        "UNPARSED_CONDUCTOR_SPEC": "Unparsed Conductor Spec",
+    }.get(key, key)
+
+
 def _append_unresolved_qa_rows(
     *,
     qa_report: dict[str, Any],
@@ -89,6 +121,7 @@ def _append_unresolved_qa_rows(
     row_seq: int,
     group_prefix: str,
     location_default: str,
+    mapping: dict[str, Any] | None = None,
 ) -> int:
     """Surfaces quarantined electrical QA defects explicitly as Unresolved rows with strictly 0.00 guessed quantity."""
     if not qa_report.get("active"):
@@ -96,6 +129,50 @@ def _append_unresolved_qa_rows(
     qa_flags = [f for f in (qa_report.get("flags") or []) if isinstance(f, dict)]
     if not qa_flags:
         return row_seq
+
+    has_ar_group = any(
+        bool(re.search(r"[\u0600-\u06FF]", f"{g.discipline} {g.location_storey} {g.title}"))
+        for g in groups
+    )
+    is_rtl_hint = bool(((mapping or {}).get("sheet_spec") or {}).get("rtl", False)) or has_ar_group
+
+    # Inherit primary electrical discipline and location from mapped electrical groups (prevents EN/AR Summary splits)
+    elec_modes = {"electrical_device_drop", "electrical_section_riser", "electrical_circuit_wire"}
+    elec_disc_counts: dict[str, int] = defaultdict(int)
+    for g in groups:
+        d_txt = str(g.discipline or "").strip()
+        if not d_txt:
+            continue
+        dl = d_txt.lower()
+        if (
+            g.measurement_mode in elec_modes
+            or any(k in dl for k in ("elec", "كهرب", "mep"))
+            or bool((g.metadata or {}).get("electrical_system"))
+        ):
+            elec_disc_counts[d_txt] += 1
+    if elec_disc_counts:
+        elec_discipline = max(elec_disc_counts.items(), key=lambda kv: kv[1])[0]
+    else:
+        elec_discipline = "أعمال كهربائية" if is_rtl_hint else "Electrical"
+
+    elec_location = location_default
+    if elec_location == "Main Level":
+        loc_counts: dict[str, int] = defaultdict(int)
+        for g in groups:
+            l_txt = str(g.location_storey or "").strip()
+            if l_txt and l_txt != "Main Level":
+                loc_counts[l_txt] += 1
+        if loc_counts:
+            elec_location = max(loc_counts.items(), key=lambda kv: kv[1])[0]
+        elif is_rtl_hint:
+            elec_location = "المستوى الرئيسي"
+
+    dim_src_txt = (
+        "محجور بفحص ما قبل التسليم (كمية مخمنة 0.00)"
+        if is_rtl_hint
+        else "Quarantined Pre-Delivery Audit (0.00 guessed)"
+    )
+    dec_src_txt = "بوابة التحقق قبل التسليم" if is_rtl_hint else "Pre-Delivery Validation Soft Gate"
 
     overview_png = str(qa_report.get("overview_proof_image") or "").strip()
     route_codes = {"INCOMPLETE_OR_ESTIMATED_ROUTE", "UNPARSED_CONDUCTOR_SPEC"}
@@ -109,7 +186,8 @@ def _append_unresolved_qa_rows(
         lyr = str(fl.get("layer_or_class") or fl.get("schedule_id") or "")
         ref_lbl = f"{pid}/{cno}" if (pid and cno) else (cno or pid or lyr or fid)
         unit_str = "m" if fcode in route_codes else "No."
-        title_str = f"Unresolved - {eff_code} ({ref_lbl})"
+        flag_lbl = _localized_unresolved_flag_label(eff_code, is_rtl=is_rtl_hint)
+        title_str = f"غير محلول - {flag_lbl} ({ref_lbl})" if is_rtl_hint else f"Unresolved - {flag_lbl} ({ref_lbl})"
         gkey = f"{group_prefix}_UNRES_{fid}".strip("_")
         proof_img = str(fl.get("proof_image") or overview_png or "").strip()
         proof_rel = Path(proof_img).name if proof_img else ""
@@ -119,6 +197,7 @@ def _append_unresolved_qa_rows(
             "qa_flag_id": fid,
             "qa_flag_code": fcode,
             "qa_sub_code": fsub,
+            "qa_ref_label": ref_lbl,
             "sort_order": 950,
         }
         row_obj = QTOEntityRow(
@@ -126,8 +205,8 @@ def _append_unresolved_qa_rows(
             group_key=gkey,
             group_title=title_str,
             code=fid,
-            discipline="Electrical",
-            location_storey=location_default,
+            discipline=elec_discipline,
+            location_storey=elec_location,
             grid_ref="",
             room_ref="",
             layer_or_class=lyr or fid,
@@ -142,8 +221,8 @@ def _append_unresolved_qa_rows(
             deduction_qty=0.0,
             net_qty=0.0,
             unit=unit_str,
-            dimension_source="Quarantined Pre-Delivery Audit (0.00 guessed)",
-            decision_source="Pre-Delivery Validation Soft Gate",
+            dimension_source=dim_src_txt,
+            decision_source=dec_src_txt,
             proof_image_rel=proof_rel,
             notes=msg[:160],
             metadata=dict(u_meta),
@@ -155,8 +234,8 @@ def _append_unresolved_qa_rows(
                 group_key=gkey,
                 code=fid,
                 title=title_str,
-                discipline="Electrical",
-                location_storey=location_default,
+                discipline=elec_discipline,
+                location_storey=elec_location,
                 layer_or_class=lyr or fid,
                 measurement_mode="unresolved_quarantine",
                 unit=unit_str,
@@ -164,8 +243,8 @@ def _append_unresolved_qa_rows(
                 gross_total=0.0,
                 deduction_total=0.0,
                 net_total=0.0,
-                dimension_source="Quarantined Pre-Delivery Audit (0.00 guessed)",
-                decision_source="Pre-Delivery Validation Soft Gate",
+                dimension_source=dim_src_txt,
+                decision_source=dec_src_txt,
                 proof_images=[proof_img] if proof_img else [],
                 metadata=dict(u_meta),
                 quantity_provenance="Unresolved",
@@ -213,6 +292,17 @@ def _aggregate_pre_delivery_validation(
     passed = sum(1 for c in merged_checks if c["status"] == "PASS")
     failed = len(merged_checks) - passed
     sc_perm = sum(int(p.get("self_contained_emergency_permitted_count", 0) or 0) for p in active_pdvs)
+    health_keys = (
+        "schedules_found",
+        "electrical_db_schedules",
+        "active_circuits_extracted",
+        "spare_circuits_extracted",
+        "unextracted_db_schedules",
+    )
+    agg_health = {
+        hk: sum(int((p.get("db_schedule_health") or {}).get(hk, 0) or 0) for p in active_pdvs)
+        for hk in health_keys
+    }
     return {
         "active": True,
         "gate_mode": "SOFT_GATE",
@@ -222,7 +312,7 @@ def _aggregate_pre_delivery_validation(
         "total_checks": len(merged_checks),
         "granularity_scope": base.get("granularity_scope", "PHASE_2A_MAPPED_AND_SCHEDULE_REFS"),
         "granularity_disclosure": base.get("granularity_disclosure", ""),
-        "db_schedule_health": base.get("db_schedule_health", {}),
+        "db_schedule_health": agg_health,
         "self_contained_emergency_permitted_count": sc_perm,
         "checks": merged_checks,
         "provenance_summary": provenance_summary,
@@ -3549,6 +3639,7 @@ def _calculate_dxf(
                 row_seq=row_seq,
                 group_prefix=group_prefix,
                 location_default=location_default,
+                mapping=mapping,
             )
 
         _tag_scope_provenance(groups, ledger_rows)
