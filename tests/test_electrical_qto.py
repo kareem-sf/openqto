@@ -262,6 +262,10 @@ def _build_calibrated_electrical_packet(base_dir: Path) -> dict[str, Path]:
     return {"plan": plan_path, "section": section_path, "schedule": sched_path}
 
 
+def _has_libreoffice() -> bool:
+    return bool(shutil.which("libreoffice") or shutil.which("soffice"))
+
+
 def _recalc_libreoffice(xlsx_path: Path) -> openpyxl.Workbook:
     lo = shutil.which("libreoffice") or shutil.which("soffice")
     assert lo, "LibreOffice must be installed to verify live Excel recalculation"
@@ -685,10 +689,6 @@ def test_electrical_ground_truth_exact_accuracy_and_live_libreoffice_recalculati
             red_px = int(((arr[:, :, 0] > 180) & (arr[:, :, 1] < 80) & (arr[:, :, 2] < 80)).sum())
             assert red_px > 50, f"Proof {rel} has no red highlighted geometry"
 
-    # 3. Headless LibreOffice Live Recalculation + Dynamic Blue Mounting-Height Edit Test!
-    wb_v0 = _recalc_libreoffice(xlsx_path)
-    ws_v0 = wb_v0.active
-
     def _find_subtotal_val(ws: Any, title_prefix: str) -> float:
         # Locate Net Qty and Description columns (supports both English and Arabic RTL headers)
         net_c = None
@@ -710,29 +710,34 @@ def test_electrical_ground_truth_exact_accuracy_and_live_libreoffice_recalculati
                 return float(ws.cell(r, net_c).value)
         raise AssertionError(f"Could not find group row starting with {title_prefix!r}")
 
-    assert abs(float(ws_v0.cell(sw_param_row, 5).value) - 2.000) < 1e-6
-    assert abs(_find_subtotal_val(ws_v0, "Lighting Switches - Vertical Drops") - 8.000) < 1e-6
-    assert abs(_find_subtotal_val(ws_v0, "Lighting Circuit L1 - Conduit / Circuit Run") - 33.000) < 1e-6
-    assert abs(_find_subtotal_val(ws_v0, "Lighting Circuit L1 - Single-Core Wire") - 99.000) < 1e-6
-    assert abs(_find_subtotal_val(ws_v0, "Lighting Circuit L1 - CPC Earth Conductor") - 33.000) < 1e-6
-    assert abs(_find_subtotal_val(ws_v0, "SMDB Feeder Riser") - 8.800) < 1e-6
-    assert abs(_find_subtotal_val(ws_v0, "Sub-Main Feeder F1 - Multi-Core Cable") - 26.800) < 1e-6
+    # 3. Headless LibreOffice Live Recalculation + Dynamic Blue Mounting-Height Edit Test (when LibreOffice is installed)
+    if _has_libreoffice():
+        wb_v0 = _recalc_libreoffice(xlsx_path)
+        ws_v0 = wb_v0.active
 
-    # Mutate blue Mounting Elevation of SW_DROP from 1.20 -> 1.40 and recalculate in headless LibreOffice!
-    mutated_xlsx = tmp_path / "QTO_Takeoff_Edited.xlsx"
-    wb_edit = openpyxl.load_workbook(str(xlsx_path), data_only=False)
-    wb_edit.active.cell(sw_param_row, 4).value = 1.40
-    wb_edit.save(str(mutated_xlsx))
+        assert abs(float(ws_v0.cell(sw_param_row, 5).value) - 2.000) < 1e-6
+        assert abs(_find_subtotal_val(ws_v0, "Lighting Switches - Vertical Drops") - 8.000) < 1e-6
+        assert abs(_find_subtotal_val(ws_v0, "Lighting Circuit L1 - Conduit / Circuit Run") - 33.000) < 1e-6
+        assert abs(_find_subtotal_val(ws_v0, "Lighting Circuit L1 - Single-Core Wire") - 99.000) < 1e-6
+        assert abs(_find_subtotal_val(ws_v0, "Lighting Circuit L1 - CPC Earth Conductor") - 33.000) < 1e-6
+        assert abs(_find_subtotal_val(ws_v0, "SMDB Feeder Riser") - 8.800) < 1e-6
+        assert abs(_find_subtotal_val(ws_v0, "Sub-Main Feeder F1 - Multi-Core Cable") - 26.800) < 1e-6
 
-    wb_v1 = _recalc_libreoffice(mutated_xlsx)
-    ws_v1 = wb_v1.active
-    assert abs(float(ws_v1.cell(sw_param_row, 5).value) - 1.800) < 1e-6  # Drop_Per_Point: ABS(3.20 - 1.40) = 1.80
-    assert abs(_find_subtotal_val(ws_v1, "Lighting Switches - Vertical Drops") - 7.200) < 1e-6  # 4 * 1.80 = 7.20
-    assert abs(_find_subtotal_val(ws_v1, "Lighting Circuit L1 - Conduit / Circuit Run") - 32.200) < 1e-6  # 25 + 7.2 = 32.2
-    assert abs(_find_subtotal_val(ws_v1, "Lighting Circuit L1 - Single-Core Wire") - 96.600) < 1e-6  # 32.2 * 3 = 96.6
-    assert abs(_find_subtotal_val(ws_v1, "Lighting Circuit L1 - CPC Earth Conductor") - 32.200) < 1e-6  # 32.2 * 1 = 32.2
+        # Mutate blue Mounting Elevation of SW_DROP from 1.20 -> 1.40 and recalculate in headless LibreOffice!
+        mutated_xlsx = tmp_path / "QTO_Takeoff_Edited.xlsx"
+        wb_edit = openpyxl.load_workbook(str(xlsx_path), data_only=False)
+        wb_edit.active.cell(sw_param_row, 4).value = 1.40
+        wb_edit.save(str(mutated_xlsx))
 
-    # 4. Verify explicit optional termination_tail_m + Arabic RTL workbook recalculation
+        wb_v1 = _recalc_libreoffice(mutated_xlsx)
+        ws_v1 = wb_v1.active
+        assert abs(float(ws_v1.cell(sw_param_row, 5).value) - 1.800) < 1e-6  # Drop_Per_Point: ABS(3.20 - 1.40) = 1.80
+        assert abs(_find_subtotal_val(ws_v1, "Lighting Switches - Vertical Drops") - 7.200) < 1e-6  # 4 * 1.80 = 7.20
+        assert abs(_find_subtotal_val(ws_v1, "Lighting Circuit L1 - Conduit / Circuit Run") - 32.200) < 1e-6  # 25 + 7.2 = 32.2
+        assert abs(_find_subtotal_val(ws_v1, "Lighting Circuit L1 - Single-Core Wire") - 96.600) < 1e-6  # 32.2 * 3 = 96.6
+        assert abs(_find_subtotal_val(ws_v1, "Lighting Circuit L1 - CPC Earth Conductor") - 32.200) < 1e-6  # 32.2 * 1 = 32.2
+
+    # 4. Verify explicit optional termination_tail_m + Arabic RTL workbook formulas & recalculation
     tail_dir = tmp_path / "QTO_Electrical_Tail_AR"
     tail_map = _valid_electrical_mapping(insp, include_tail=True)
     tail_map["sheet_spec"] = {
@@ -754,31 +759,36 @@ def test_electrical_ground_truth_exact_accuracy_and_live_libreoffice_recalculati
     tail_map_p.write_text(json.dumps(tail_map, ensure_ascii=False, indent=2), encoding="utf-8")
     assert cli_main(["calculate", str(pkt["plan"]), "--ref", str(pkt["section"]), "--ref", str(pkt["schedule"]), "--inspection", str(insp_path), "--mapping", str(tail_map_p), "--out-dir", str(tail_dir)]) == 0
     _ = capsys.readouterr()
-    wb_ar = _recalc_libreoffice(tail_dir / "QTO_Takeoff.xlsx")
-    ws_ar = wb_ar.active
-    assert ws_ar.sheet_view.rightToLeft is True
+
     # With 1.50 m explicit tail on L1: Run = 25 + 8 + 1.5 = 34.50 m; Wire = 34.50 * 3 = 103.50 m; CPC = 34.50 m
     qto_tail = json.loads((tail_dir / ".openqto_work" / "qto_result.json").read_text(encoding="utf-8"))
     tail_by_t = {g["title"]: g for g in qto_tail["groups"]}
     assert abs(tail_by_t["Lighting Circuit L1 - Conduit / Circuit Run (20mm PVC)"]["net_total"] - 34.500) < 1e-6
     assert abs(tail_by_t["Lighting Circuit L1 - Single-Core Wire (3x1C 2.5mm2 + 1x2.5mm2 CPC)"]["net_total"] - 103.500) < 1e-6
+    assert abs(tail_by_t["Lighting Circuit L1 - CPC Earth Conductor (1x2.5mm2)"]["net_total"] - 34.500) < 1e-6
 
-    # Single source of truth for tail_m: CKT_L1_CPC Tail cell links via formula to CKT_L1 blue Tail cell;
-    # mutating CKT_L1 Tail 1.50 -> 2.50 updates Conduit (35.50), Wire (106.50), AND CPC (35.50) together!
+    # Single source of truth for tail_m: CKT_L1_CPC Tail cell links via formula to CKT_L1 blue Tail cell
     wb_tail_raw = openpyxl.load_workbook(str(tail_dir / "QTO_Takeoff.xlsx"), data_only=False)
     ws_tr = wb_tail_raw.active
+    assert ws_tr.sheet_view.rightToLeft is True
     l1_row = next(r for r in range(1, 35) if ws_tr.cell(r, 1).value == "CKT_L1")
     l1_cpc_row = next(r for r in range(1, 35) if ws_tr.cell(r, 1).value == "CKT_L1_CPC")
     assert str(ws_tr.cell(l1_cpc_row, 7).value) == f"=$G${l1_row}"
-    ws_tr.cell(l1_row, 7).value = 2.50
-    mut_tail_xlsx = tmp_path / "QTO_Tail_Edited.xlsx"
-    wb_tail_raw.save(str(mut_tail_xlsx))
-    wb_tail_v1 = _recalc_libreoffice(mut_tail_xlsx)
-    ws_tv1 = wb_tail_v1.active
-    assert abs(float(ws_tv1.cell(l1_cpc_row, 7).value) - 2.500) < 1e-6
-    assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - Conduit / Circuit Run") - 35.500) < 1e-6
-    assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - Single-Core Wire") - 106.500) < 1e-6
-    assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - CPC Earth Conductor") - 35.500) < 1e-6
+
+    if _has_libreoffice():
+        wb_ar = _recalc_libreoffice(tail_dir / "QTO_Takeoff.xlsx")
+        ws_ar = wb_ar.active
+        assert ws_ar.sheet_view.rightToLeft is True
+        # Mutating CKT_L1 Tail 1.50 -> 2.50 updates Conduit (35.50), Wire (106.50), AND CPC (35.50) together!
+        ws_tr.cell(l1_row, 7).value = 2.50
+        mut_tail_xlsx = tmp_path / "QTO_Tail_Edited.xlsx"
+        wb_tail_raw.save(str(mut_tail_xlsx))
+        wb_tail_v1 = _recalc_libreoffice(mut_tail_xlsx)
+        ws_tv1 = wb_tail_v1.active
+        assert abs(float(ws_tv1.cell(l1_cpc_row, 7).value) - 2.500) < 1e-6
+        assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - Conduit / Circuit Run") - 35.500) < 1e-6
+        assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - Single-Core Wire") - 106.500) < 1e-6
+        assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - CPC Earth Conductor") - 35.500) < 1e-6
 
 
 def test_electrical_negative_cases_hard_block_zero_silent_guesses(tmp_path: Path) -> None:
@@ -1026,25 +1036,36 @@ def test_electrical_high_density_compaction_and_multi_panel_rule_ids_libreoffice
                 return float(ws.cell(r, net_c).value)
         raise AssertionError(prefix)
 
-    wb0 = _recalc_libreoffice(hd_out / "QTO_Takeoff.xlsx")
-    ws0 = wb0.active
-    assert abs(_subval(ws0, "HD Switches Drops") - 260.0) < 1e-6
-    assert abs(_subval(ws0, "HD Lighting L1 - Conduit / Circuit Run") - 390.0) < 1e-6
-    assert abs(_subval(ws0, "HD Lighting L1 - Single-Core Wire") - 1170.0) < 1e-6  # (130+260)*3, NOT 1950!
-    assert abs(_subval(ws0, "HD Lighting L1 - CPC Earth Conductor") - 390.0) < 1e-6  # (130+260)*1, NOT 650!
+    # Verify deterministic JSON totals & compacted Excel formula structure unconditionally across all platforms
+    hd_qto = json.loads((hd_out / ".openqto_work" / "qto_result.json").read_text(encoding="utf-8"))
+    hd_by_t = {g["title"]: g for g in hd_qto["groups"]}
+    assert abs(next(v["net_total"] for k, v in hd_by_t.items() if k.startswith("HD Switches Drops")) - 260.0) < 1e-6
+    assert abs(next(v["net_total"] for k, v in hd_by_t.items() if k.startswith("HD Lighting L1 - Conduit / Circuit Run")) - 390.0) < 1e-6
+    assert abs(next(v["net_total"] for k, v in hd_by_t.items() if k.startswith("HD Lighting L1 - Single-Core Wire")) - 1170.0) < 1e-6
+    assert abs(next(v["net_total"] for k, v in hd_by_t.items() if k.startswith("HD Lighting L1 - CPC Earth Conductor")) - 390.0) < 1e-6
 
-    # Mutate blue SW_DROP mounting 1.20 -> 1.40 -> Switches drop to 234.0, Conduit 364.0, Wire 1092.0, CPC 364.0!
     wb_raw = openpyxl.load_workbook(str(hd_out / "QTO_Takeoff.xlsx"), data_only=False)
     sw_r = next(r for r in range(1, 30) if wb_raw.active.cell(r, 1).value == "SW_DROP")
-    wb_raw.active.cell(sw_r, 4).value = 1.40
-    hd_mut = tmp_path / "hd_mut.xlsx"
-    wb_raw.save(str(hd_mut))
-    wb1 = _recalc_libreoffice(hd_mut)
-    ws1 = wb1.active
-    assert abs(_subval(ws1, "HD Switches Drops") - 234.0) < 1e-6
-    assert abs(_subval(ws1, "HD Lighting L1 - Conduit / Circuit Run") - 364.0) < 1e-6
-    assert abs(_subval(ws1, "HD Lighting L1 - Single-Core Wire") - 1092.0) < 1e-6
-    assert abs(_subval(ws1, "HD Lighting L1 - CPC Earth Conductor") - 364.0) < 1e-6
+    assert wb_raw.active.cell(sw_r, 5).value == f"=ABS(C{sw_r}-D{sw_r})"
+
+    if _has_libreoffice():
+        wb0 = _recalc_libreoffice(hd_out / "QTO_Takeoff.xlsx")
+        ws0 = wb0.active
+        assert abs(_subval(ws0, "HD Switches Drops") - 260.0) < 1e-6
+        assert abs(_subval(ws0, "HD Lighting L1 - Conduit / Circuit Run") - 390.0) < 1e-6
+        assert abs(_subval(ws0, "HD Lighting L1 - Single-Core Wire") - 1170.0) < 1e-6  # (130+260)*3, NOT 1950!
+        assert abs(_subval(ws0, "HD Lighting L1 - CPC Earth Conductor") - 390.0) < 1e-6  # (130+260)*1, NOT 650!
+
+        # Mutate blue SW_DROP mounting 1.20 -> 1.40 -> Switches drop to 234.0, Conduit 364.0, Wire 1092.0, CPC 364.0!
+        wb_raw.active.cell(sw_r, 4).value = 1.40
+        hd_mut = tmp_path / "hd_mut.xlsx"
+        wb_raw.save(str(hd_mut))
+        wb1 = _recalc_libreoffice(hd_mut)
+        ws1 = wb1.active
+        assert abs(_subval(ws1, "HD Switches Drops") - 234.0) < 1e-6
+        assert abs(_subval(ws1, "HD Lighting L1 - Conduit / Circuit Run") - 364.0) < 1e-6
+        assert abs(_subval(ws1, "HD Lighting L1 - Single-Core Wire") - 1092.0) < 1e-6
+        assert abs(_subval(ws1, "HD Lighting L1 - CPC Earth Conductor") - 364.0) < 1e-6
 
     # --- Part B: Two panels both having circuit L1 (3 cores vs 2 cores), omitting circuit_rule_id ---
     plan_mp = tmp_path / "mp_plan.dxf"
@@ -1112,7 +1133,17 @@ def test_electrical_high_density_compaction_and_multi_panel_rule_ids_libreoffice
     mp_out = tmp_path / "mp_out"
     assert cli_main(["calculate", str(plan_mp), "--ref", str(sched_mp), "--inspection", str(insp2_p), "--mapping", str(mp_map_p), "--out-dir", str(mp_out)]) == 0
     _ = capsys.readouterr()
-    wb_mp = _recalc_libreoffice(mp_out / "QTO_Takeoff.xlsx")
-    ws_mp = wb_mp.active
-    assert abs(_subval(ws_mp, "DB-1 Circuit L1 - Single-Core Wire") - 30.0) < 1e-6  # 10m * 3 cores (no clobber!)
-    assert abs(_subval(ws_mp, "DB-2 Circuit L1 - Single-Core Wire") - 20.0) < 1e-6  # 10m * 2 cores
+    mp_qto = json.loads((mp_out / ".openqto_work" / "qto_result.json").read_text(encoding="utf-8"))
+    mp_by_t = {g["title"]: g for g in mp_qto["groups"]}
+    assert abs(next(v["net_total"] for k, v in mp_by_t.items() if k.startswith("DB-1 Circuit L1 - Single-Core Wire")) - 30.0) < 1e-6
+    assert abs(next(v["net_total"] for k, v in mp_by_t.items() if k.startswith("DB-2 Circuit L1 - Single-Core Wire")) - 20.0) < 1e-6
+
+    wb_mp_raw = openpyxl.load_workbook(str(mp_out / "QTO_Takeoff.xlsx"), data_only=False)
+    mp_col_a = {str(wb_mp_raw.active.cell(r, 1).value or "") for r in range(1, 30)}
+    assert {"DB-1_L1", "DB-2_L1"}.issubset(mp_col_a), f"Expected distinct multi-panel rule_ids DB-1_L1 & DB-2_L1, got {sorted(mp_col_a)}"
+
+    if _has_libreoffice():
+        wb_mp = _recalc_libreoffice(mp_out / "QTO_Takeoff.xlsx")
+        ws_mp = wb_mp.active
+        assert abs(_subval(ws_mp, "DB-1 Circuit L1 - Single-Core Wire") - 30.0) < 1e-6  # 10m * 3 cores (no clobber!)
+        assert abs(_subval(ws_mp, "DB-2 Circuit L1 - Single-Core Wire") - 20.0) < 1e-6  # 10m * 2 cores
