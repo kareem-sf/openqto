@@ -30,9 +30,13 @@
 
 انسخ هذا السطر الواحد داخل **ChatGPT أو Claude أو Gemini أو Cursor أو Antigravity** وسيقوم الوكيل بالتجهيز وقراءة المهارة تلقائياً:
 
+<div dir="ltr">
+
 ```text
 Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
 ```
+
+</div>
 
 يقرأ الوكيل ملف [`llms.txt`](llms.txt) و[`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) ويجهّز الأداة تلقائياً ثم يستقبل أول لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` فوراً. العرض التفاعلي والإثباتات البصرية: [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto).
 
@@ -45,7 +49,7 @@ Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
 <details>
 <summary>بديل محادثات المتصفح الأوفلاين (إذا كان ChatGPT Web أو Claude Web أو Gemini Web يمنع الوصول لـ GitHub)</summary>
 
-إذا كانت مساحة عمل المتصفح بلا وصول خارجي إلى GitHub، سيرشدك الوكيل في خطوة واحدة:
+إذا كانت مساحة عمل المتصفح بلا وصول خارجي إلى GitHub، اتبع هاتين الخطوتين للعمل أوفلاين:
 
 1. احصل على أحدث حزمة مهارة أوفلاين من [**صفحة إصدارات OpenQTO**](https://github.com/kareem-sf/openqto/releases/latest) (دون فك ضغطها).
 2. اسحبها مباشرةً داخل الشات (أو ارفعها مرة واحدة في تبويب **Skills** أو ملفات الـ **Project**) مع لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` واكتب:
@@ -58,11 +62,18 @@ Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
 <details>
 <summary>للمطورين ومستخدمي سطر الأوامر (Cursor, Antigravity, Claude Code, Codex, Python)</summary>
 
-- **التجهيز المحلي ببرومبت واحد:**
-  ```text
-  Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
-  ```
-  التثبيت المحلي يشمل حساب المجسمات ثلاثية الأبعاد (`ifcopenshell`) وتحويل `.dwg` المحلي (`pycadkit` / ODA) وحصر لوحات السكانر الكامل بالرؤية الحاسوبية والـ OCR وقفل معايرة المقياس.
+**التجهيز المحلي ببرومبت واحد:**
+
+<div dir="ltr">
+
+```text
+Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
+```
+
+</div>
+
+التثبيت المحلي يشمل حساب المجسمات ثلاثية الأبعاد (`ifcopenshell`) وتحويل `.dwg` المحلي (`pycadkit` / ODA) وحصر لوحات السكانر الكامل بالرؤية الحاسوبية والـ OCR وقفل معايرة المقياس.
+
 - **الفهرس الآلي ووثائق المهارة:** [`llms.txt`](llms.txt) و[`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) و[`skills/openqto/references/mapping_and_sheetspec.md`](skills/openqto/references/mapping_and_sheetspec.md)
 - **التثبيت المباشر بـ Python:**
   - النسخة الكاملة (CAD + PDF/CV/OCR + 3D BIM): `python -m pip install "openqto[all] @ git+https://github.com/kareem-sf/openqto.git"`
