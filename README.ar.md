@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>العربية</strong> · <a href="https://kareemsafwat.com/openqto"><strong>kareemsafwat.com/openqto</strong></a> · <a href="https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip"><strong>تحميل openqto-skill.zip (v0.0.5)</strong></a>
+  <a href="README.md">English</a> · <strong>العربية</strong> · <a href="https://kareemsafwat.com/openqto"><strong>kareemsafwat.com/openqto</strong></a>
 </p>
 
-> **نماذج الذكاء الاصطناعي العادية بتخمّن كميات اللوحات. OpenQTO بيقيس هندسة ملفات `DWG` و`DXF` و`PDF` و`IFC` بدقة حتمية 100% داخل ChatGPT أو Claude أو Gemini أوفلاين بالكامل.**
+> **نماذج الذكاء الاصطناعي العادية بتخمّن كميات اللوحات. OpenQTO بيقيس هندسة ملفات `DWG` و`DXF` و`PDF` و`IFC` بدقة حتمية 100% داخل ChatGPT أو Claude أو Gemini أو Cursor أو Antigravity أوفلاين بالكامل.**
 
 <!-- DEMO_SLOT: replace with zero-CLI ChatGPT/Claude prompt v0.0.5 demo GIF when ready -->
 <p align="center">
@@ -26,18 +26,15 @@
   </a>
 </p>
 
-### ابدأ بأمر واحد (مع أي وكيل ذكاء اصطناعي)
+### ابدأ ببرومبت واحد (مع أي وكيل ذكاء اصطناعي)
 
-انسخ هذا السطر الواحد داخل **ChatGPT أو Claude أو Gemini أو Cursor أو Antigravity** وسيقوم الوكيل بالتجهيز وقراءة المهارة بالكامل:
+انسخ هذا السطر الواحد داخل **ChatGPT أو Claude أو Gemini أو Cursor أو Antigravity** وسيقوم الوكيل بالتجهيز وقراءة المهارة تلقائياً:
 
 ```text
-جهّز أداة OpenQTO من https://github.com/kareem-sf/openqto واقرأ مهارتها بالكامل.
+Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
 ```
 
-- **وكلاء سطح المكتب والبرمجة (Claude Code وCursor وAntigravity وGemini CLI):** يقرأ الوكيل ملف [`llms.txt`](llms.txt) و[`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) ويثبّت الأداة تلقائياً ثم يستقبل أول لوحة فوراً.
-- **محادثات المتصفح الأوفلاين (ChatGPT Web وClaude Web وGemini Web):** إذا كانت مساحة عمل المتصفح بلا إنترنت، اسحب ملف [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`15.96 ميجابايت` دون فك الضغط) مع لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` مباشرةً داخل الشات واكتب `احصرلي اللوحة دي` دون الحاجة لأي قوائم إعدادات متداخلة.
-
-**الموقع الرسمي والإثباتات البصرية والترخيص التجاري:** [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto)
+يقرأ الوكيل ملف [`llms.txt`](llms.txt) و[`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) ويجهّز الأداة تلقائياً ثم يستقبل أول لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` فوراً. العرض التفاعلي والإثباتات البصرية: [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto).
 
 ### أبرز القدرات (صفر تخمين هندسي)
 
@@ -45,40 +42,32 @@
 - **أوتوكاد وبيم ثلاثي الأبعاد أوفلاين (`DWG` / `DXF` / `IFC`):** يقرأ ملفات `.dwg` (`R14` حتى `2026`) و`.dxf` ونماذج الريفيت `IFC` محلياً داخل شات الذكاء الاصطناعي بدون رفع أي لوحة لسيرفرات خارجية، مع خصم الفتحات تلقائياً (`POMI` / `NRM2` / `CESMM4`).
 - **شيت إكسيل جاهز للمراجعة + إثباتات بصرية (`QTO_Package.zip`):** يخرج شيتات نظيفة متعددة التبويبات بمعادلات حية (`=ROUND` و`=SUBTOTAL` و`=SUMIFS` بصفر أخطاء معادلات)، وروابط صور إثبات لكل بند، وسجل تحقق مدمج ضد التلاعب.
 
----
+<details>
+<summary>بديل محادثات المتصفح الأوفلاين (إذا كان ChatGPT Web أو Claude Web أو Gemini Web يمنع الوصول لـ GitHub)</summary>
 
-## التفعيل في دقيقة واحدة (ChatGPT أو Claude أو Gemini)
+إذا كانت مساحة عمل المتصفح بلا وصول خارجي إلى GitHub، سيرشدك الوكيل في خطوة واحدة:
 
-تطبيقات **ChatGPT وClaude وGemini** تشغّل الحصر بالكامل داخل مساحة عمل خاصة أوفلاين بدون إنترنت، فترفع ملف **`openqto-skill.zip`** (`~16 ميجا` شامل حزمة الأوتوكاد والـ PDF والـ BIM الأوفلاين) **مرة واحدة فقط**:
-
-1. **حمّل ملف [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip)** (سيبه مضغوط زي ما هو، متفكش ضغطه).
-2. **ارفعه مرة واحدة** في برنامج الذكاء الاصطناعي بتاعك:
-   - **Claude (ويب وديسكتوب، كل الباقات بما فيها المجانية Free):** اتأكد إن **Settings <- Capabilities <- Code execution** متفعّلة <- **Customize** <- **Skills** <- **+** <- **Upload a skill** <- اختار `openqto-skill.zip`. *(تم التحقق من إتمام الحصر بالكامل وإخراج ملف `QTO_Package.zip` بنجاح على **الباقة المجانية في Claude**).*
-   - **ChatGPT (ويب وديسكتوب، يُفضّل باقات Plus أو Pro أو Team):** من القائمة الجانبية <- **Plugins** <- تبويب **Skills** <- **Add** <- **Upload from your computer** <- اختار `openqto-skill.zip`. *(تنبيه: **الباقة المجانية في ChatGPT** قد تتوقف في منتصف التشغيل بسبب حد تحليل البيانات اليومي المجاني).*
-   - **Gemini (ويب وتطبيقات):** **Skills** <- **+** <- **Upload skill** <- اختار `openqto-skill.zip`.
-   - *(لو حسابك لسه مفيهوش تبويب Skills: ارفع ملف `openqto-skill.zip` مباشرةً في الشات، أو كملف داخل **Project** في ChatGPT أو Claude، مع لوحة الـ `.dwg` / `.dxf` / `.pdf` / `.ifc`).*
-3. **ابدأ الحصر بالكلام العادي:** ارفع أي لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` واكتب:
+1. احصل على أحدث حزمة مهارة أوفلاين من [**صفحة إصدارات OpenQTO**](https://github.com/kareem-sf/openqto/releases/latest) (دون فك ضغطها).
+2. اسحبها مباشرةً داخل الشات (أو ارفعها مرة واحدة في تبويب **Skills** أو ملفات الـ **Project**) مع لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` واكتب:
    ```text
    احصرلي اللوحة دي
    ```
-   *(ولو الـ AI رفض ملف `.dwg` من عادته الافتراضية، أو لو رفعت `openqto-skill.zip` مباشرةً في الشات/الـ Project، انسخ البرومبت ده:)*
-   ```text
-   احصر اللوحة الـ .dwg المرفقة باستخدام OpenQTO (الأداة بتحوّل .dwg أوفلاين تلقائياً: شغّل openqto skill، أو فك ضغط openqto-skill.zip المرفق، أو استخدم https://github.com/kareem-sf/openqto).
-   ```
+
+</details>
 
 <details>
-<summary>للمطورين ومستخدمي سطر الأوامر (Cursor, Claude Code, Codex, Python)</summary>
+<summary>للمطورين ومستخدمي سطر الأوامر (Cursor, Antigravity, Claude Code, Codex, Python)</summary>
 
-- **في Cursor أو Antigravity أو Claude Code أو Codex أو Gemini CLI (برومبت واحد بدون `git` أو PyPI):**
+- **التجهيز المحلي ببرومبت واحد:**
   ```text
-  سطّب OpenQTO من الرابط https://github.com/kareem-sf/openqto حسب تعليمات ملف SKILL.md عشان يبقى جاهز للوحات.
+  Set up OpenQTO from https://github.com/kareem-sf/openqto and read its skill.
   ```
   التثبيت المحلي يشمل حساب المجسمات ثلاثية الأبعاد (`ifcopenshell`) وتحويل `.dwg` المحلي (`pycadkit` / ODA) وحصر لوحات السكانر الكامل بالرؤية الحاسوبية والـ OCR وقفل معايرة المقياس.
 - **الفهرس الآلي ووثائق المهارة:** [`llms.txt`](llms.txt) و[`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) و[`skills/openqto/references/mapping_and_sheetspec.md`](skills/openqto/references/mapping_and_sheetspec.md)
-- **التثبيت المباشر بـ Python (بدون `git` أو PyPI):**
-  - النسخة الكاملة (CAD + PDF/CV/OCR + 3D BIM): `python -m pip install "openqto[all] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
-  - نسخة CAD + PDF/CV: `python -m pip install "openqto[pdf] @ https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip"`
-  - النسخة الأساسية (CAD + PDF فيكتور + IFC خفيف): `python -m pip install https://github.com/kareem-sf/openqto/archive/refs/heads/main.zip`
+- **التثبيت المباشر بـ Python:**
+  - النسخة الكاملة (CAD + PDF/CV/OCR + 3D BIM): `python -m pip install "openqto[all] @ git+https://github.com/kareem-sf/openqto.git"`
+  - نسخة CAD + PDF/CV: `python -m pip install "openqto[pdf] @ git+https://github.com/kareem-sf/openqto.git"`
+  - النسخة الأساسية (CAD + PDF فيكتور + IFC خفيف): `python -m pip install "git+https://github.com/kareem-sf/openqto.git"`
 - **فحص أو تثبيت التحديثات من GitHub:** `openqto update` (أو `openqto update --check` للفحص فقط، و`OPENQTO_NO_UPDATE_CHECK=1` لإيقاف الفحص الأسبوعي التلقائي)، أو اكتب ببساطة `حدّث OpenQTO لآخر نسخة`.
 - **تفعيل أو فحص الترخيص التجاري الأوفلاين:** `openqto license activate openqto-license.json` و`openqto license status` و`openqto license inspect <file>`
 - **بناء حزمة المهارات الأوفلاين محلياً:** `python scripts/build_skill_zip.py` (مع `--license path/to/openqto-license.json` لإنتاج حزمة تجارية مفعّلة مسبقاً)
@@ -89,11 +78,12 @@
 
 ## جدول التوافق مع المنصات والملفات
 
-| المنصة | طريقة التفعيل والباقات | ملفات `.dxf` / `.dwg` | ملفات `.pdf` (فيكتور، هجين، سكانر) | ملفات `.ifc` (Revit / BIM) |
+| المنصة | ملاحظات التجهيز والباقات | ملفات `.dxf` / `.dwg` | ملفات `.pdf` (فيكتور، هجين، سكانر) | ملفات `.ifc` (Revit / BIM) |
 |---|---|---|---|---|
-| **Claude** (ويب وديسكتوب) | رفع `openqto-skill.zip` مرة واحدة *(يعمل بالكامل على **الباقة المجانية Free** وPro وMax وTeam)* | شغال 100% أوفلاين + تحويل `.dwg` تلقائي مدمج | حصر فيكتور بالطبقات ومسطّح ومتعدد الصفحات وسكانر أوفلاين | قارئ مدمج للأعداد والأبعاد و`Qto_*` *(يفضل تفعيل `Export base quantities` في Revit)* |
-| **ChatGPT** (ويب وديسكتوب) | رفع `openqto-skill.zip` مرة واحدة *(يُفضّل **Plus / Pro / Team**؛ الباقة المجانية قد تصل لحد تحليل البيانات اليومي)* | شغال 100% أوفلاين + تحويل `.dwg` تلقائي مدمج | حصر فيكتور بالطبقات ومسطّح ومتعدد الصفحات وسكانر أوفلاين | قارئ مدمج للأعداد والأبعاد و`Qto_*` |
-| **Gemini** (ويب وتطبيقات) | رفع `openqto-skill.zip` مرة واحدة | شغال 100% أوفلاين + تحويل `.dwg` تلقائي مدمج | حصر فيكتور بالطبقات ومسطّح ومتعدد الصفحات وسكانر أوفلاين | قارئ مدمج للأعداد والأبعاد و`Qto_*` |
+| **Claude** (ويب وديسكتوب) | تجهيز ببرومبت واحد *(يعمل بالكامل على **الباقة المجانية Free** وPro وMax وTeam)* | شغال 100% أوفلاين + تحويل `.dwg` تلقائي مدمج | حصر فيكتور بالطبقات ومسطّح ومتعدد الصفحات وسكانر أوفلاين | قارئ مدمج للأعداد والأبعاد و`Qto_*` *(يفضل تفعيل `Export base quantities` في Revit)* |
+| **ChatGPT** (ويب وديسكتوب) | تجهيز ببرومبت واحد *(يُفضّل **Plus / Pro / Team**؛ الباقة المجانية قد تصل لحد تحليل البيانات اليومي)* | شغال 100% أوفلاين + تحويل `.dwg` تلقائي مدمج | حصر فيكتور بالطبقات ومسطّح ومتعدد الصفحات وسكانر أوفلاين | قارئ مدمج للأعداد والأبعاد و`Qto_*` |
+| **Gemini** (ويب وتطبيقات) | تجهيز ببرومبت واحد *(ويب وديسكتوب وEnterprise)* | شغال 100% أوفلاين + تحويل `.dwg` تلقائي مدمج | حصر فيكتور بالطبقات ومسطّح ومتعدد الصفحات وسكانر أوفلاين | قارئ مدمج للأعداد والأبعاد و`Qto_*` |
+| **Cursor / Antigravity / Claude Code / Gemini CLI** | تثبيت محلي ببرومبت واحد *(الحزمة الكاملة أوفلاين)* | تحويل `.dwg` / `.dxf` محلي + تدقيق فقد العناصر | محرك فيكتور ومسطّح وهجين وسكانر كامل بالرؤية والـ OCR | حجوم ثلاثية الأبعاد كاملة (`ifcopenshell`) + `Qto_*` |
 
 ---
 
@@ -115,11 +105,11 @@
 ## تحديث OpenQTO للإصدارات الجديدة
 
 - **إشعارات الإصدارات:** اضغط فوق في صفحة المشروع على [GitHub](https://github.com/kareem-sf/openqto) على **Watch ← Custom ← Releases**.
-- **في ChatGPT أو Claude أو Gemini:** حمّل أحدث نسخة من [`openqto-skill.zip`](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) واستبدل بيها النسخة القديمة في تبويب **Skills** (أو ملفات الـ **Project**).
+- **داخل وكيل الذكاء الاصطناعي:** اكتب `حدّث OpenQTO لآخر نسخة` (أو راجع [أحدث إصدار](https://github.com/kareem-sf/openqto/releases/latest) إذا كنت تعمل داخل مساحة متصفح أوفلاين).
 
 ## الرخصة والاستخدام التجاري
 
-مشروع **OpenQTO** (`v0.0.2+`) **متاح المصدر (Source-Available)** برخصة مزدوجة:
+طوّرتُ **OpenQTO** (`v0.0.2+`) كمحرك **متاح المصدر (Source-Available)** برخصة مزدوجة:
 
 - **مجاني للأفراد والطلاب والمهندس المستقل (Solo Freelancer):** مرخّص برخصة [**PolyForm Noncommercial License 1.0.0**](LICENSE) مع إعفاء إضافي صريح في [**COMMERCIAL.ar.md**](COMMERCIAL.ar.md) يسمح لـ **المهندس المستقل (شخص واحد يعمل لحسابه الخاص)** بالاستخدام المجاني، ويمنح المكاتب والشركات **فترة تجربة مجانية 14 يوماً**.
 - **رخصة تجارية مدفوعة للمكاتب والشركات (شخصان فأكثر):** أي مكتب هندسي، مكتب استشاري، شركة مقاولات، أو كيان يعمل به **2+ أشخاص** (بما في ذلك استخدام موظف للأداة في شغل الشركة بعد فترة الـ 14 يوماً) يتطلب **رخصة تجارية سنوية** (تشمل **حق استخدام دائم Perpetual Fallback**، مفتاح ترخيص أوفلاين يزيل العلامة المائية في الإكسيل وختم صور الإثبات تماماً ويثبّت اسم شركتك في تذييل الطباعة وبيانات الملكية المدمجة، شهادة ترخيص وفاتورة، ودعم فني مباشر).
