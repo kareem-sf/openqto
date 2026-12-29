@@ -834,13 +834,22 @@ def _populate_qto_detail_worksheet(
     out_xlsx_path: Path,
     active_license: LicenseInfo,
     pal: dict[str, Any],
+    electrical_parameters: list[dict[str, Any]] | None = None,
+    electrical_disclosure: bool = False,
 ) -> dict[str, Any]:
     """Populates a calm, uncluttered detail QTO worksheet and returns group subtotal cell references for summary linking."""
     ws.views.sheetView[0].showGridLines = False
     ws.sheet_view.rightToLeft = is_rtl
     ws.sheet_properties.outlinePr.summaryBelow = False
 
-    last_col_letter = get_column_letter(len(active_cols))
+    elec_params = list(electrical_parameters or [])
+    has_any_elec_tail = any(
+        bool(p.get("include_termination_tail", False)) and float(p.get("termination_tail_m", 0.0) or 0.0) > 0.0
+        for p in elec_params
+    )
+    param_col_count = (8 if has_any_elec_tail else 7) if elec_params else 0
+    sheet_col_count = max(len(active_cols), param_col_count)
+    last_col_letter = get_column_letter(sheet_col_count)
     reading_align = pal["align_right"] if is_rtl else pal["align_left"]
 
     # Row 1: Single clean Title ONLY (no bloated metadata subtitle at the top)
@@ -854,11 +863,190 @@ def _populate_qto_detail_worksheet(
         alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
     )
 
-    # Row 2: Clean breathing spacer
-    table_header_row = 3
+    param_coords: dict[str, dict[str, Any]] = {}
+    param_section_row: int | None = None
+    param_header_row: int | None = None
+    param_data_start: int | None = None
+    param_data_end: int | None = None
+    disclosure_row: int | None = None
+
+    if elec_params:
+        # Row 2: Explicit "Drawn Horizontal Runs Only" disclosure banner (calm muted slate, Tufte/Few compliant)
+        disclosure_row = 2
+        disc_rng = f"A2:{last_col_letter}2"
+        ws.merge_cells(disc_rng)
+        ws["A2"].value = (
+            "ملاحظة نطاق القياس: الأطوال الأفقية تعكس المسارات المرسومة على اللوحة فقط (الخطوط التخطيطية للهوم ران غير مشمولة). "
+            "القيم الزرقاء أدناه قابلة للتعديل المباشر وتتحدث معها النزولات والصواعد وأطوال الأسلاك تلقائياً."
+            if is_rtl
+            else "Scope Note: Drawn Horizontal Runs Only (Schematic Homeruns Excluded). "
+            "Blue values below are editable and recalculate Drop/Point, Total Drop, and Total Wire live."
+        )
+        _style_merged_range(
+            ws,
+            disc_rng,
+            font=pal["note_font"],
+            fill=pal["no_fill"],
+            alignment=reading_align,
+        )
+
+        # Row 4: Electrical Elevations & Mounting Rules parameter block
+        param_section_row = 4
+        p_sec_rng = f"A{param_section_row}:{last_col_letter}{param_section_row}"
+        ws.merge_cells(p_sec_rng)
+        ws[f"A{param_section_row}"].value = (
+            "مناسيب التمديدات وقواعد التركيب الكهربائية" if is_rtl else "Electrical Elevations & Mounting Rules"
+        )
+        _style_merged_range(
+            ws,
+            p_sec_rng,
+            font=pal["section_font"],
+            fill=pal["no_fill"],
+            alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+        )
+
+        param_header_row = 5
+        param_headers = [
+            ("كود القاعدة" if is_rtl else "Rule ID", "center"),
+            ("العنصر / الدائرة" if is_rtl else "Element / Circuit", "reading"),
+            ("منسوب التمديد / الصاعد (م)" if is_rtl else "Routing / Section (m)", "right"),
+            ("منسوب التركيب / الإنهاء (م)" if is_rtl else "Mounting / Term. (m)", "right"),
+            ("النزول / الصاعد (م)" if is_rtl else "Drop / Riser (m)", "right"),
+            ("معامل القلوب" if is_rtl else "Core Multiplier", "center"),
+        ]
+        if has_any_elec_tail:
+            param_headers.append(("زيادة الأطراف (م)" if is_rtl else "Tail (m)", "right"))
+        param_headers.append(("مرجع القياس" if is_rtl else "Verified Basis", "reading"))
+
+        for pc_idx, (p_lbl, p_align) in enumerate(param_headers, start=1):
+            pcell = ws.cell(row=param_header_row, column=pc_idx, value=p_lbl)
+            pcell.fill = pal["header_fill"]
+            pcell.font = pal["hdr_font"]
+            pcell.border = pal["header_border"]
+            base_al = _col_alignment(p_align, is_rtl=is_rtl, pal=pal)
+            pcell.alignment = Alignment(horizontal=base_al.horizontal, vertical="center", wrap_text=True)
+        # Span header styling cleanly across remaining columns if main table is wider
+        for extra_c in range(len(param_headers) + 1, sheet_col_count + 1):
+            ecell = ws.cell(row=param_header_row, column=extra_c, value=None)
+            ecell.fill = pal["header_fill"]
+            ecell.border = pal["header_border"]
+
+        param_data_start = param_header_row + 1
+        pr = param_data_start
+        basis_col_idx = 8 if has_any_elec_tail else 7
+        for p_item in elec_params:
+            p_kind = str(p_item.get("kind") or "")
+            rid = str(p_item.get("rule_id") or f"R{pr}")
+            p_label = _clean_display_text(str(p_item.get("label") or rid), is_rtl=is_rtl)
+            p_ev = _clean_display_text(str(p_item.get("evidence_basis") or ""), is_rtl=is_rtl)
+
+            c1 = ws.cell(row=pr, column=1, value=rid)
+            c1.font = pal["data_font"]
+            c1.alignment = pal["align_center"]
+            c1.border = pal["data_border"]
+
+            c2 = ws.cell(row=pr, column=2, value=p_label)
+            c2.font = pal["data_font"]
+            c2.alignment = reading_align
+            c2.border = pal["data_border"]
+
+            c3 = ws.cell(row=pr, column=3)
+            c4 = ws.cell(row=pr, column=4)
+            c5 = ws.cell(row=pr, column=5)
+            c6 = ws.cell(row=pr, column=6)
+            for cc in (c3, c4, c5, c6):
+                cc.border = pal["data_border"]
+                cc.fill = pal["no_fill"]
+
+            if p_kind == "device_drop":
+                c3.value = round(float(p_item.get("routing_elevation_m", 0.0)), 4)
+                c3.font = pal["input_font"]
+                c3.alignment = pal["align_num"]
+                c3.number_format = "#,##0.00"
+
+                c4.value = round(float(p_item.get("mounting_elevation_m", 0.0)), 4)
+                c4.font = pal["input_font"]
+                c4.alignment = pal["align_num"]
+                c4.number_format = "#,##0.00"
+
+                c5.value = f"=ABS(C{pr}-D{pr})"
+                c5.font = pal["group_font"]
+                c5.alignment = pal["align_num"]
+                c5.number_format = "#,##0.00"
+
+                c6.value = None
+                c6.font = pal["data_font"]
+                c6.alignment = pal["align_center"]
+            elif p_kind == "section_riser":
+                c3.value = round(float(p_item.get("section_deltas_sum_m", 0.0)), 4)
+                c3.font = pal["data_font"]
+                c3.alignment = pal["align_num"]
+                c3.number_format = "#,##0.00"
+
+                c4.value = round(float(p_item.get("termination_height_m", 0.0)), 4)
+                c4.font = pal["input_font"]
+                c4.alignment = pal["align_num"]
+                c4.number_format = "#,##0.00"
+
+                c5.value = f"=ROUND(C{pr}+D{pr},3)"
+                c5.font = pal["group_font"]
+                c5.alignment = pal["align_num"]
+                c5.number_format = "#,##0.00"
+
+                c6.value = None
+                c6.font = pal["data_font"]
+                c6.alignment = pal["align_center"]
+            else:
+                c3.value = None
+                c4.value = None
+                c5.value = None
+                cm_val = int(p_item.get("core_multiplier", 1) or 1)
+                c6.value = cm_val
+                c_basis = str(p_item.get("conductor_basis") or "")
+                # Lock multicore_cable multiplier as charcoal (1x); single-core / CPC core count is blue editable
+                c6.font = pal["group_font"] if c_basis == "multicore_cable" else pal["input_font"]
+                c6.alignment = pal["align_center"]
+                c6.number_format = "#,##0"
+
+            if has_any_elec_tail:
+                c_tail = ws.cell(row=pr, column=7)
+                c_tail.border = pal["data_border"]
+                c_tail.alignment = pal["align_num"]
+                if bool(p_item.get("include_termination_tail", False)) and float(p_item.get("termination_tail_m", 0.0) or 0.0) > 0:
+                    c_tail.value = round(float(p_item.get("termination_tail_m", 0.0)), 4)
+                    c_tail.font = pal["input_font"]
+                    c_tail.number_format = "#,##0.00"
+                else:
+                    c_tail.value = 0.0
+                    c_tail.font = pal["note_font"]
+                    c_tail.number_format = "#,##0.00"
+
+            c_ev = ws.cell(row=pr, column=basis_col_idx, value=p_ev or None)
+            c_ev.font = pal["note_font"]
+            c_ev.alignment = reading_align
+            c_ev.border = pal["data_border"]
+            for extra_c in range(basis_col_idx + 1, sheet_col_count + 1):
+                ws.cell(row=pr, column=extra_c, value=None).border = pal["data_border"]
+
+            param_coords[rid] = {
+                "row": pr,
+                "routing_cell": f"$C${pr}",
+                "mounting_cell": f"$D${pr}",
+                "drop_cell": f"$E${pr}",
+                "mult_cell": f"$F${pr}",
+                "tail_cell": f"$G${pr}" if has_any_elec_tail else "",
+            }
+            pr += 1
+
+        param_data_end = pr - 1
+        table_header_row = pr + 1
+    else:
+        # Row 2: Clean breathing spacer
+        table_header_row = 3
+
     field_to_col: dict[str, int] = {c["field"]: idx for idx, c in enumerate(active_cols, start=1)}
 
-    # Row 3: Soft Light-Grey Header Row with Thin Bottom Hairline Only & Matching Column Alignments
+    # Main QTO Table Header Row: Soft Light-Grey Header Row with Thin Bottom Hairline Only & Matching Column Alignments
     for c_idx, c_meta in enumerate(active_cols, start=1):
         cell = ws.cell(row=table_header_row, column=c_idx, value=_clean_display_text(c_meta["label"], is_rtl=is_rtl))
         cell.fill = pal["header_fill"]
@@ -877,6 +1065,9 @@ def _populate_qto_detail_worksheet(
     formula_mismatches = 0
     rendered_detail_rows = 0
     group_links: list[dict[str, Any]] = []
+    group_subtotal_cells: dict[str, str] = {}
+    group_horiz_ranges: dict[str, tuple[int, int]] = {}
+    deferred_formula_patches: list[dict[str, Any]] = []
     net_col_letter = get_column_letter(field_to_col["net_qty"])
 
     for grp in groups:
@@ -889,6 +1080,13 @@ def _populate_qto_detail_worksheet(
         grp_row_idx = cur_row
         first_child_row = grp_row_idx + 1
         last_child_row = grp_row_idx + len(g_rows)
+        group_subtotal_cells[grp.group_key] = f"{net_col_letter}{grp_row_idx}"
+        h_row_cnt = int(grp.metadata.get("horiz_row_count", 0) or 0)
+        if h_row_cnt > 0:
+            # Guard against compaction shrinking row count
+            eff_h_cnt = min(h_row_cnt, sum(1 for x in g_rows if not x.metadata.get("formula_kind")))
+            if eff_h_cnt > 0:
+                group_horiz_ranges[grp.group_key] = (first_child_row, first_child_row + eff_h_cnt - 1)
 
         group_links.append({
             "group": grp,
@@ -957,8 +1155,44 @@ def _populate_qto_detail_worksheet(
 
             gross_formula: str | float = round(row_obj.gross_qty, 4)
             evaluated_gross = row_obj.gross_qty
+            cell_formula_overrides: dict[str, str] = {}
+            rmeta = row_obj.metadata or {}
+            f_kind = str(rmeta.get("formula_kind") or "")
 
-            if row_obj.measurement_mode in ("raw_length", "paired_centerline_length") and c_cnt and c_len:
+            if f_kind in ("device_drop", "section_riser"):
+                p_info = param_coords.get(str(rmeta.get("param_rule_id") or ""))
+                if p_info:
+                    drop_ref = str(p_info["drop_cell"])
+                    tail_ref = str(p_info["tail_cell"]) if bool(rmeta.get("include_tail", False)) else ""
+                    if c_hgt:
+                        cell_formula_overrides["height_m"] = f"={drop_ref}"
+                    h_operand = f"{get_column_letter(c_hgt)}{r_idx}" if c_hgt else drop_ref
+                    unit_expr = f"({h_operand}+{tail_ref})" if tail_ref else h_operand
+                    if c_cnt:
+                        gross_formula = f"=ROUND({get_column_letter(c_cnt)}{r_idx}*{unit_expr},3)"
+                    else:
+                        gross_formula = f"=ROUND({round(row_obj.count, 4)}*{unit_expr},3)"
+                    evaluated_gross = round(row_obj.net_qty, 3)
+            elif f_kind == "tail_param_ref":
+                p_info = param_coords.get(str(rmeta.get("param_rule_id") or ""))
+                if p_info and p_info.get("tail_cell"):
+                    t_ref = str(p_info["tail_cell"])
+                    if c_len:
+                        cell_formula_overrides["length_m"] = f"={t_ref}"
+                    gross_formula = f"=ROUND({t_ref},3)"
+                    evaluated_gross = round(row_obj.net_qty, 3)
+            elif f_kind in ("linked_group_subtotal", "wire_core_expansion"):
+                # Will be patched right after all group subtotal coordinates are finalized
+                deferred_formula_patches.append(
+                    {
+                        "row_idx": r_idx,
+                        "row_obj": row_obj,
+                        "formula_kind": f_kind,
+                        "metadata": dict(rmeta),
+                    }
+                )
+                evaluated_gross = round(row_obj.net_qty, 3)
+            elif row_obj.measurement_mode in ("raw_length", "paired_centerline_length") and c_cnt and c_len:
                 calc_g = round(row_obj.count * row_obj.length_m, 3)
                 if abs(calc_g - row_obj.gross_qty) <= 0.01:
                     gross_formula = f"=ROUND({get_column_letter(c_cnt)}{r_idx}*{get_column_letter(c_len)}{r_idx},3)"
@@ -1002,7 +1236,10 @@ def _populate_qto_detail_worksheet(
                 cell.border = pal["data_border"]
                 cell.alignment = _col_alignment(c_meta.get("align", "reading"), is_rtl=is_rtl, pal=pal)
 
-                if fld == "gross_qty":
+                if fld in cell_formula_overrides:
+                    cell.value = cell_formula_overrides[fld]
+                    cell.number_format = c_meta["fmt"]
+                elif fld == "gross_qty":
                     cell.value = gross_formula
                     cell.number_format = c_meta["fmt"]
                 elif fld == "net_qty":
@@ -1034,8 +1271,76 @@ def _populate_qto_detail_worksheet(
 
     last_table_row = cur_row - 1
 
+    # Resolve deferred cross-group electrical formulas now that all group subtotal & horizontal ranges are placed
+    c_cnt_d = field_to_col.get("count")
+    c_len_d = field_to_col.get("length_m")
+    c_hgt_d = field_to_col.get("height_m")
+    c_grs_d = field_to_col.get("gross_qty")
+    c_net_d = field_to_col["net_qty"]
+    for patch in deferred_formula_patches:
+        r_idx = int(patch["row_idx"])
+        p_meta = patch["metadata"]
+        f_kind = str(patch["formula_kind"])
+        if f_kind == "linked_group_subtotal":
+            src_cell = group_subtotal_cells.get(str(p_meta.get("source_group_key") or ""))
+            if src_cell:
+                if c_hgt_d:
+                    ws.cell(row=r_idx, column=c_hgt_d, value=f"={src_cell}")
+                if c_grs_d:
+                    ws.cell(row=r_idx, column=c_grs_d, value=f"={src_cell}")
+                ws.cell(row=r_idx, column=c_net_d, value=f"={src_cell}")
+        elif f_kind == "wire_core_expansion":
+            p_info = param_coords.get(str(p_meta.get("param_rule_id") or ""))
+            mult_ref = str(p_info["mult_cell"]) if p_info else str(int(p_meta.get("core_multiplier", 1) or 1))
+            tail_ref = str(p_info["tail_cell"]) if (p_info and bool(p_meta.get("include_tail", False))) else ""
+
+            h_gkey = str(p_meta.get("horiz_group_key") or "")
+            h_rng = group_horiz_ranges.get(h_gkey)
+            if h_rng is not None:
+                horiz_expr = f"SUM({net_col_letter}{h_rng[0]}:{net_col_letter}{h_rng[1]})"
+            else:
+                horiz_expr = "0"
+
+            v_cells = [
+                group_subtotal_cells[str(vgk)]
+                for vgk in (p_meta.get("vert_group_keys") or [])
+                if str(vgk) in group_subtotal_cells
+            ]
+            if len(v_cells) == 1:
+                vert_expr = v_cells[0]
+            elif len(v_cells) > 1:
+                vert_expr = f"SUM({','.join(v_cells)})"
+            else:
+                vert_expr = "0"
+
+            if c_len_d:
+                ws.cell(row=r_idx, column=c_len_d, value=f"={horiz_expr}" if horiz_expr != "0" else 0.0)
+            if c_hgt_d:
+                ws.cell(row=r_idx, column=c_hgt_d, value=f"={vert_expr}" if vert_expr != "0" else 0.0)
+            if c_cnt_d and p_info:
+                ws.cell(row=r_idx, column=c_cnt_d, value=f"={mult_ref}")
+
+            len_op = f"{get_column_letter(c_len_d)}{r_idx}" if c_len_d else horiz_expr
+            hgt_op = f"{get_column_letter(c_hgt_d)}{r_idx}" if c_hgt_d else vert_expr
+            cnt_op = f"{get_column_letter(c_cnt_d)}{r_idx}" if (c_cnt_d and p_info) else mult_ref
+
+            terms = [t for t in (len_op, hgt_op, tail_ref) if t and t != "0"]
+            sum_expr = "+".join(terms) if terms else "0"
+            wire_formula = f"=ROUND(({sum_expr})*{cnt_op},3)"
+            if c_grs_d:
+                ws.cell(row=r_idx, column=c_grs_d, value=wire_formula)
+            ws.cell(row=r_idx, column=c_net_d, value=wire_formula)
+
     # Calm Organized Bottom Notes Section (Zero Fluff, Zero Raw Bracketed Codes)
     footer_notes: list[str] = []
+    if electrical_disclosure or elec_params:
+        footer_notes.append(
+            "الأطوال الأفقية الكهربائية تعكس المسارات المرسومة على اللوحة فقط (الخطوط التخطيطية للهوم ران غير مشمولة). "
+            "القيم الزرقاء في جدول المناسيب أعلاه قابلة للتعديل المباشر."
+            if is_rtl
+            else "Electrical horizontal lengths reflect Drawn Horizontal Runs Only (Schematic Homeruns Excluded). "
+            "Blue elevation and multiplier cells in the parameter block above recalculate dynamically."
+        )
     if include_project_meta_notes:
         unit_lbl = _unit_label_from_scale(unit_scale_to_m, is_rtl=is_rtl)
         footer_notes.append(
@@ -1097,10 +1402,12 @@ def _populate_qto_detail_worksheet(
     }
 
     assigned_widths: dict[int, float] = {}
-    for c_idx, c_meta in enumerate(active_cols, start=1):
+    scan_start_row = param_header_row if param_header_row is not None else (table_header_row + 1)
+    for c_idx in range(1, sheet_col_count + 1):
         col_let = get_column_letter(c_idx)
-        max_chars = len(c_meta["label"])
-        for r_idx in range(table_header_row + 1, last_table_row + 1):
+        c_meta = active_cols[c_idx - 1] if c_idx <= len(active_cols) else {"label": "", "min_w": 12, "max_w": 36}
+        max_chars = len(str(c_meta.get("label", "")))
+        for r_idx in range(scan_start_row, last_table_row + 1):
             cell = ws.cell(row=r_idx, column=c_idx)
             if cell.coordinate in multi_col_merged or cell.value is None:
                 continue
@@ -1112,7 +1419,8 @@ def _populate_qto_detail_worksheet(
             else:
                 max_chars = max(max_chars, len(s))
 
-        target_w = min(max(math.ceil(max_chars * 1.18) + 5, c_meta["min_w"]), min(c_meta["max_w"], 44))
+        eff_max_w = max(c_meta["max_w"], 24) if (param_header_row is not None and c_idx <= 8) else c_meta["max_w"]
+        target_w = min(max(math.ceil(max_chars * 1.18) + 5, c_meta["min_w"]), min(eff_max_w, 44))
         ws.column_dimensions[col_let].width = target_w
         assigned_widths[c_idx] = float(target_w)
 
@@ -1120,7 +1428,29 @@ def _populate_qto_detail_worksheet(
 
     # PASS 2: Airy, Comfortable Row Heights (Tufte/Few ~2x Font Size Breathing Room)
     ws.row_dimensions[1].height = 28
-    ws.row_dimensions[2].height = 10
+    if disclosure_row is not None:
+        d_txt = str(ws.cell(row=disclosure_row, column=1).value or "")
+        d_lines = _estimate_wrapped_lines(d_txt, total_sheet_width)
+        ws.row_dimensions[disclosure_row].height = 20.0 if d_lines <= 1 else round(d_lines * 14.5 + 6.0, 1)
+        ws.row_dimensions[3].height = 8
+    else:
+        ws.row_dimensions[2].height = 10
+
+    if param_section_row is not None and param_header_row is not None and param_data_start is not None and param_data_end is not None:
+        ws.row_dimensions[param_section_row].height = 23
+        p_hdr_lines = max(
+            _estimate_wrapped_lines(str(ws.cell(row=param_header_row, column=ci).value or ""), assigned_widths[ci])
+            for ci in range(1, sheet_col_count + 1)
+        )
+        ws.row_dimensions[param_header_row].height = max(25.0, p_hdr_lines * 15.0 + 9.0)
+        for pr_i in range(param_data_start, param_data_end + 1):
+            p_max_l = 1
+            for ci in range(1, sheet_col_count + 1):
+                pval = ws.cell(row=pr_i, column=ci).value
+                if pval is not None and not str(pval).startswith("="):
+                    p_max_l = max(p_max_l, _estimate_wrapped_lines(str(pval), assigned_widths[ci]))
+            ws.row_dimensions[pr_i].height = 21.5 if p_max_l <= 1 else round(p_max_l * 15.0 + 7.0, 1)
+        ws.row_dimensions[table_header_row - 1].height = 10
 
     hdr_lines = max(
         _estimate_wrapped_lines(str(ws.cell(row=table_header_row, column=c_idx).value or ""), assigned_widths[c_idx])
@@ -1355,6 +1685,13 @@ def _populate_summary_worksheet(
             else "Blue values in the Floors column are editable and recalculate all building totals automatically."
         ),
     ]
+    if bool((result.audit_metadata or {}).get("electrical_drawn_runs_disclosure", False)):
+        summary_notes.insert(
+            0,
+            "الأطوال الأفقية الكهربائية تعكس المسارات المرسومة على اللوحة فقط (الخطوط التخطيطية للهوم ران غير مشمولة)."
+            if is_rtl
+            else "Electrical horizontal lengths reflect Drawn Horizontal Runs Only (Schematic Homeruns Excluded).",
+        )
     seen_notes: set[str] = set()
     total_dedup_m = 0.0
     dedup_layers: list[str] = []
@@ -1507,6 +1844,11 @@ def render_single_sheet_qto_excel(
     is_multi = len(active_plans) >= 2 and not bool(spec.get("force_single_sheet", False))
     src_stems = ", ".join(Path(p).stem for p in result.source_files)
 
+    audit_meta = result.audit_metadata or {}
+    top_elec_params = list(audit_meta.get("electrical_parameters") or [])
+    elec_params_by_plan: dict[str, list[dict[str, Any]]] = dict(audit_meta.get("electrical_parameters_by_plan") or {})
+    has_elec_disclosure = bool(audit_meta.get("electrical_drawn_runs_disclosure", False))
+
     if not is_multi:
         ws = wb.active
         ws.title = _sanitize_sheet_title(str(spec.get("sheet_title") or "QTO_Sheet"), used_titles)
@@ -1531,6 +1873,8 @@ def render_single_sheet_qto_excel(
             out_xlsx_path=out_xlsx_path,
             active_license=active_license,
             pal=pal,
+            electrical_parameters=top_elec_params,
+            electrical_disclosure=has_elec_disclosure,
         )
         total_detail_rows = stats["detail_rows_rendered"]
         total_parity_checks = stats["formula_parity_checks"]
@@ -1551,6 +1895,7 @@ def render_single_sheet_qto_excel(
             raw_tab = p_sec.tab_name or f"{idx:02d}_{p_sec.title}"
             ws_plan = wb.create_sheet(title=_sanitize_sheet_title(raw_tab, used_titles))
             p_heading = _clean_display_text(p_sec.title, is_rtl=is_rtl)
+            p_elec = list(elec_params_by_plan.get(p_sec.plan_id) or [])
             stats = _populate_qto_detail_worksheet(
                 ws_plan,
                 groups=p_sec.groups,
@@ -1568,6 +1913,8 @@ def render_single_sheet_qto_excel(
                 out_xlsx_path=out_xlsx_path,
                 active_license=active_license,
                 pal=pal,
+                electrical_parameters=p_elec,
+                electrical_disclosure=bool(p_elec),
             )
             total_detail_rows += stats["detail_rows_rendered"]
             total_parity_checks += stats["formula_parity_checks"]

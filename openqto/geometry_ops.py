@@ -13,7 +13,7 @@ from ezdxf.entities import DXFEntity, Insert
 from ezdxf.math import Matrix44
 
 from ._geom_compat import BaseGeometry, LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree
-from .arabic_text import safe_cad_identifier
+from .arabic_text import decode_cad_text, safe_cad_identifier
 
 
 @dataclass
@@ -398,10 +398,12 @@ def expand_insert_recursive(
     ins_pt = insert.dxf.insert
 
     attrs: dict[str, str] = {}
+    codepage = str(doc.header.get("$DWGCODEPAGE", "ANSI_1252"))
     try:
         for att in insert.attribs:
             tag = safe_cad_identifier(att.dxf.get("tag", "")).strip()
-            val = safe_cad_identifier(att.dxf.get("text", "")).strip()
+            raw_val = att.dxf.get("text", "")
+            val = decode_cad_text(str(raw_val), dwg_codepage=codepage).text.strip() if raw_val else ""
             if tag:
                 attrs[tag] = val
     except Exception:

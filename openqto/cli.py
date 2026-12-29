@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .adapters import create_adapter
 from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
+from .electrical import attach_reference_inspections
 from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
 from .licensing import (
     activate_license,
@@ -24,9 +25,25 @@ from .updater import maybe_get_update_notice, run_self_update
 from .visualizer import render_layer_disambiguation
 
 
+def _flatten_ref_args(raw_refs: Sequence[Sequence[str]] | None) -> list[Path]:
+    out: list[Path] = []
+    for grp in raw_refs or []:
+        if isinstance(grp, str):
+            out.append(Path(grp))
+        else:
+            for item in grp:
+                if item:
+                    out.append(Path(item))
+    return out
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
-    adapter = create_adapter(args.files, cache_dir=Path(args.cache_dir) if args.cache_dir else None)
+    cache_dir = Path(args.cache_dir) if args.cache_dir else None
+    adapter = create_adapter(args.files, cache_dir=cache_dir)
     inspection = adapter.inspect()
+    ref_paths = _flatten_ref_args(getattr(args, "ref", None))
+    if ref_paths:
+        attach_reference_inspections(inspection, ref_paths, cache_dir=cache_dir)
     payload = inspection.to_dict()
     payload["inspection_sha256"] = compute_inspection_hash(payload)
 
@@ -47,6 +64,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             "defects_count": len(inspection.defects),
             "defect_codes": [d.code for d in inspection.defects],
             "views_count": len(inspection.views),
+            "reference_files_count": len(inspection.reference_files),
             "inspection_json": str(out_p),
         }
         conv_warns = inspection.conversion_info.get("warnings") or []
@@ -145,8 +163,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
     merged_files = list(args.pos_files or []) + list(args.files or [])
     src_paths = [Path(p) for p in merged_files] if merged_files else None
+    ref_paths = _flatten_ref_args(getattr(args, "ref", None)) or None
     try:
-        res = validate_mapping_contract(insp, mapping, actual_source_paths=src_paths)
+        res = validate_mapping_contract(insp, mapping, actual_source_paths=src_paths, actual_ref_paths=ref_paths)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     except EITLGateError as gate_err:
@@ -172,6 +191,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         explicit_key=args.license_key,
     )
 
+    ref_paths = _flatten_ref_args(getattr(args, "ref", None)) or None
     try:
         qto_res = run_calculation(
             source_paths=args.files,
@@ -180,6 +200,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
             proofs_dir=proofs_dir,
             cache_dir=Path(args.cache_dir) if args.cache_dir else (work_dir / "cache"),
             license_info=active_license,
+            ref_paths=ref_paths,
         )
     except EITLGateError as gate_err:
         print(json.dumps(gate_err.to_dict(), ensure_ascii=False, indent=2))
@@ -287,6 +308,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_insp = sub.add_parser("inspect", help="Inspect DWG/DXF, IFC, or PDF file(s) and emit canonical JSON + defect report")
     p_insp.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, .ifc, or .pdf file(s)")
+    p_insp.add_argument(
+        "--ref",
+        action="append",
+        nargs="+",
+        default=[],
+        help="Optional read-only reference drawing/schedule file(s) (.dwg/.dxf/.pdf) inspected for levels and schedules without merging CAD coordinates",
+    )
     p_insp.add_argument("-o", "--out", help="Output path for canonical inspection JSON")
     p_insp.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
     p_insp.set_defaults(func=_cmd_inspect)
@@ -306,12 +334,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--inspection", required=True, help="Path to inspection.json")
     p_val.add_argument("--mapping", required=True, help="Path to mapping.json")
     p_val.add_argument("--files", nargs="*", help="Optional live source file(s) to verify SHA-256")
+    p_val.add_argument("--ref", action="append", nargs="+", default=[], help="Optional live reference file(s) to verify SHA-256")
     p_val.set_defaults(func=_cmd_validate)
 
     p_calc = sub.add_parser("calculate", help="Run locked deterministic QTO calculation and generate adaptive Excel workbook + QTO_Package.zip")
     p_calc.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, .ifc, or .pdf file(s)")
     p_calc.add_argument("--inspection", required=True, help="Path to inspection.json")
     p_calc.add_argument("--mapping", required=True, help="Path to approved mapping.json")
+    p_calc.add_argument("--ref", action="append", nargs="+", default=[], help="Optional live reference file(s) to verify SHA-256")
     p_calc.add_argument("--out-dir", help="Output delivery folder (default: QTO_<DrawingName>/)")
     p_calc.add_argument("--sheet-spec", help="Optional AI-authored DynamicSheetSpec JSON for custom Excel columns/header")
     p_calc.add_argument("--excel-out", help="Optional custom output path for the .xlsx workbook")

@@ -179,6 +179,77 @@ Every `MAPPED` layer or IFC class MUST use one of the exact canonical `measureme
   - `volume_extruded` - Closed polygon or hatch area multiplied by verified `height_m` (`m3`) for columns, footings, or slabs with confirmed thickness.
   - `block_count` - Count (`No.`) of CAD `INSERT` blocks (doors, fixtures, equipment). **CAD (`DWG`/`DXF`) ONLY** - blocked on PDFs; use `entity_count` for PDF discrete symbols/columns.
   - `entity_count` - Count (`No.`) of discrete vector/fill/symbol entities on a layer (e.g., filled steel column symbols `STYLE_BLACK_FILLED` on flattened PDFs).
+  - `electrical_device_drop` - Parametric 2D vertical cable/conduit drops (`m`) anchored to counted CAD `INSERT` blocks: `Count * ABS(routing_elevation_m - mounting_elevation_m)` with verified elevation evidence (`LEVEL_DELTA:...`, `SCHEDULE:<id>`, `CALLOUT:<text>`, or `USER_EXPLICIT_PROMPT`). **CAD (`DWG`/`DXF`) ONLY.**
+  - `electrical_section_riser` - Multi-floor electrical riser (`m`) anchored to CAD riser/panel blocks/markers, summing verified section `inferred_level_deltas` (`floor_deltas_m` or `from_level_m`/`to_level_m`) plus confirmed `termination_height_m`.
+  - `electrical_circuit_wire` - Planar drawn horizontal circuit run (`m`) plus optional `linked_drop_layers` / `linked_riser_layers`, bound to a verified DB `schedule_ref` + `circuit_no` and confirmed `conductor_basis`: `single_core_wire` emits Conduit/Circuit Run (`m`), Expanded Single-Core Wire (`(Horiz_m + Vert_m) * Core_Count`), and separate CPC/Earth (`m`) when present; `multicore_cable` strictly enforces `core_multiplier = 1` (linear cable length, never multiplied by core count) plus separate CPC when present.
+
+## 2D. Multi-File `--ref` Inspection & 2D Electrical Take-Off Contract (`v0.0.6`)
+
+- **Multi-File Reference Inspection (`--ref`):** Pass separate building section and DB schedule files (`.dwg`, `.dxf`, or `.pdf`) alongside the primary 2D electrical plan without merging CAD coordinate spaces:
+  - `openqto inspect plan.dwg --ref section.dwg --ref db_schedule.pdf -o inspection.json`
+  - `openqto validate plan.dwg --ref section.dwg --ref db_schedule.pdf --inspection inspection.json --mapping mapping.json`
+  - `openqto calculate plan.dwg --ref section.dwg --ref db_schedule.pdf --inspection inspection.json --mapping mapping.json --out-dir QTO_Electrical`
+  - Reference schedules receive prefixed IDs (`REF_1_ACAD_TABLE_1`, `REF_2_PDF_SCHED_1_1`), reference `spot_levels` and `inferred_level_deltas` carry `ref_id` and `source_file`, and every reference file's SHA-256 is recorded in `inspection.reference_files` and re-verified on `validate`/`calculate`.
+- **Native `ACAD_TABLE` & Normalized DB Schedules:** OpenQTO parses unexploded AutoCAD `ACAD_TABLE` objects alongside CAD line-grid tables and PDF tables, exposes decoded CAD block `ATTRIB` tags in `inspection.intelligence.block_attributes` and `layers_or_classes[].block_attribute_samples`, and populates `schedules[].electrical_circuits` (`panel_id`, `circuit_no`, `conductor_spec_raw`, `conductor_basis`, `core_count`, `core_size_mm2`, `cpc_spec`, `conduit_size`). Ambiguous conductor text (such as bare `3x2.5mm2` without explicit single-core or multi-core evidence) is strictly quarantined as `UNPARSED_CONDUCTOR_SPEC` and blocks `validate` (`E_UNPARSED_CONDUCTOR_SPEC`).
+- **Hard Electrical Safety Locks:**
+  - `E_UNGROUNDED_DIMENSION_HALLUCINATION`: Blocks any electrical drop or riser missing explicit finite elevations, citing unverified level deltas/callouts, or setting `termination_tail_m > 0` without `include_termination_tail: true` (tails stay `0.00 m` by default).
+  - `E_UNPARSED_CONDUCTOR_SPEC`: Blocks referencing quarantined DB circuits or conflicting/missing `conductor_basis`.
+  - `E_MULTICORE_MULTIPLIER_VIOLATION`: Blocks any `core_multiplier != 1` on `multicore_cable`.
+  - `E_NTS_SLD_BLOCKED` / `E_PDF_NTS_BLOCKED`: Blocks geometric measurement of Not-To-Scale Single Line Diagrams (SLDs) or schematic risers (pass SLDs via `--ref` for schedule metadata only).
+
+```json
+"E-LTG-SW": {
+  "status": "MAPPED",
+  "code": "26 05 01",
+  "title": "Lighting Switches - Vertical Drops",
+  "discipline": "Electrical",
+  "measurement_mode": "electrical_device_drop",
+  "block_filter": ["SW_1G"],
+  "routing_elevation_m": 3.20,
+  "mounting_elevation_m": 1.20,
+  "routing_elevation_evidence_ref": "CALLOUT:ROUTING = 3.20m",
+  "mounting_elevation_evidence_ref": "CALLOUT:MH = 1.20m",
+  "elevation_rule_id": "SW_DROP"
+},
+"E-LTG-WIRE": {
+  "status": "MAPPED",
+  "code": "26 05 02",
+  "title": "Lighting Circuit L1",
+  "discipline": "Electrical",
+  "measurement_mode": "electrical_circuit_wire",
+  "schedule_ref": "REF_2_ACAD_TABLE_1",
+  "circuit_no": "L1",
+  "conductor_basis": "single_core_wire",
+  "core_count": 3,
+  "linked_drop_layers": ["E-LTG-SW"]
+},
+"E-RISER": {
+  "status": "MAPPED",
+  "code": "26 05 10",
+  "title": "SMDB Feeder Riser",
+  "discipline": "Electrical",
+  "measurement_mode": "electrical_section_riser",
+  "block_filter": ["RISER_SMDB"],
+  "from_level_m": 0.0,
+  "to_level_m": 7.0,
+  "termination_height_m": 1.80,
+  "section_evidence_ref": "LEVEL_DELTA:0.0->7.0",
+  "termination_evidence_ref": "USER_EXPLICIT_PROMPT",
+  "elevation_rule_id": "SMDB_RISER"
+},
+"E-FDR-CABLE": {
+  "status": "MAPPED",
+  "code": "26 05 11",
+  "title": "SMDB Feeder F1",
+  "discipline": "Electrical",
+  "measurement_mode": "electrical_circuit_wire",
+  "schedule_ref": "REF_2_ACAD_TABLE_1",
+  "circuit_no": "F1",
+  "conductor_basis": "multicore_cable",
+  "core_multiplier": 1,
+  "linked_riser_layers": ["E-RISER"]
+}
+```
 
 Quick PDF Layer -> Mode Guide:
 - Double-line vector walls (`A-WALL`, `STYLE_BLACK_LW0.25mm_SOLID`) -> `paired_centerline_length` (with `"double_line_wall": true`, and `"paired_only": true` if `parallel_pair_ratio < 0.65`) or `vertical_wall_area` (with verified `height_m`).

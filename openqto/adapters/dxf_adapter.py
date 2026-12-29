@@ -172,7 +172,7 @@ class DXFAdapter(BaseQTOAdapter):
             self._items, self._block_refs, self._texts, self._encoding_stats = _MEM_DXF_CACHE[key]
             return self._items, self._block_refs, self._texts
 
-        pkl_path = Path(tempfile.gettempdir()) / "qto_geom_cache" / f"dxf2_{geom_tag}_{self.sha256[:24]}.pkl"
+        pkl_path = Path(tempfile.gettempdir()) / "qto_geom_cache" / f"dxf3_{geom_tag}_{self.sha256[:24]}.pkl"
         if pkl_path.exists():
             try:
                 cached = pickle.loads(pkl_path.read_bytes())
@@ -309,7 +309,26 @@ class DXFAdapter(BaseQTOAdapter):
         views = detect_views_and_clusters(doc, items, texts, extents)
         intel = build_drawing_intelligence(doc, items, texts, views, extents, insunits)
 
+        from ..electrical import enrich_electrical_schedules
+
+        # Expose CAD block ATTRIB tags deterministically in inspection.json
+        all_block_attrs: list[dict[str, Any]] = []
+        for br in block_refs:
+            if br.attributes:
+                pos = [round(float(br.geom.x), 3), round(float(br.geom.y), 3)] if br.geom is not None else [0.0, 0.0]
+                all_block_attrs.append(
+                    {
+                        "handle": br.handle,
+                        "layer": br.layer,
+                        "block_name": br.effective_block_name or br.block_name,
+                        "position": pos,
+                        "attributes": dict(br.attributes),
+                    }
+                )
+        intel.block_attributes = all_block_attrs[:500]
+
         defects: list[DefectItem] = []
+        defects.extend(enrich_electrical_schedules(intel.schedules))
         xrefs, xref_defects = self._scan_xrefs(doc)
         defects.extend(xref_defects)
 
@@ -366,6 +385,19 @@ class DXFAdapter(BaseQTOAdapter):
                 )
             )
         for v in views:
+            if v.is_nts:
+                defects.append(
+                    DefectItem(
+                        code="CAD_NTS_VIEW_DETECTED",
+                        severity="HIGH",
+                        category="SCALE",
+                        message=(
+                            f"View '{v.view_id}' ('{v.title}') is marked NTS or Single Line / Schematic Diagram. "
+                            "Geometric measurement is blocked; use it for structured schedule metadata only."
+                        ),
+                        metrics={"view_id": v.view_id, "view_type": v.view_type},
+                    )
+                )
             if v.view_type in ("ELEVATION", "SECTION"):
                 defects.append(
                     DefectItem(
@@ -500,9 +532,13 @@ class DXFAdapter(BaseQTOAdapter):
             acis_solids = [it for it in l_items if it.geom_kind == "acis_solid"]
 
             blk_map: dict[str, int] = defaultdict(int)
+            blk_attr_samples: dict[str, list[dict[str, str]]] = defaultdict(list)
             non_uniform_handles: list[str] = []
             for br in l_brefs:
-                blk_map[br.effective_block_name or br.block_name] += 1
+                eff_bname = br.effective_block_name or br.block_name
+                blk_map[eff_bname] += 1
+                if br.attributes and len(blk_attr_samples[eff_bname]) < 25:
+                    blk_attr_samples[eff_bname].append({"handle": br.handle, **dict(br.attributes)})
                 sx, sy, _ = br.block_scale
                 if abs(abs(sx) - abs(sy)) > 1e-3 or sx < 0 or sy < 0:
                     non_uniform_handles.append(br.handle)
@@ -646,6 +682,7 @@ class DXFAdapter(BaseQTOAdapter):
                     length_stats_raw=_stats_summary(lengths_raw),
                     area_stats_raw=_stats_summary(areas_raw),
                     sample_nearby_texts=nearby_samples,
+                    block_attribute_samples=dict(blk_attr_samples),
                 )
             )
 

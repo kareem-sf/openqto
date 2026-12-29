@@ -1150,6 +1150,10 @@ class PDFAdapter(BaseQTOAdapter):
             "page_count": len(self._page_records),
         }
 
+        from ..electrical import enrich_electrical_schedules
+
+        defects.extend(enrich_electrical_schedules(self._page_schedules))
+
         intel = DrawingIntelligence(
             spot_levels=spot_levels[:60],
             inferred_level_deltas=level_deltas,

@@ -18,7 +18,12 @@ from pypdf import PdfReader
 from ._geom_compat import Point, Polygon, STRtree, box
 from .arabic_text import normalize_arabic_indic_digits, normalize_pdf_text
 from .geometry_ops import ExtractedGeomItem
-from .intelligence import SCHEDULE_TITLE_HINTS, DecodedTextEntity, classify_view_type_from_texts
+from .intelligence import (
+    SCHEDULE_TITLE_HINTS,
+    DecodedTextEntity,
+    classify_view_type_from_texts,
+    detect_nts_or_sld_texts,
+)
 from .models import ExtractedSchedule, ViewType
 from .pdf_stream import PT_TO_MM, build_page_to_upright_mm_matrix
 
@@ -59,8 +64,11 @@ SCHEDULE_HEADER_KEYWORDS = (
     "mark", "type", "width", "height", "size", "qty", "count", "quantity", "desc", "description",
     "unit", "area", "finish", "material", "rebar", "reinforcement", "footing", "column", "beam",
     "door", "window", "opening", "schedule", "boq", "item", "code", "remarks", "notes",
+    "panel", "db", "smdb", "mdb", "msb", "distribution", "circuit", "ckt", "breaker", "feeder",
+    "cable", "wire", "conductor", "conduit", "cpc", "earth", "mcb", "mccb", "load",
     "نموذج", "النوع", "العرض", "الارتفاع", "المقاس", "العدد", "الكمية", "البيان", "الوحدة",
     "التسليح", "قواعد", "أعمدة", "كمرات", "أبواب", "شبابيك", "ملاحظات", "جدول",
+    "لوحة", "توزيع", "دوائر", "دائرة", "قاطع", "كابل", "سلك", "أسلاك", "مغذي", "أرضي", "ماسورة",
 )
 
 COVER_INDEX_RE = re.compile(
@@ -346,7 +354,7 @@ def classify_pdf_sheet_role(
 ) -> tuple[ViewType, str, list[str], bool]:
     """Classifies a PDF page/viewport into (ViewType, sheet_role, evidence_texts, is_nts)."""
     joined = "\n".join(texts)
-    is_nts = bool(NTS_RE.search(joined))
+    is_nts = bool(NTS_RE.search(joined)) or detect_nts_or_sld_texts(texts)
     vtype, ev = classify_view_type_from_texts(texts)
 
     # Language-independent CAD OCG layer signal when text evidence did not explicitly prove a PLAN
@@ -395,6 +403,10 @@ def classify_pdf_sheet_role(
 
 
 def _classify_schedule_type(title_and_headers: str) -> str:
+    from .electrical import is_electrical_db_schedule
+
+    if is_electrical_db_schedule(title_and_headers, []):
+        return "ELECTRICAL_DB"
     low = title_and_headers.lower()
     for skind, words in SCHEDULE_TITLE_HINTS.items():
         if any(w in low for w in words):
@@ -759,6 +771,9 @@ def reconstruct_pdf_schedules(
                 else:
                     i += 1
 
+    from .electrical import enrich_electrical_schedules
+
+    enrich_electrical_schedules(schedules)
     return schedules
 
 

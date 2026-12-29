@@ -131,6 +131,16 @@ VALID_CAD_MEASUREMENT_MODES: frozenset[str] = frozenset(
         "volume_extruded",
         "block_count",
         "entity_count",
+        "electrical_device_drop",
+        "electrical_section_riser",
+        "electrical_circuit_wire",
+    }
+)
+ELECTRICAL_MODES: frozenset[str] = frozenset(
+    {
+        "electrical_device_drop",
+        "electrical_section_riser",
+        "electrical_circuit_wire",
     }
 )
 VALID_IFC_MEASUREMENT_MODES: frozenset[str] = frozenset(
@@ -143,6 +153,219 @@ VALID_IFC_MEASUREMENT_MODES: frozenset[str] = frozenset(
 )
 
 
+def _is_finite_num(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
+def _resolve_schedule_circuit(
+    inspection_dict: dict[str, Any],
+    schedule_ref: str,
+    circuit_no: str = "",
+    panel_id: str = "",
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Looks up a verified schedule (primary or --ref) and optional electrical circuit row."""
+    schedules = inspection_dict.get("intelligence", {}).get("schedules") or []
+    matched_sched = next((s for s in schedules if isinstance(s, dict) and str(s.get("schedule_id", "")) == schedule_ref), None)
+    if matched_sched is None:
+        return None, None
+    if not circuit_no:
+        return matched_sched, None
+    target_ckt = str(circuit_no).strip().upper()
+    target_panel = str(panel_id).strip().upper()
+    for c in matched_sched.get("electrical_circuits") or []:
+        if not isinstance(c, dict):
+            continue
+        if str(c.get("circuit_no", "")).strip().upper() == target_ckt:
+            if target_panel and str(c.get("panel_id", "")).strip().upper() != target_panel:
+                continue
+            return matched_sched, c
+    return matched_sched, None
+
+
+def _resolve_verified_section_deltas(
+    inspection_dict: dict[str, Any],
+    dcfg: dict[str, Any],
+    approval_mode: str,
+) -> tuple[list[float], float, str | None]:
+    """Resolves and verifies floor-to-floor section deltas for electrical_section_riser against DrawingIntelligence."""
+    intel = inspection_dict.get("intelligence", {})
+    raw_deltas = [d for d in (intel.get("inferred_level_deltas") or []) if isinstance(d, dict)]
+    raw_levels = [lv for lv in (intel.get("spot_levels") or []) if isinstance(lv, dict)]
+    known_delta_vals = [float(d["delta"]) for d in raw_deltas if _is_finite_num(d.get("delta")) and float(d["delta"]) > 0]
+    known_level_vals = [float(lv["elevation_value"]) for lv in raw_levels if _is_finite_num(lv.get("elevation_value"))]
+
+    ev_ref = str(dcfg.get("section_evidence_ref") or dcfg.get("dimension_evidence_ref") or "").strip()
+    allow_explicit_user = approval_mode == "STRICT_EITL" and ev_ref == "USER_EXPLICIT_PROMPT"
+
+    floor_deltas_cfg = dcfg.get("floor_deltas_m")
+    from_lvl = dcfg.get("from_level_m")
+    to_lvl = dcfg.get("to_level_m")
+
+    if isinstance(floor_deltas_cfg, list) and len(floor_deltas_cfg) > 0:
+        parsed_deltas: list[float] = []
+        for dv in floor_deltas_cfg:
+            if not _is_finite_num(dv) or float(dv) <= 0:
+                return [], 0.0, f"floor_deltas_m must contain positive finite numbers (got {dv!r})."
+            fval = round(float(dv), 4)
+            if not allow_explicit_user and not any(abs(kd - fval) <= 0.02 for kd in known_delta_vals):
+                return (
+                    [],
+                    0.0,
+                    f"E_UNGROUNDED_DIMENSION_HALLUCINATION: floor delta {fval} m does not match any verified section inferred_level_deltas ({known_delta_vals}).",
+                )
+            parsed_deltas.append(fval)
+        return parsed_deltas, round(sum(parsed_deltas), 4), None
+
+    if _is_finite_num(from_lvl) and _is_finite_num(to_lvl):
+        lo = min(float(from_lvl), float(to_lvl))
+        hi = max(float(from_lvl), float(to_lvl))
+        span = round(hi - lo, 4)
+        if span <= 0:
+            return [], 0.0, f"from_level_m ({from_lvl}) and to_level_m ({to_lvl}) must define a positive vertical riser span."
+        if not allow_explicit_user:
+            has_lo = any(abs(lv - lo) <= 0.02 for lv in known_level_vals)
+            has_hi = any(abs(lv - hi) <= 0.02 for lv in known_level_vals)
+            if not (has_lo and has_hi):
+                return (
+                    [],
+                    0.0,
+                    f"E_UNGROUNDED_DIMENSION_HALLUCINATION: riser levels {lo} -> {hi} do not match verified spot_levels ({sorted(set(known_level_vals))}).",
+                )
+            # Collect matching inter-floor deltas between lo and hi from inferred_level_deltas
+            chain = [
+                round(float(d["delta"]), 4)
+                for d in sorted(raw_deltas, key=lambda x: float(x.get("from_level", 0.0)))
+                if _is_finite_num(d.get("from_level"))
+                and _is_finite_num(d.get("to_level"))
+                and _is_finite_num(d.get("delta"))
+                and float(d["from_level"]) >= lo - 0.02
+                and float(d["to_level"]) <= hi + 0.02
+            ]
+            # Deduplicate identical (from, to) entries across views while summing distinct floor steps
+            seen_steps: set[tuple[float, float]] = set()
+            uniq_chain: list[float] = []
+            for d in sorted(raw_deltas, key=lambda x: float(x.get("from_level", 0.0))):
+                if (
+                    _is_finite_num(d.get("from_level"))
+                    and _is_finite_num(d.get("to_level"))
+                    and _is_finite_num(d.get("delta"))
+                    and float(d["from_level"]) >= lo - 0.02
+                    and float(d["to_level"]) <= hi + 0.02
+                ):
+                    key = (round(float(d["from_level"]), 3), round(float(d["to_level"]), 3))
+                    if key not in seen_steps:
+                        seen_steps.add(key)
+                        uniq_chain.append(round(float(d["delta"]), 4))
+            if uniq_chain and abs(sum(uniq_chain) - span) <= 0.02:
+                return uniq_chain, round(sum(uniq_chain), 4), None
+            if chain and abs(sum(chain) - span) <= 0.02:
+                return chain, round(sum(chain), 4), None
+        return [span], span, None
+
+    return (
+        [],
+        0.0,
+        "E_UNGROUNDED_DIMENSION_HALLUCINATION: electrical_section_riser requires verified floor_deltas_m or from_level_m/to_level_m from section levels.",
+    )
+
+
+def _validate_electrical_conductor_cfg(
+    lname: str,
+    dcfg: dict[str, Any],
+    inspection_dict: dict[str, Any],
+    prefix: str,
+    violations: list[str],
+    *,
+    required: bool,
+) -> None:
+    """Enforces schedule binding, UNPARSED_CONDUCTOR_SPEC quarantine, and multicore 1x multiplier lock."""
+    sched_ref = str(dcfg.get("schedule_ref") or "").strip()
+    circuit_no = str(dcfg.get("circuit_no") or "").strip()
+    panel_id = str(dcfg.get("panel_id") or "").strip()
+    basis = str(dcfg.get("conductor_basis") or "").strip()
+
+    if not required and not sched_ref and not basis:
+        return
+
+    if not sched_ref:
+        violations.append(
+            f"{prefix}Layer '{lname}' requires verified 'schedule_ref' linking to a DB schedule in inspection.intelligence.schedules."
+        )
+        return
+
+    sched_obj, ckt_obj = _resolve_schedule_circuit(inspection_dict, sched_ref, circuit_no, panel_id)
+    if sched_obj is None:
+        known_sids = [s.get("schedule_id") for s in (inspection_dict.get("intelligence", {}).get("schedules") or []) if isinstance(s, dict)]
+        violations.append(
+            f"{prefix}Layer '{lname}' references unknown schedule_ref '{sched_ref}' (available: {known_sids})."
+        )
+        return
+
+    if circuit_no and ckt_obj is None:
+        violations.append(
+            f"{prefix}Layer '{lname}' references circuit_no '{circuit_no}' not found in schedule '{sched_ref}'."
+        )
+        return
+
+    if ckt_obj is not None:
+        if str(ckt_obj.get("parse_status", "")) == "UNPARSED_CONDUCTOR_SPEC" or str(ckt_obj.get("conductor_basis", "")) == "UNPARSED_CONDUCTOR_SPEC":
+            violations.append(
+                f"{prefix}E_UNPARSED_CONDUCTOR_SPEC: Layer '{lname}' references quarantined circuit '{circuit_no}' "
+                f"in '{sched_ref}' with ambiguous/unparsed spec '{ckt_obj.get('conductor_spec_raw', '')}' "
+                f"({ckt_obj.get('parse_reason', '')}). Confirm exact conductor specification before calculating."
+            )
+            return
+        if str(ckt_obj.get("parse_status", "")) == "SPARE":
+            violations.append(
+                f"{prefix}Layer '{lname}' references SPARE circuit '{circuit_no}' in '{sched_ref}'; cannot compute active takeoff for a spare way."
+            )
+            return
+
+    if basis not in ("single_core_wire", "multicore_cable"):
+        violations.append(
+            f"{prefix}E_UNPARSED_CONDUCTOR_SPEC: Layer '{lname}' must explicitly confirm conductor_basis as "
+            f"'single_core_wire' or 'multicore_cable' (got {basis!r})."
+        )
+        return
+
+    if ckt_obj is not None and str(ckt_obj.get("conductor_basis", "")) in ("single_core_wire", "multicore_cable"):
+        sched_basis = str(ckt_obj["conductor_basis"])
+        if sched_basis != basis:
+            violations.append(
+                f"{prefix}E_UNPARSED_CONDUCTOR_SPEC: Layer '{lname}' declares conductor_basis='{basis}' which conflicts "
+                f"with verified DB schedule '{sched_ref}' circuit '{circuit_no}' ('{sched_basis}': '{ckt_obj.get('conductor_spec_raw', '')}')."
+            )
+            return
+
+    if basis == "multicore_cable":
+        cm = dcfg.get("core_multiplier", 1)
+        if not _is_finite_num(cm) or abs(float(cm) - 1.0) > 1e-6:
+            violations.append(
+                f"{prefix}E_MULTICORE_MULTIPLIER_VIOLATION: Layer '{lname}' uses multicore_cable with core_multiplier={cm!r}; "
+                "multicore cables strictly enforce core_multiplier=1 (linear cable length, never multiplied by core count)."
+            )
+    else:
+        eff_cores = dcfg.get("core_count", ckt_obj.get("core_count") if ckt_obj else None)
+        if isinstance(eff_cores, bool) or not isinstance(eff_cores, int) or eff_cores < 1:
+            violations.append(
+                f"{prefix}E_UNPARSED_CONDUCTOR_SPEC: Layer '{lname}' uses single_core_wire without a valid positive integer 'core_count' (got {eff_cores!r})."
+            )
+        elif ckt_obj is not None and isinstance(ckt_obj.get("core_count"), int) and int(ckt_obj["core_count"]) != eff_cores:
+            violations.append(
+                f"{prefix}E_UNPARSED_CONDUCTOR_SPEC: Layer '{lname}' core_count={eff_cores} conflicts with verified DB schedule "
+                f"'{sched_ref}' circuit '{circuit_no}' core_count={ckt_obj['core_count']}."
+            )
+
+    tail_m = dcfg.get("termination_tail_m", 0.0)
+    if not _is_finite_num(tail_m) or float(tail_m) < 0:
+        violations.append(f"{prefix}Layer '{lname}' termination_tail_m must be a non-negative finite number (got {tail_m!r}).")
+    elif float(tail_m) > 0 and not bool(dcfg.get("include_termination_tail", False)):
+        violations.append(
+            f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' sets termination_tail_m={tail_m} "
+            "without explicit engineer request include_termination_tail=true (tails default to 0.00 m)."
+        )
+
+
 def _validate_dispositions_block(
     dispositions: dict[str, Any],
     inspection_dict: dict[str, Any],
@@ -151,10 +374,12 @@ def _validate_dispositions_block(
     selected_view_types: list[str],
     violations: list[str],
     scope_label: str = "",
+    all_scope_dispositions: dict[str, Any] | None = None,
 ) -> None:
     """Validates each layer disposition entry against mode, view-type extrusion lock, and dimension evidence rules."""
     prefix = f"[{scope_label}] " if scope_label else ""
     allowed_modes = VALID_CAD_MEASUREMENT_MODES if is_cad else VALID_IFC_MEASUREMENT_MODES
+    scope_disps_view = all_scope_dispositions if all_scope_dispositions is not None else dispositions
     for lname, dcfg in dispositions.items():
         if not isinstance(dcfg, dict):
             violations.append(f"{prefix}Disposition entry for '{lname}' must be an object.")
@@ -179,24 +404,24 @@ def _validate_dispositions_block(
             )
             continue
 
-        # Prevent silent 0-row PDF drop when an agent mistakenly uses CAD-only 'block_count' on a PDF
-        if mode == "block_count" and str(inspection_dict.get("source_format", "")).upper() in ("PDF", "PDF_PACKET"):
+        # Prevent silent 0-row PDF drop when an agent mistakenly uses CAD-only block modes on a PDF
+        if mode in ("block_count", "electrical_device_drop") and str(inspection_dict.get("source_format", "")).upper() in ("PDF", "PDF_PACKET"):
             violations.append(
-                f"{prefix}Layer '{lname}' uses 'block_count' on a PDF drawing, which has zero CAD INSERT blocks. "
-                "Use 'entity_count' to count symbols/shapes on PDF layers."
+                f"{prefix}Layer '{lname}' uses '{mode}' on a PDF drawing, which has zero CAD INSERT blocks. "
+                "Use 'entity_count' for PDF symbols or supply a 2D DWG/DXF electrical plan."
             )
             continue
 
-        # Hard block 2D floor height extrusion on Elevation or Section views
+        # Hard block 2D floor height extrusion & parametric plan drops on Elevation or Section views
         if (
-            mode in ("vertical_wall_area", "volume_extruded")
+            mode in ("vertical_wall_area", "volume_extruded", "electrical_device_drop", "electrical_circuit_wire")
             and is_cad
             and any(vt in ("ELEVATION", "SECTION") for vt in selected_view_types)
         ):
             violations.append(
                 f"{prefix}Layer '{lname}' requests '{mode}' on an ELEVATION/SECTION view ({selected_view_types}); "
-                "extruding 2D vertical elevations by floor height is physically invalid. "
-                "Use 2D modes ('raw_length' / 'closed_polygon_area') or omit elevation view_ids."
+                "2D floor-plan extrusions/drops are prohibited on Elevation/Section views. "
+                "Pass sections via --ref for verified spot_levels/inferred_level_deltas instead."
             )
 
         if mode == "vertical_wall_area":
@@ -229,17 +454,110 @@ def _validate_dispositions_block(
                     "(valid formats: 'LEVEL_DELTA:...', 'SCHEDULE:<id>', 'CALLOUT:<text>', or 'USER_EXPLICIT_PROMPT')."
                 )
 
+        if mode == "electrical_device_drop":
+            r_elev = dcfg.get("routing_elevation_m")
+            m_elev = dcfg.get("mounting_elevation_m")
+            if not _is_finite_num(r_elev) or not _is_finite_num(m_elev):
+                violations.append(
+                    f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' uses 'electrical_device_drop' "
+                    "without explicit finite 'routing_elevation_m' and 'mounting_elevation_m' (default heights are prohibited)."
+                )
+            else:
+                r_ref = dcfg.get("routing_elevation_evidence_ref") or dcfg.get("dimension_evidence_ref")
+                m_ref = dcfg.get("mounting_elevation_evidence_ref") or dcfg.get("dimension_evidence_ref")
+                for fld_lbl, ev_ref in (("routing_elevation_m", r_ref), ("mounting_elevation_m", m_ref)):
+                    if approval_mode == "DELEGATED_BEST_PRACTICES":
+                        if not _verify_dimension_evidence_exists(inspection_dict, ev_ref):
+                            violations.append(
+                                f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies {fld_lbl} "
+                                "without verified evidence (valid: 'LEVEL_DELTA:...', 'SCHEDULE:<id>', 'CALLOUT:<text>', or 'USER_EXPLICIT_PROMPT')."
+                            )
+                    else:
+                        if ev_ref is not None and str(ev_ref).strip():
+                            if not _verify_dimension_evidence_exists(inspection_dict, ev_ref):
+                                violations.append(
+                                    f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' {fld_lbl} cites unverified evidence '{ev_ref}'."
+                                )
+                        elif not (str(dcfg.get("dimension_source") or "").strip() or bool(dcfg.get("elevation_confirmed", False))):
+                            violations.append(
+                                f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies {fld_lbl} "
+                                "without drawing evidence or explicit engineer confirmation (set dimension_evidence_ref='USER_EXPLICIT_PROMPT' or dimension_source)."
+                            )
+            tail_m = dcfg.get("termination_tail_m", 0.0)
+            if not _is_finite_num(tail_m) or float(tail_m) < 0:
+                violations.append(f"{prefix}Layer '{lname}' termination_tail_m must be a non-negative finite number.")
+            elif float(tail_m) > 0 and not bool(dcfg.get("include_termination_tail", False)):
+                violations.append(
+                    f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' sets termination_tail_m={tail_m} "
+                    "without explicit engineer request include_termination_tail=true (tails default to 0.00 m)."
+                )
+            _validate_electrical_conductor_cfg(lname, dcfg, inspection_dict, prefix, violations, required=False)
+
+        if mode == "electrical_section_riser":
+            _, _, delta_err = _resolve_verified_section_deltas(inspection_dict, dcfg, approval_mode)
+            if delta_err:
+                violations.append(f"{prefix}Layer '{lname}': {delta_err}")
+            term_h = dcfg.get("termination_height_m")
+            if not _is_finite_num(term_h) or float(term_h) < 0:
+                violations.append(
+                    f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' uses 'electrical_section_riser' "
+                    "without explicit non-negative 'termination_height_m' (default termination heights are prohibited)."
+                )
+            else:
+                t_ref = dcfg.get("termination_evidence_ref") or dcfg.get("dimension_evidence_ref")
+                if approval_mode == "DELEGATED_BEST_PRACTICES":
+                    if not _verify_dimension_evidence_exists(inspection_dict, t_ref):
+                        violations.append(
+                            f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies termination_height_m={term_h} "
+                            "without verified evidence ('LEVEL_DELTA:...', 'SCHEDULE:<id>', 'CALLOUT:<text>', or 'USER_EXPLICIT_PROMPT')."
+                        )
+                elif t_ref is not None and str(t_ref).strip():
+                    if not _verify_dimension_evidence_exists(inspection_dict, t_ref):
+                        violations.append(
+                            f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' termination_height_m cites unverified evidence '{t_ref}'."
+                        )
+                elif not (str(dcfg.get("dimension_source") or "").strip() or bool(dcfg.get("elevation_confirmed", False))):
+                    violations.append(
+                        f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' specifies termination_height_m={term_h} "
+                        "without drawing evidence or explicit engineer confirmation."
+                    )
+            tail_m = dcfg.get("termination_tail_m", 0.0)
+            if not _is_finite_num(tail_m) or float(tail_m) < 0:
+                violations.append(f"{prefix}Layer '{lname}' termination_tail_m must be a non-negative finite number.")
+            elif float(tail_m) > 0 and not bool(dcfg.get("include_termination_tail", False)):
+                violations.append(
+                    f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' sets termination_tail_m={tail_m} "
+                    "without explicit engineer request include_termination_tail=true (tails default to 0.00 m)."
+                )
+            _validate_electrical_conductor_cfg(lname, dcfg, inspection_dict, prefix, violations, required=False)
+
+        if mode == "electrical_circuit_wire":
+            _validate_electrical_conductor_cfg(lname, dcfg, inspection_dict, prefix, violations, required=True)
+            for ldrop in dcfg.get("linked_drop_layers") or []:
+                ld_cfg = scope_disps_view.get(str(ldrop))
+                if not isinstance(ld_cfg, dict) or str(ld_cfg.get("status", "")).upper() != "MAPPED" or str(ld_cfg.get("measurement_mode", "")).strip() != "electrical_device_drop":
+                    violations.append(
+                        f"{prefix}Layer '{lname}' linked_drop_layers references '{ldrop}', which must be MAPPED as 'electrical_device_drop' in the same scope."
+                    )
+            for lriser in dcfg.get("linked_riser_layers") or []:
+                lr_cfg = scope_disps_view.get(str(lriser))
+                if not isinstance(lr_cfg, dict) or str(lr_cfg.get("status", "")).upper() != "MAPPED" or str(lr_cfg.get("measurement_mode", "")).strip() != "electrical_section_riser":
+                    violations.append(
+                        f"{prefix}Layer '{lname}' linked_riser_layers references '{lriser}', which must be MAPPED as 'electrical_section_riser' in the same scope."
+                    )
+
 
 def compute_inspection_hash(inspection_dict: dict[str, Any]) -> str:
     """Computes a canonical SHA-256 digest of an inspection JSON payload."""
-    canonical = json.dumps(
-        {
-            "inspection_id": inspection_dict.get("inspection_id"),
-            "source_sha256": inspection_dict.get("source_sha256"),
-            "layers": [layer.get("name") for layer in inspection_dict.get("layers_or_classes", [])],
-        },
-        sort_keys=True,
-    )
+    payload: dict[str, Any] = {
+        "inspection_id": inspection_dict.get("inspection_id"),
+        "source_sha256": inspection_dict.get("source_sha256"),
+        "layers": [layer.get("name") for layer in inspection_dict.get("layers_or_classes", [])],
+    }
+    ref_files = inspection_dict.get("reference_files") or []
+    if ref_files:
+        payload["reference_sha256s"] = [str(rf.get("sha256", "")) for rf in ref_files if isinstance(rf, dict)]
+    canonical = json.dumps(payload, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -247,11 +565,12 @@ def validate_mapping_contract(
     inspection_dict: dict[str, Any],
     mapping: dict[str, Any],
     actual_source_paths: Sequence[Path] | None = None,
+    actual_ref_paths: Sequence[Path] | None = None,
 ) -> dict[str, Any]:
     """Enforces the Hard Engine Lock Gate. Raises EITLGateError on ANY unapproved or guessed input."""
     violations: list[str] = []
 
-    # 1. File & Inspection Cryptographic Binding
+    # 1. File & Inspection Cryptographic Binding (Primary + Optional --ref Reference Files)
     expected_src_sha = str(inspection_dict.get("source_sha256", ""))
     if actual_source_paths:
         live_sha = compute_sha256(actual_source_paths)
@@ -259,6 +578,20 @@ def validate_mapping_contract(
             violations.append(
                 f"Source file SHA-256 changed since inspection (expected {expected_src_sha[:12]}, got {live_sha[:12]})."
             )
+
+    expected_refs = [rf for rf in (inspection_dict.get("reference_files") or []) if isinstance(rf, dict)]
+    if actual_ref_paths:
+        expected_ref_shas = sorted(str(rf.get("sha256", "")) for rf in expected_refs if rf.get("sha256"))
+        live_ref_shas = sorted(compute_sha256([Path(p).resolve()]) for p in actual_ref_paths)
+        if live_ref_shas != expected_ref_shas:
+            violations.append(
+                "Reference file (--ref) SHA-256 changed or mismatched since inspection; re-run inspect with current reference files."
+            )
+    if mapping.get("reference_sha256s") is not None:
+        exp_shas = sorted(str(rf.get("sha256", "")) for rf in expected_refs if rf.get("sha256"))
+        map_shas = sorted(str(x) for x in (mapping.get("reference_sha256s") or []))
+        if map_shas != exp_shas:
+            violations.append("mapping.reference_sha256s does not match inspection.reference_files SHA-256 provenance.")
 
     if str(mapping.get("source_sha256", "")) != expected_src_sha:
         violations.append("mapping.source_sha256 is missing or does not match inspection.source_sha256.")
@@ -334,6 +667,63 @@ def validate_mapping_contract(
         if isinstance(lp, dict)
     }
 
+    def _validate_cad_nts_scope_gate(
+        scope_cfg: dict[str, Any],
+        eff_disps: dict[str, Any],
+        scope_label: str,
+    ) -> None:
+        if is_pdf or not is_cad:
+            return
+        prefix = f"[{scope_label}] " if scope_label else ""
+        mapped_geom_modes = {
+            str(d.get("measurement_mode", "")).strip()
+            for d in eff_disps.values()
+            if isinstance(d, dict) and str(d.get("status", "")).upper() == "MAPPED"
+        }
+        if not (
+            mapped_geom_modes
+            & {
+                "raw_length",
+                "paired_centerline_length",
+                "closed_polygon_area",
+                "hatch_area",
+                "vertical_wall_area",
+                "volume_extruded",
+                "electrical_device_drop",
+                "electrical_section_riser",
+                "electrical_circuit_wire",
+            }
+        ):
+            return
+        sel_views: list[dict[str, Any]] = []
+        svid = str(scope_cfg.get("view_id") or "").strip()
+        if svid and svid in view_by_id:
+            sel_views.append(view_by_id[svid])
+        for av in scope_cfg.get("active_view_ids") or []:
+            if str(av) in view_by_id and view_by_id[str(av)] not in sel_views:
+                sel_views.append(view_by_id[str(av)])
+        if not sel_views:
+            s_rb = scope_cfg.get("region_bbox")
+            if isinstance(s_rb, list) and len(s_rb) == 4:
+                try:
+                    rb_box = box(float(s_rb[0]), float(s_rb[1]), float(s_rb[2]), float(s_rb[3]))
+                    for v in views:
+                        vb = v.get("bbox")
+                        if isinstance(vb, list) and len(vb) == 4:
+                            v_box = box(float(vb[0]), float(vb[1]), float(vb[2]), float(vb[3]))
+                            if rb_box.intersects(v_box) and rb_box.intersection(v_box).area > 1e-3:
+                                sel_views.append(v)
+                except Exception:
+                    pass
+        if not sel_views:
+            sel_views = list(views)
+        for v in sel_views:
+            if bool(v.get("is_nts", False)):
+                violations.append(
+                    f"{prefix}E_NTS_SLD_BLOCKED: View '{v.get('view_id')}' ('{v.get('title')}') is marked NTS or Single Line / Schematic Diagram; "
+                    "geometric measurement is strictly prohibited. Supply SLDs via --ref for structured schedule metadata only, or omit the NTS view."
+                )
+
     def _validate_pdf_scope_gate(
         scope_cfg: dict[str, Any],
         eff_disps: dict[str, Any],
@@ -357,6 +747,9 @@ def validate_mapping_contract(
                 "hatch_area",
                 "vertical_wall_area",
                 "volume_extruded",
+                "electrical_device_drop",
+                "electrical_section_riser",
+                "electrical_circuit_wire",
             }
         )
 
@@ -623,10 +1016,12 @@ def validate_mapping_contract(
                 selected_view_types=p_view_types,
                 violations=violations,
                 scope_label=p_label,
+                all_scope_dispositions=effective_disps,
             )
             eff_p_scale = float(p_scale) if isinstance(p_scale, (int, float)) and not isinstance(p_scale, bool) else (
                 float(raw_scale) if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool) else None
             )
+            _validate_cad_nts_scope_gate(p_cfg, effective_disps, p_label)
             _validate_pdf_scope_gate(p_cfg, effective_disps, eff_p_scale, p_label)
             total_mapped += sum(1 for v in effective_disps.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED")
             total_excluded += sum(1 for v in effective_disps.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "EXCLUDED")
@@ -674,8 +1069,10 @@ def validate_mapping_contract(
                 is_cad=is_cad,
                 selected_view_types=selected_view_types,
                 violations=violations,
+                all_scope_dispositions=dispositions,
             )
             eff_top_scale = float(raw_scale) if isinstance(raw_scale, (int, float)) and not isinstance(raw_scale, bool) else None
+            _validate_cad_nts_scope_gate(mapping, dispositions, "")
             _validate_pdf_scope_gate(mapping, dispositions, eff_top_scale, "")
         plans_count = 1
         total_mapped = sum(1 for v in dispositions.values() if isinstance(v, dict) and str(v.get("status", "")).upper() == "MAPPED")
@@ -685,6 +1082,12 @@ def validate_mapping_contract(
     if violations:
         if any("E_UNGROUNDED_DIMENSION_HALLUCINATION" in v for v in violations):
             err_code = "E_UNGROUNDED_DIMENSION_HALLUCINATION"
+        elif any("E_UNPARSED_CONDUCTOR_SPEC" in v for v in violations):
+            err_code = "E_UNPARSED_CONDUCTOR_SPEC"
+        elif any("E_MULTICORE_MULTIPLIER_VIOLATION" in v for v in violations):
+            err_code = "E_MULTICORE_MULTIPLIER_VIOLATION"
+        elif any("E_NTS_SLD_BLOCKED" in v for v in violations):
+            err_code = "E_NTS_SLD_BLOCKED"
         elif any("E_PDF_NTS_BLOCKED" in v for v in violations):
             err_code = "E_PDF_NTS_BLOCKED"
         elif any("E_PDF_RASTER_QUARANTINED" in v for v in violations):
@@ -714,19 +1117,45 @@ def validate_mapping_contract(
 
 
 def _verify_dimension_evidence_exists(inspection_dict: dict[str, Any], evidence_ref: Any) -> bool:
-    """Confirms a dimension_evidence_ref in DELEGATED_BEST_PRACTICES mode actually exists in DrawingIntelligence."""
+    """Confirms a dimension_evidence_ref actually exists in DrawingIntelligence (primary or --ref files)."""
     if not evidence_ref or not isinstance(evidence_ref, str):
         return False
     intel = inspection_dict.get("intelligence", {})
     ref = evidence_ref.strip()
     if ref.startswith("LEVEL_DELTA:"):
-        return len(intel.get("inferred_level_deltas", [])) > 0 or len(intel.get("spot_levels", [])) >= 2
+        deltas = [d for d in (intel.get("inferred_level_deltas") or []) if isinstance(d, dict)]
+        levels = [lv for lv in (intel.get("spot_levels") or []) if isinstance(lv, dict)]
+        if not deltas and len(levels) < 2:
+            return False
+        body = ref.split(":", 1)[1].strip()
+        if not body:
+            return False
+        # Verify concrete numbers if supplied (e.g., LEVEL_DELTA:0.2->3.6 or LEVEL_DELTA:REF_1:0.0->3.6 or LEVEL_DELTA:3.6)
+        nums = [float(m) for m in re.findall(r"[+\-]?\d+(?:\.\d+)?", body)]
+        known_levels = [float(lv["elevation_value"]) for lv in levels if _is_finite_num(lv.get("elevation_value"))]
+        known_deltas = [float(d["delta"]) for d in deltas if _is_finite_num(d.get("delta"))]
+        if "->" in body and len(nums) >= 2:
+            lo, hi = min(nums[-2], nums[-1]), max(nums[-2], nums[-1])
+            has_pair = any(abs(lv - lo) <= 0.02 for lv in known_levels) and any(abs(lv - hi) <= 0.02 for lv in known_levels)
+            has_delta = any(abs(kd - (hi - lo)) <= 0.02 for kd in known_deltas)
+            return has_pair or has_delta
+        if len(nums) == 1:
+            return any(abs(kd - abs(nums[0])) <= 0.02 for kd in known_deltas) or any(abs(lv - nums[0]) <= 0.02 for lv in known_levels)
+        # Non-numeric token (e.g., view_id / ref_id): must match an actual delta's view_id or ref_id (blocks LEVEL_DELTA:FAKE!)
+        low_b = body.lower()
+        return any(
+            low_b in str(d.get("view_id", "")).lower() or low_b == str(d.get("ref_id", "")).lower()
+            for d in deltas
+        )
     if ref.startswith("SCHEDULE:"):
         sid = ref.split(":", 1)[1].strip()
-        return any(s.get("schedule_id") == sid for s in intel.get("schedules", []))
+        return bool(sid) and any(s.get("schedule_id") == sid for s in intel.get("schedules", []))
     if ref.startswith("CALLOUT:"):
         needle = ref.split(":", 1)[1].strip().lower()
-        return any(needle in str(c.get("text", "")).lower() or needle == str(c.get("handle", "")).lower() for c in intel.get("inline_callouts", []))
+        return bool(needle) and any(
+            needle in str(c.get("text", "")).lower() or needle == str(c.get("handle", "")).lower()
+            for c in intel.get("inline_callouts", [])
+        )
     return ref == "USER_EXPLICIT_PROMPT"
 
 
@@ -737,10 +1166,17 @@ def run_calculation(
     proofs_dir: Path | None = None,
     cache_dir: Path | None = None,
     license_info: LicenseInfo | None = None,
+    ref_paths: Sequence[str | Path] | None = None,
 ) -> QTOResult:
     """Executes 100% deterministic QTO calculation after verifying the Hard Engine Lock Gate."""
     resolved_paths = [Path(p).resolve() for p in source_paths]
-    validate_mapping_contract(inspection_dict, mapping, actual_source_paths=resolved_paths)
+    resolved_refs = [Path(p).resolve() for p in ref_paths] if ref_paths else None
+    validate_mapping_contract(
+        inspection_dict,
+        mapping,
+        actual_source_paths=resolved_paths,
+        actual_ref_paths=resolved_refs,
+    )
 
     adapter = create_adapter(resolved_paths, cache_dir=cache_dir)
     unit_scale = float(mapping["unit_scale_to_m"])
@@ -948,7 +1384,7 @@ def _calculate_dxf(
         row_seq_start: int,
         scope_unit_scale: float,
         scope_anchors: list[dict[str, Any]] | None = None,
-    ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int]:
+    ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int, list[dict[str, Any]]]:
         collinear_tol_raw = max(1e-4, 0.001 / scope_unit_scale)
         # True geometric clipping on region_bbox / view_id crop_poly (prevents boundary-straddling elements from leaking!)
         filtered_items: list[ExtractedGeomItem] = []
@@ -1038,9 +1474,21 @@ def _calculate_dxf(
         deducted_geoms_by_group: dict[str, list[Any]] = defaultdict(list)
         measured_geoms_by_group: dict[str, list[Any]] = defaultdict(list)
         consumed_opening_handles: set[str] = set()
+        electrical_params: list[dict[str, Any]] = []
+        scope_drop_registry: dict[str, dict[str, Any]] = {}
+        scope_riser_registry: dict[str, dict[str, Any]] = {}
         row_seq = row_seq_start
 
-        for lname, cfg in sorted(dispositions.items()):
+        # Process electrical_circuit_wire AFTER device drops & section risers so linked drop/riser totals resolve cleanly
+        ordered_disps = sorted(
+            dispositions.items(),
+            key=lambda kv: (
+                1 if isinstance(kv[1], dict) and str(kv[1].get("measurement_mode", "")).strip() == "electrical_circuit_wire" else 0,
+                kv[0],
+            ),
+        )
+
+        for lname, cfg in ordered_disps:
             if not isinstance(cfg, dict) or str(cfg.get("status", "")).upper() != "MAPPED":
                 continue
 
@@ -1644,6 +2092,808 @@ def _calculate_dxf(
                             metrics={"overlap_deducted_m2": round(total_poly_overlap_m2, 4)},
                         )
                     )
+            elif mode == "electrical_device_drop":
+                unit_str = "m"
+                r_elev = round(float(cfg["routing_elevation_m"]), 4)
+                m_elev = round(float(cfg["mounting_elevation_m"]), 4)
+                drop_per_pt = round(abs(r_elev - m_elev), 4)
+                inc_tail = bool(cfg.get("include_termination_tail", False))
+                tail_m = round(float(cfg.get("termination_tail_m", 0.0) or 0.0), 4) if inc_tail else 0.0
+                per_pt_total = round(drop_per_pt + tail_m, 4)
+                rule_id = str(cfg.get("elevation_rule_id") or f"DROP_{len(electrical_params) + 1:02d}").strip()
+                ev_basis = str(
+                    cfg.get("dimension_evidence_ref")
+                    or cfg.get("routing_elevation_evidence_ref")
+                    or cfg.get("dimension_source")
+                    or "Engineer Confirmed (EITL)"
+                )
+                electrical_params.append(
+                    {
+                        "rule_id": rule_id,
+                        "kind": "device_drop",
+                        "label": group_title,
+                        "layer": lname,
+                        "group_key": group_key,
+                        "routing_elevation_m": r_elev,
+                        "mounting_elevation_m": m_elev,
+                        "drop_per_point_m": drop_per_pt,
+                        "core_multiplier": 1,
+                        "include_termination_tail": inc_tail,
+                        "termination_tail_m": tail_m,
+                        "evidence_basis": ev_basis,
+                    }
+                )
+                target_blocks = cfg.get("block_filter")
+                for br in l_brefs:
+                    bname = br.effective_block_name or br.block_name
+                    if target_blocks and bname not in target_blocks:
+                        continue
+                    raw_b = list(br.geom.bounds) if br.geom else [0.0, 0.0, 0.0, 0.0]
+                    if br.geom is not None:
+                        measured_geoms_by_group[group_key].append(br.geom)
+                    attr_note = ""
+                    if br.attributes:
+                        kv_s = ", ".join(f"{ak}={av}" for ak, av in sorted(br.attributes.items())[:3] if av)
+                        if kv_s:
+                            attr_note = f"; {kv_s}"
+                    group_rows.append(
+                        QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=group_key,
+                            group_title=group_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=locate_on_grid(grid_sys, raw_b),
+                            room_ref=_find_room(br.geom),
+                            layer_or_class=lname,
+                            entity_handle_or_id=br.handle,
+                            entity_type=f"BLOCK:{bname}",
+                            measurement_mode=mode,
+                            count=1.0,
+                            length_m=0.0,
+                            width_or_thk_m=0.0,
+                            height_m=drop_per_pt,
+                            gross_qty=per_pt_total,
+                            deduction_qty=0.0,
+                            net_qty=per_pt_total,
+                            unit=unit_str,
+                            dimension_source=dim_source,
+                            decision_source=dec_source,
+                            bbox_m=_bbox_m(br.geom, scope_unit_scale),
+                            notes=f"Routing {r_elev:.2f} m to Mounting {m_elev:.2f} m ({bname}){attr_note}",
+                            metadata={
+                                "formula_kind": "device_drop",
+                                "param_rule_id": rule_id,
+                                "include_tail": inc_tail and tail_m > 0,
+                                "tail_m": tail_m,
+                            },
+                        )
+                    )
+                    row_seq += 1
+                scope_drop_registry[lname] = {
+                    "group_key": group_key,
+                    "title": group_title,
+                    "net_total": round(sum(r.net_qty for r in group_rows), 4),
+                    "count": len(group_rows),
+                    "rule_id": rule_id,
+                    "geoms": list(measured_geoms_by_group[group_key]),
+                }
+
+            elif mode == "electrical_section_riser":
+                unit_str = "m"
+                verified_deltas, section_sum_m, _ = _resolve_verified_section_deltas(inspection_dict, cfg, approval_mode)
+                term_h = round(float(cfg["termination_height_m"]), 4)
+                riser_h = round(section_sum_m + term_h, 4)
+                inc_tail = bool(cfg.get("include_termination_tail", False))
+                tail_m = round(float(cfg.get("termination_tail_m", 0.0) or 0.0), 4) if inc_tail else 0.0
+                per_riser_total = round(riser_h + tail_m, 4)
+                rule_id = str(cfg.get("elevation_rule_id") or f"RISER_{len(electrical_params) + 1:02d}").strip()
+                deltas_txt = " + ".join(f"{dv:.2f}" for dv in verified_deltas)
+                ev_basis = str(
+                    cfg.get("section_evidence_ref")
+                    or cfg.get("dimension_evidence_ref")
+                    or cfg.get("dimension_source")
+                    or f"Section Deltas ({deltas_txt} m)"
+                )
+
+                # Optional conductor schedule attached directly to a standalone riser
+                sched_ref = str(cfg.get("schedule_ref") or "").strip()
+                circuit_no = str(cfg.get("circuit_no") or "").strip()
+                panel_id = str(cfg.get("panel_id") or "").strip()
+                basis = str(cfg.get("conductor_basis") or "").strip()
+                _, ckt_obj = _resolve_schedule_circuit(inspection_dict, sched_ref, circuit_no, panel_id) if sched_ref else (None, None)
+                riser_core_mult = 1
+                if basis == "single_core_wire":
+                    riser_core_mult = int(cfg.get("core_count") or (ckt_obj.get("core_count") if ckt_obj else 1) or 1)
+
+                electrical_params.append(
+                    {
+                        "rule_id": rule_id,
+                        "kind": "section_riser",
+                        "label": group_title,
+                        "layer": lname,
+                        "group_key": group_key,
+                        "section_deltas_m": verified_deltas,
+                        "section_deltas_sum_m": section_sum_m,
+                        "termination_height_m": term_h,
+                        "riser_height_m": riser_h,
+                        "core_multiplier": 1,
+                        "include_termination_tail": inc_tail,
+                        "termination_tail_m": tail_m,
+                        "evidence_basis": ev_basis,
+                    }
+                )
+
+                target_blocks = cfg.get("block_filter")
+                matched_anchors: list[ExtractedGeomItem] = []
+                for br in l_brefs:
+                    bname = br.effective_block_name or br.block_name
+                    if target_blocks and bname not in target_blocks:
+                        continue
+                    matched_anchors.append(br)
+                if not matched_anchors and not target_blocks:
+                    matched_anchors = [it for it in l_items if it.geom is not None and not it.geom.is_empty]
+
+                for anc in matched_anchors:
+                    raw_b = list(anc.geom.bounds) if anc.geom else [0.0, 0.0, 0.0, 0.0]
+                    if anc.geom is not None:
+                        measured_geoms_by_group[group_key].append(anc.geom)
+                    anc_type = f"BLOCK:{anc.effective_block_name or anc.block_name}" if anc.geom_kind == "block_ref" else anc.dxftype
+                    group_rows.append(
+                        QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=group_key,
+                            group_title=group_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=locate_on_grid(grid_sys, raw_b),
+                            room_ref=_find_room(anc.geom),
+                            layer_or_class=lname,
+                            entity_handle_or_id=anc.handle if anc.geom_kind == "block_ref" else anc.root_handle,
+                            entity_type=anc_type,
+                            measurement_mode=mode,
+                            count=1.0,
+                            length_m=0.0,
+                            width_or_thk_m=0.0,
+                            height_m=riser_h,
+                            gross_qty=per_riser_total,
+                            deduction_qty=0.0,
+                            net_qty=per_riser_total,
+                            unit=unit_str,
+                            dimension_source=dim_source,
+                            decision_source=dec_source,
+                            bbox_m=_bbox_m(anc.geom, scope_unit_scale),
+                            notes=f"Section Deltas ({deltas_txt} m = {section_sum_m:.2f} m) + Termination {term_h:.2f} m",
+                            metadata={
+                                "formula_kind": "section_riser",
+                                "param_rule_id": rule_id,
+                                "include_tail": inc_tail and tail_m > 0,
+                                "tail_m": tail_m,
+                            },
+                        )
+                    )
+                    row_seq += 1
+
+                riser_net_total = round(sum(r.net_qty for r in group_rows), 4)
+                scope_riser_registry[lname] = {
+                    "group_key": group_key,
+                    "title": group_title,
+                    "net_total": riser_net_total,
+                    "count": len(group_rows),
+                    "rule_id": rule_id,
+                    "geoms": list(measured_geoms_by_group[group_key]),
+                }
+
+                # Optional direct wire/CPC expansion on standalone electrical_section_riser when schedule_ref is given
+                if group_rows and basis in ("single_core_wire", "multicore_cable"):
+                    cpc_cores = int(
+                        cfg.get("cpc_core_count")
+                        if cfg.get("cpc_core_count") is not None
+                        else (ckt_obj.get("cpc_core_count", 0) if ckt_obj else 0)
+                    )
+                    cpc_spec_txt = str(cfg.get("cpc_spec") or (ckt_obj.get("cpc_spec", "") if ckt_obj else "")).strip()
+                    cond_spec_txt = str(cfg.get("conductor_spec_raw") or (ckt_obj.get("conductor_spec_raw", "") if ckt_obj else "")).strip()
+                    agg_b_m = group_rows[0].bbox_m
+                    if basis == "single_core_wire":
+                        wire_rule_id = f"{rule_id}_WIRE"
+                        wire_gkey = f"{group_key}_wire"
+                        electrical_params.append(
+                            {
+                                "rule_id": wire_rule_id,
+                                "kind": "conductor_multiplier",
+                                "label": f"{group_title} - Single-Core Wire ({cond_spec_txt})" if cond_spec_txt else f"{group_title} - Single-Core Wire",
+                                "layer": lname,
+                                "group_key": wire_gkey,
+                                "conductor_basis": "single_core_wire",
+                                "core_multiplier": riser_core_mult,
+                                "include_termination_tail": False,
+                                "termination_tail_m": 0.0,
+                                "evidence_basis": f"SCHEDULE:{sched_ref}" + (f" ({circuit_no})" if circuit_no else ""),
+                            }
+                        )
+                        wire_total = round(riser_net_total * riser_core_mult, 4)
+                        w_title = f"{group_title} - Single-Core Wire ({cond_spec_txt})" if cond_spec_txt else f"{group_title} - Single-Core Wire"
+                        w_row = QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=wire_gkey,
+                            group_title=w_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=group_rows[0].grid_ref,
+                            room_ref=group_rows[0].room_ref,
+                            layer_or_class=lname,
+                            entity_handle_or_id=group_rows[0].entity_handle_or_id,
+                            entity_type="SINGLE_CORE_RISER_WIRE",
+                            measurement_mode="electrical_circuit_wire",
+                            count=float(riser_core_mult),
+                            length_m=0.0,
+                            width_or_thk_m=0.0,
+                            height_m=riser_net_total,
+                            gross_qty=wire_total,
+                            deduction_qty=0.0,
+                            net_qty=wire_total,
+                            unit="m",
+                            dimension_source=f"DB Schedule {sched_ref} ({cond_spec_txt or 'single_core_wire'})",
+                            decision_source=dec_source,
+                            bbox_m=agg_b_m,
+                            notes=f"Expanded riser wire: {riser_net_total:.2f} m x {riser_core_mult} cores",
+                            metadata={
+                                "formula_kind": "wire_core_expansion",
+                                "param_rule_id": wire_rule_id,
+                                "horiz_group_key": "",
+                                "horiz_row_count": 0,
+                                "vert_group_keys": [group_key],
+                                "core_multiplier": riser_core_mult,
+                                "include_tail": False,
+                            },
+                        )
+                        row_seq += 1
+                        ledger_rows.append(w_row)
+                        measured_geoms_by_group[wire_gkey].extend(measured_geoms_by_group[group_key])
+                        groups.append(
+                            QTOGroupSummary(
+                                group_key=wire_gkey,
+                                code=code,
+                                title=w_title,
+                                discipline=discipline,
+                                location_storey=location,
+                                layer_or_class=lname,
+                                measurement_mode="electrical_circuit_wire",
+                                unit="m",
+                                item_count=1,
+                                gross_total=wire_total,
+                                deduction_total=0.0,
+                                net_total=wire_total,
+                                dimension_source=w_row.dimension_source,
+                                decision_source=dec_source,
+                                metadata={"sort_order": 1, "conductor_basis": "single_core_wire", "core_multiplier": riser_core_mult},
+                            )
+                        )
+                    if cpc_cores > 0:
+                        cpc_rule_id = f"{rule_id}_CPC"
+                        cpc_gkey = f"{group_key}_cpc"
+                        electrical_params.append(
+                            {
+                                "rule_id": cpc_rule_id,
+                                "kind": "conductor_multiplier",
+                                "label": f"{group_title} - CPC Earth ({cpc_spec_txt})" if cpc_spec_txt else f"{group_title} - CPC Earth",
+                                "layer": lname,
+                                "group_key": cpc_gkey,
+                                "conductor_basis": "cpc_earth",
+                                "core_multiplier": cpc_cores,
+                                "include_termination_tail": False,
+                                "termination_tail_m": 0.0,
+                                "evidence_basis": f"SCHEDULE:{sched_ref}" + (f" ({circuit_no})" if circuit_no else ""),
+                            }
+                        )
+                        cpc_total = round(riser_net_total * cpc_cores, 4)
+                        c_title = f"{group_title} - CPC Earth ({cpc_spec_txt})" if cpc_spec_txt else f"{group_title} - CPC Earth"
+                        c_row = QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=cpc_gkey,
+                            group_title=c_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=group_rows[0].grid_ref,
+                            room_ref=group_rows[0].room_ref,
+                            layer_or_class=lname,
+                            entity_handle_or_id=group_rows[0].entity_handle_or_id,
+                            entity_type="CPC_EARTH_CONDUCTOR",
+                            measurement_mode="electrical_circuit_wire",
+                            count=float(cpc_cores),
+                            length_m=0.0,
+                            width_or_thk_m=0.0,
+                            height_m=riser_net_total,
+                            gross_qty=cpc_total,
+                            deduction_qty=0.0,
+                            net_qty=cpc_total,
+                            unit="m",
+                            dimension_source=f"DB Schedule {sched_ref} (CPC {cpc_spec_txt or f'{cpc_cores}x'})",
+                            decision_source=dec_source,
+                            bbox_m=agg_b_m,
+                            notes=f"Separate CPC earth conductor: {riser_net_total:.2f} m x {cpc_cores}",
+                            metadata={
+                                "formula_kind": "wire_core_expansion",
+                                "param_rule_id": cpc_rule_id,
+                                "horiz_group_key": "",
+                                "horiz_row_count": 0,
+                                "vert_group_keys": [group_key],
+                                "core_multiplier": cpc_cores,
+                                "include_tail": False,
+                            },
+                        )
+                        row_seq += 1
+                        ledger_rows.append(c_row)
+                        measured_geoms_by_group[cpc_gkey].extend(measured_geoms_by_group[group_key])
+                        groups.append(
+                            QTOGroupSummary(
+                                group_key=cpc_gkey,
+                                code=code,
+                                title=c_title,
+                                discipline=discipline,
+                                location_storey=location,
+                                layer_or_class=lname,
+                                measurement_mode="electrical_circuit_wire",
+                                unit="m",
+                                item_count=1,
+                                gross_total=cpc_total,
+                                deduction_total=0.0,
+                                net_total=cpc_total,
+                                dimension_source=c_row.dimension_source,
+                                decision_source=dec_source,
+                                metadata={"sort_order": 2, "conductor_basis": "cpc_earth", "core_multiplier": cpc_cores},
+                            )
+                        )
+
+            elif mode == "electrical_circuit_wire":
+                unit_str = "m"
+                sched_ref = str(cfg["schedule_ref"]).strip()
+                circuit_no = str(cfg.get("circuit_no") or "").strip()
+                panel_id = str(cfg.get("panel_id") or "").strip()
+                basis = str(cfg["conductor_basis"]).strip()
+                _, ckt_obj = _resolve_schedule_circuit(inspection_dict, sched_ref, circuit_no, panel_id)
+
+                cond_spec_txt = str(
+                    cfg.get("conductor_spec_raw") or (ckt_obj.get("conductor_spec_raw", "") if ckt_obj else "")
+                ).strip()
+                conduit_txt = str(
+                    cfg.get("conduit_size") or (ckt_obj.get("conduit_size", "") if ckt_obj else "")
+                ).strip()
+                cpc_spec_txt = str(
+                    cfg.get("cpc_spec") or (ckt_obj.get("cpc_spec", "") if ckt_obj else "")
+                ).strip()
+                cpc_cores = int(
+                    cfg.get("cpc_core_count")
+                    if cfg.get("cpc_core_count") is not None
+                    else (ckt_obj.get("cpc_core_count", 0) if ckt_obj else 0)
+                )
+                core_mult = (
+                    1
+                    if basis == "multicore_cable"
+                    else int(cfg.get("core_count") or (ckt_obj.get("core_count") if ckt_obj else 1) or 1)
+                )
+                inc_tail = bool(cfg.get("include_termination_tail", False))
+                tail_m = round(float(cfg.get("termination_tail_m", 0.0) or 0.0), 4) if inc_tail else 0.0
+                ev_basis = f"SCHEDULE:{sched_ref}" + (f" ({circuit_no})" if circuit_no else "")
+
+                # 1. Measure planar drawn horizontal runs (with standard collinear overlap deduplication)
+                line_candidates = [x for x in l_items if x.geom_kind in ("curve_or_line", "open_poly", "closed_poly")]
+                ov = analyze_and_deduplicate_lines(line_candidates, collinear_tol=collinear_tol_raw)
+                if ov.overlap_excess_length > collinear_tol_raw * 5 and dedup_overlaps:
+                    quarantined.append(
+                        DefectItem(
+                            code="DEDUPLICATED_OVERLAPPING_SEGMENTS",
+                            severity="MEDIUM",
+                            category="DUPLICATE_GEOMETRY",
+                            message=f"Removed {ov.overlap_excess_length * scope_unit_scale:.3f} m of duplicate collinear overlap on '{lname}'.",
+                            layer_or_class=lname,
+                            entity_ids=ov.overlapping_handles[:30],
+                        )
+                    )
+
+                run_gkey = f"{group_key}_conduit" if basis == "single_core_wire" else f"{group_key}_cable"
+                run_title = (
+                    f"{group_title} - Conduit / Circuit Run" + (f" ({conduit_txt})" if conduit_txt else "")
+                    if basis == "single_core_wire"
+                    else (f"{group_title} - Multi-Core Cable ({cond_spec_txt})" if cond_spec_txt else f"{group_title} - Multi-Core Cable")
+                )
+
+                horiz_rows: list[QTOEntityRow] = []
+                horiz_geoms: list[Any] = []
+                if dedup_overlaps and ov.overlap_excess_length > collinear_tol_raw * 5:
+                    for seg_idx, seg in enumerate(ov.merged_segments, start=1):
+                        len_m = round(seg.length * scope_unit_scale, 4)
+                        if len_m <= 1e-5:
+                            continue
+                        horiz_geoms.append(seg)
+                        raw_b = list(seg.bounds)
+                        horiz_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=run_gkey,
+                                group_title=run_title,
+                                code=code,
+                                discipline=discipline,
+                                location_storey=location,
+                                grid_ref=locate_on_grid(grid_sys, raw_b),
+                                room_ref=_find_room(seg),
+                                layer_or_class=lname,
+                                entity_handle_or_id=f"MERGED_{seg_idx}",
+                                entity_type="DEDUP_SEGMENT",
+                                measurement_mode="raw_length",
+                                count=1.0,
+                                length_m=len_m,
+                                width_or_thk_m=0.0,
+                                height_m=0.0,
+                                gross_qty=len_m,
+                                deduction_qty=0.0,
+                                net_qty=len_m,
+                                unit="m",
+                                dimension_source="Drawn Horizontal Run (Planar CAD Only)",
+                                decision_source=dec_source,
+                                bbox_m=_bbox_m(seg, scope_unit_scale),
+                                notes="Drawn horizontal run only (schematic homeruns excluded)",
+                            )
+                        )
+                        row_seq += 1
+                else:
+                    for it in line_candidates:
+                        len_m = round(it.raw_length * scope_unit_scale, 4)
+                        if len_m <= 1e-5:
+                            continue
+                        if it.geom is not None:
+                            horiz_geoms.append(it.geom)
+                        raw_b = list(it.geom.bounds) if it.geom else [0.0] * 4
+                        horiz_rows.append(
+                            QTOEntityRow(
+                                row_id=f"R{row_seq:04d}",
+                                group_key=run_gkey,
+                                group_title=run_title,
+                                code=code,
+                                discipline=discipline,
+                                location_storey=location,
+                                grid_ref=locate_on_grid(grid_sys, raw_b),
+                                room_ref=_find_room(it.geom),
+                                layer_or_class=lname,
+                                entity_handle_or_id=it.root_handle,
+                                entity_type=it.dxftype,
+                                measurement_mode="raw_length",
+                                count=1.0,
+                                length_m=len_m,
+                                width_or_thk_m=0.0,
+                                height_m=0.0,
+                                gross_qty=len_m,
+                                deduction_qty=0.0,
+                                net_qty=len_m,
+                                unit="m",
+                                dimension_source="Drawn Horizontal Run (Planar CAD Only)",
+                                decision_source=dec_source,
+                                bbox_m=_bbox_m(it.geom, scope_unit_scale),
+                                notes="Drawn horizontal run only (schematic homeruns excluded)",
+                            )
+                        )
+                        row_seq += 1
+
+                horiz_total_m = round(sum(r.net_qty for r in horiz_rows), 4)
+                all_hb = [r.bbox_m for r in horiz_rows if len(r.bbox_m) == 4]
+                agg_horiz_bbox_m = (
+                    [
+                        min(b[0] for b in all_hb),
+                        min(b[1] for b in all_hb),
+                        max(b[2] for b in all_hb),
+                        max(b[3] for b in all_hb),
+                    ]
+                    if all_hb
+                    else [0.0, 0.0, 0.0, 0.0]
+                )
+
+                # 2. Link vertical drops and section risers from same scope
+                vert_links: list[dict[str, Any]] = []
+                for ldrop in cfg.get("linked_drop_layers") or []:
+                    d_info = scope_drop_registry.get(str(ldrop))
+                    if d_info:
+                        vert_links.append({"kind": "drop", "layer": str(ldrop), **d_info})
+                for lriser in cfg.get("linked_riser_layers") or []:
+                    r_info = scope_riser_registry.get(str(lriser))
+                    if r_info:
+                        vert_links.append({"kind": "riser", "layer": str(lriser), **r_info})
+
+                vert_total_m = round(sum(float(vl["net_total"]) for vl in vert_links), 4)
+                run_rows: list[QTOEntityRow] = list(horiz_rows)
+
+                # Add live-linked vertical drop/riser rows inside the Conduit/Cable run group
+                for vl in vert_links:
+                    v_tot = round(float(vl["net_total"]), 4)
+                    if v_tot <= 0:
+                        continue
+                    v_lbl = "Linked Vertical Drops" if vl["kind"] == "drop" else "Linked Section Riser"
+                    run_rows.append(
+                        QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=run_gkey,
+                            group_title=run_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref="",
+                            room_ref="",
+                            layer_or_class=str(vl["layer"]),
+                            entity_handle_or_id=f"LINK:{vl['rule_id']}",
+                            entity_type="LINKED_VERTICAL_DROP" if vl["kind"] == "drop" else "LINKED_SECTION_RISER",
+                            measurement_mode="electrical_linked_vertical",
+                            count=1.0,
+                            length_m=0.0,
+                            width_or_thk_m=0.0,
+                            height_m=v_tot,
+                            gross_qty=v_tot,
+                            deduction_qty=0.0,
+                            net_qty=v_tot,
+                            unit="m",
+                            dimension_source=f"{v_lbl} ({vl['title']})",
+                            decision_source=dec_source,
+                            bbox_m=agg_horiz_bbox_m,
+                            notes=f"Live-linked from {vl['title']}",
+                            metadata={
+                                "formula_kind": "linked_group_subtotal",
+                                "source_group_key": str(vl["group_key"]),
+                            },
+                        )
+                    )
+                    row_seq += 1
+
+                # Register conductor multiplier parameter rule
+                base_rule_id = str(cfg.get("circuit_rule_id") or f"CKT_{circuit_no or len(electrical_params) + 1}").strip()
+                electrical_params.append(
+                    {
+                        "rule_id": base_rule_id,
+                        "kind": "conductor_multiplier",
+                        "label": f"{group_title} ({cond_spec_txt or basis})",
+                        "layer": lname,
+                        "group_key": f"{group_key}_wire" if basis == "single_core_wire" else run_gkey,
+                        "conductor_basis": basis,
+                        "core_multiplier": core_mult,
+                        "include_termination_tail": inc_tail,
+                        "termination_tail_m": tail_m,
+                        "evidence_basis": ev_basis,
+                    }
+                )
+
+                # Optional explicitly requested termination tail allowance row (0.00 m by default -> omitted)
+                if inc_tail and tail_m > 0:
+                    run_rows.append(
+                        QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=run_gkey,
+                            group_title=run_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref="",
+                            room_ref="",
+                            layer_or_class=lname,
+                            entity_handle_or_id=f"TAIL:{base_rule_id}",
+                            entity_type="TERMINATION_TAIL",
+                            measurement_mode="electrical_tail_allowance",
+                            count=1.0,
+                            length_m=tail_m,
+                            width_or_thk_m=0.0,
+                            height_m=0.0,
+                            gross_qty=tail_m,
+                            deduction_qty=0.0,
+                            net_qty=tail_m,
+                            unit="m",
+                            dimension_source="Engineer Requested Termination Tail",
+                            decision_source=dec_source,
+                            bbox_m=agg_horiz_bbox_m,
+                            notes=f"Editable termination/dressing tail allowance ({tail_m:.2f} m)",
+                            metadata={
+                                "formula_kind": "tail_param_ref",
+                                "param_rule_id": base_rule_id,
+                            },
+                        )
+                    )
+                    row_seq += 1
+
+                if run_rows:
+                    run_net_total = round(sum(r.net_qty for r in run_rows), 4)
+                    ledger_rows.extend(run_rows)
+                    measured_geoms_by_group[run_gkey].extend(horiz_geoms)
+                    groups.append(
+                        QTOGroupSummary(
+                            group_key=run_gkey,
+                            code=code,
+                            title=run_title,
+                            discipline=discipline,
+                            location_storey=location,
+                            layer_or_class=lname,
+                            measurement_mode=mode,
+                            unit="m",
+                            item_count=len(run_rows),
+                            gross_total=run_net_total,
+                            deduction_total=0.0,
+                            net_total=run_net_total,
+                            dimension_source=f"Drawn Runs + Linked Drops ({ev_basis})",
+                            decision_source=dec_source,
+                            metadata={
+                                "sort_order": 0,
+                                "conductor_basis": basis,
+                                "core_multiplier": 1,
+                                "horiz_row_count": len(horiz_rows),
+                                "schedule_ref": sched_ref,
+                                "circuit_no": circuit_no,
+                            },
+                        )
+                    )
+
+                    # 3. For single_core_wire, emit Expanded Single-Core Wire group: (Horiz_m + Vert_m [+ Tail]) * Core_Count
+                    if basis == "single_core_wire":
+                        wire_gkey = f"{group_key}_wire"
+                        wire_title = (
+                            f"{group_title} - Single-Core Wire ({cond_spec_txt})"
+                            if cond_spec_txt
+                            else f"{group_title} - Single-Core Wire ({core_mult}x1C)"
+                        )
+                        wire_total_m = round((horiz_total_m + vert_total_m + tail_m) * core_mult, 4)
+                        w_row = QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=wire_gkey,
+                            group_title=wire_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=horiz_rows[0].grid_ref if horiz_rows else "",
+                            room_ref=horiz_rows[0].room_ref if horiz_rows else "",
+                            layer_or_class=lname,
+                            entity_handle_or_id=f"WIRE:{circuit_no or lname}",
+                            entity_type="SINGLE_CORE_WIRE_EXPANSION",
+                            measurement_mode=mode,
+                            count=float(core_mult),
+                            length_m=horiz_total_m,
+                            width_or_thk_m=0.0,
+                            height_m=vert_total_m,
+                            gross_qty=wire_total_m,
+                            deduction_qty=0.0,
+                            net_qty=wire_total_m,
+                            unit="m",
+                            dimension_source=f"DB Schedule {sched_ref} ({cond_spec_txt or f'{core_mult}x1C'})",
+                            decision_source=dec_source,
+                            bbox_m=agg_horiz_bbox_m,
+                            notes=f"(Horiz {horiz_total_m:.2f} m + Vert {vert_total_m:.2f} m"
+                            + (f" + Tail {tail_m:.2f} m" if (inc_tail and tail_m > 0) else "")
+                            + f") x {core_mult} cores",
+                            metadata={
+                                "formula_kind": "wire_core_expansion",
+                                "param_rule_id": base_rule_id,
+                                "horiz_group_key": run_gkey,
+                                "horiz_row_count": len(horiz_rows),
+                                "vert_group_keys": [str(vl["group_key"]) for vl in vert_links],
+                                "core_multiplier": core_mult,
+                                "include_tail": inc_tail and tail_m > 0,
+                            },
+                        )
+                        row_seq += 1
+                        ledger_rows.append(w_row)
+                        measured_geoms_by_group[wire_gkey].extend(horiz_geoms)
+                        groups.append(
+                            QTOGroupSummary(
+                                group_key=wire_gkey,
+                                code=code,
+                                title=wire_title,
+                                discipline=discipline,
+                                location_storey=location,
+                                layer_or_class=lname,
+                                measurement_mode=mode,
+                                unit="m",
+                                item_count=1,
+                                gross_total=wire_total_m,
+                                deduction_total=0.0,
+                                net_total=wire_total_m,
+                                dimension_source=w_row.dimension_source,
+                                decision_source=dec_source,
+                                metadata={
+                                    "sort_order": 1,
+                                    "conductor_basis": "single_core_wire",
+                                    "core_multiplier": core_mult,
+                                    "schedule_ref": sched_ref,
+                                    "circuit_no": circuit_no,
+                                },
+                            )
+                        )
+
+                    # 4. Separate CPC / Earth Conductor group whenever present in DB schedule (both single-core & multi-core)
+                    if cpc_cores > 0:
+                        cpc_gkey = f"{group_key}_cpc"
+                        cpc_rule_id = f"{base_rule_id}_CPC"
+                        cpc_title = (
+                            f"{group_title} - CPC Earth Conductor ({cpc_spec_txt})"
+                            if cpc_spec_txt
+                            else f"{group_title} - CPC Earth Conductor ({cpc_cores}x)"
+                        )
+                        electrical_params.append(
+                            {
+                                "rule_id": cpc_rule_id,
+                                "kind": "conductor_multiplier",
+                                "label": cpc_title,
+                                "layer": lname,
+                                "group_key": cpc_gkey,
+                                "conductor_basis": "cpc_earth",
+                                "core_multiplier": cpc_cores,
+                                "include_termination_tail": inc_tail,
+                                "termination_tail_m": tail_m,
+                                "evidence_basis": ev_basis,
+                            }
+                        )
+                        cpc_total_m = round((horiz_total_m + vert_total_m + tail_m) * cpc_cores, 4)
+                        c_row = QTOEntityRow(
+                            row_id=f"R{row_seq:04d}",
+                            group_key=cpc_gkey,
+                            group_title=cpc_title,
+                            code=code,
+                            discipline=discipline,
+                            location_storey=location,
+                            grid_ref=horiz_rows[0].grid_ref if horiz_rows else "",
+                            room_ref=horiz_rows[0].room_ref if horiz_rows else "",
+                            layer_or_class=lname,
+                            entity_handle_or_id=f"CPC:{circuit_no or lname}",
+                            entity_type="CPC_EARTH_CONDUCTOR",
+                            measurement_mode=mode,
+                            count=float(cpc_cores),
+                            length_m=horiz_total_m,
+                            width_or_thk_m=0.0,
+                            height_m=vert_total_m,
+                            gross_qty=cpc_total_m,
+                            deduction_qty=0.0,
+                            net_qty=cpc_total_m,
+                            unit="m",
+                            dimension_source=f"DB Schedule {sched_ref} (CPC {cpc_spec_txt or f'{cpc_cores}x'})",
+                            decision_source=dec_source,
+                            bbox_m=agg_horiz_bbox_m,
+                            notes=f"Separate CPC earth: (Horiz {horiz_total_m:.2f} m + Vert {vert_total_m:.2f} m"
+                            + (f" + Tail {tail_m:.2f} m" if (inc_tail and tail_m > 0) else "")
+                            + f") x {cpc_cores}",
+                            metadata={
+                                "formula_kind": "wire_core_expansion",
+                                "param_rule_id": cpc_rule_id,
+                                "horiz_group_key": run_gkey,
+                                "horiz_row_count": len(horiz_rows),
+                                "vert_group_keys": [str(vl["group_key"]) for vl in vert_links],
+                                "core_multiplier": cpc_cores,
+                                "include_tail": inc_tail and tail_m > 0,
+                            },
+                        )
+                        row_seq += 1
+                        ledger_rows.append(c_row)
+                        measured_geoms_by_group[cpc_gkey].extend(horiz_geoms)
+                        groups.append(
+                            QTOGroupSummary(
+                                group_key=cpc_gkey,
+                                code=code,
+                                title=cpc_title,
+                                discipline=discipline,
+                                location_storey=location,
+                                layer_or_class=lname,
+                                measurement_mode=mode,
+                                unit="m",
+                                item_count=1,
+                                gross_total=cpc_total_m,
+                                deduction_total=0.0,
+                                net_total=cpc_total_m,
+                                dimension_source=c_row.dimension_source,
+                                decision_source=dec_source,
+                                metadata={
+                                    "sort_order": 2,
+                                    "conductor_basis": "cpc_earth",
+                                    "core_multiplier": cpc_cores,
+                                    "schedule_ref": sched_ref,
+                                    "circuit_no": circuit_no,
+                                },
+                            )
+                        )
+
             else:
                 raise EITLGateError(
                     "E_EITL_GATE_LOCKED",
@@ -1672,7 +2922,7 @@ def _calculate_dxf(
                     )
                 )
 
-        groups.sort(key=lambda g: (_discipline_sort_rank(g.discipline), g.code, g.title))
+        groups.sort(key=lambda g: (_discipline_sort_rank(g.discipline), g.code, int(g.metadata.get("sort_order", 0)), g.title))
         if scope_proofs_dir is not None and groups:
             render_dxf_quantity_proofs(
                 all_items=filtered_items + filtered_brefs,
@@ -1687,7 +2937,7 @@ def _calculate_dxf(
                 pdf_backdrop_pages=pdf_backdrop_pages if is_pdf else None,
                 calibration_anchors=scope_anchors,
             )
-        return groups, ledger_rows, quarantined, row_seq
+        return groups, ledger_rows, quarantined, row_seq, electrical_params
 
     raw_plans = mapping.get("plans")
     if isinstance(raw_plans, list) and len(raw_plans) > 0:
@@ -1698,6 +2948,8 @@ def _calculate_dxf(
         all_excluded: set[str] = set(excluded_layers)
         all_deferred: set[str] = set(deferred_layers)
         all_mapped_any: set[str] = set()
+        all_elec_params: list[dict[str, Any]] = []
+        elec_params_by_plan: dict[str, list[dict[str, Any]]] = {}
         use_subdirs = len(raw_plans) >= 2
         row_seq = 1
 
@@ -1723,7 +2975,7 @@ def _calculate_dxf(
             g_prefix = _safe_plan_folder_name(idx, plan_id, plan_title) if use_subdirs else ""
             p_anchors = _collect_scope_anchors(p_cfg, p_crop)
 
-            p_groups, p_rows, p_quar, row_seq = _run_dxf_scope(
+            p_groups, p_rows, p_quar, row_seq, p_elec = _run_dxf_scope(
                 dispositions=eff_disps,
                 crop_poly=p_crop,
                 location_default=plan_title,
@@ -1736,6 +2988,9 @@ def _calculate_dxf(
             all_groups.extend(p_groups)
             all_rows.extend(p_rows)
             all_quarantined.extend(p_quar)
+            if p_elec:
+                all_elec_params.extend(p_elec)
+                elec_params_by_plan[plan_id] = p_elec
             plan_sections.append(
                 QTOPlanSection(
                     plan_id=plan_id,
@@ -1754,6 +3009,24 @@ def _calculate_dxf(
                 )
             )
 
+        audit_meta: dict[str, Any] = {
+            "snap_gap_tolerance_m": snap_gap_tol_m,
+            "deduplicate_collinear_overlaps": dedup_overlaps,
+            "visual_proof_mode": proof_mode,
+            "multi_plan_count": len(plan_sections),
+            "source_format": inspection_dict.get("source_format", ""),
+        }
+        if all_elec_params:
+            audit_meta["electrical_parameters"] = all_elec_params
+            audit_meta["electrical_parameters_by_plan"] = elec_params_by_plan
+            audit_meta["electrical_drawn_runs_disclosure"] = True
+        if inspection_dict.get("reference_files"):
+            audit_meta["reference_files"] = [
+                {"ref_id": r.get("ref_id"), "file_name": r.get("file_name"), "sha256": r.get("sha256")}
+                for r in inspection_dict["reference_files"]
+                if isinstance(r, dict)
+            ]
+
         return QTOResult(
             calculation_id=f"CALC-{uuid.uuid4().hex[:12].upper()}",
             source_files=inspection_dict.get("source_files", []),
@@ -1769,19 +3042,13 @@ def _calculate_dxf(
             quarantined_defects=all_quarantined,
             excluded_layers=sorted(all_excluded - all_mapped_any),
             deferred_layers=sorted(all_deferred - all_mapped_any),
-            audit_metadata={
-                "snap_gap_tolerance_m": snap_gap_tol_m,
-                "deduplicate_collinear_overlaps": dedup_overlaps,
-                "visual_proof_mode": proof_mode,
-                "multi_plan_count": len(plan_sections),
-                "source_format": inspection_dict.get("source_format", ""),
-            },
+            audit_metadata=audit_meta,
             plan_sections=plan_sections if len(plan_sections) >= 2 else [],
         )
 
     crop_poly, _, _, _ = _resolve_plan_crop_info(mapping, views)
     top_anchors = _collect_scope_anchors(mapping, crop_poly)
-    groups, ledger_rows, scope_quar, _ = _run_dxf_scope(
+    groups, ledger_rows, scope_quar, _, top_elec = _run_dxf_scope(
         dispositions=base_disps,
         crop_poly=crop_poly,
         location_default="Main Level",
@@ -1792,6 +3059,20 @@ def _calculate_dxf(
         scope_anchors=top_anchors,
     )
     quarantined = list(conv_defects) + scope_quar
+    top_audit_meta: dict[str, Any] = {
+        "snap_gap_tolerance_m": snap_gap_tol_m,
+        "deduplicate_collinear_overlaps": dedup_overlaps,
+        "visual_proof_mode": proof_mode,
+    }
+    if top_elec:
+        top_audit_meta["electrical_parameters"] = top_elec
+        top_audit_meta["electrical_drawn_runs_disclosure"] = True
+    if inspection_dict.get("reference_files"):
+        top_audit_meta["reference_files"] = [
+            {"ref_id": r.get("ref_id"), "file_name": r.get("file_name"), "sha256": r.get("sha256")}
+            for r in inspection_dict["reference_files"]
+            if isinstance(r, dict)
+        ]
 
     return QTOResult(
         calculation_id=f"CALC-{uuid.uuid4().hex[:12].upper()}",
@@ -1808,11 +3089,7 @@ def _calculate_dxf(
         quarantined_defects=quarantined,
         excluded_layers=excluded_layers,
         deferred_layers=deferred_layers,
-        audit_metadata={
-            "snap_gap_tolerance_m": snap_gap_tol_m,
-            "deduplicate_collinear_overlaps": dedup_overlaps,
-            "visual_proof_mode": proof_mode,
-        },
+        audit_metadata=top_audit_meta,
     )
 
 
