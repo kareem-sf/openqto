@@ -2,6 +2,28 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.7] - 2026-12-29
+
+### Added
+- **Dense Multi-MB Vector PDF Acceleration With Exact Quantity Parity**:
+  - Accelerated byte-level PDF path tokenization, early hatch and tiny-glyph prefiltering before geometry construction, spatial grid indexing, and page-stream parse caching with atomic temp-file writes and isolated RAM clones (`openqto/pdf_stream.py`, `openqto/adapters/pdf_adapter.py`).
+  - Kept `0.000%` quantity parity with `v0.0.6` across all `48 / 48` benchmark PDFs while cutting `1.50M`-operator AutoCAD PDF (`D_R03`) wall runtime by `70.33%` (`13.74s -> 4.08s`) and peak RSS by `171.29 MB` (`475.73 -> 304.44 MB`).
+- **Verified Vertical Device Drops on Vector PDF Electrical Lighting Plans**:
+  - Unlocked zero-hallucination parametric vertical drops (`count * ABS(routing_elevation_m - mounting_elevation_m)`) on clean vector `PDF` and `PDF_PACKET` electrical drawings once anchored to engineer-confirmed discrete symbol counts, reusing `--ref` section `inferred_level_deltas`, elevation evidence locks (`E_UNGROUNDED_DIMENSION_HALLUCINATION`), and editable institutional-blue Excel parameter cells (`openqto/calculator.py`, `openqto/excel_renderer.py`).
+- **Normal, Emergency & CBS Electrical System Split With Live `=SUMIFS` Summaries**:
+  - Added deterministic classification of electrical circuits and rules into `Normal`, `Emergency`, or `CBS` (Central Battery System) from DB prefixes (`NDB`, `LDB`, `EDB`, `EMDB`, `CBS`), circuit tags, legend/layer metadata, or DB load descriptions, with strict `E_UNCATEGORIZED_ELECTRICAL_SYSTEM` pause on uncategorized or conflicting items (`openqto/electrical.py`, `openqto/calculator.py`).
+  - Exported dedicated Normal, Emergency, and CBS live `=SUMIFS` summary blocks in both English and Arabic RTL single-plan and multi-floor workbooks (`openqto/excel_renderer.py`).
+- **Bidirectional Plan-vs-DB Load Schedule QA Cross-Check & Five Color-Coded Visual Overlays**:
+  - Reconciles plan circuit IDs and discrete fixture counts against parsed DB load schedules and exports clickable `proofs/...` PNG overlays highlighting five distinct QA classes: `UNMATCHED_PLAN_CIRCUIT`, `MISSING_PLAN_CIRCUIT`, `CIRCUIT_POINT_COUNT_MISMATCH`, `UNASSIGNED_SYMBOL`, and `HOMERUN_NOT_DRAWN` / `INCOMPLETE_OR_ESTIMATED_ROUTE` (strictly flag-only with `0.00 m` added to measured quantities and no estimated-route column) (`openqto/electrical.py`, `openqto/visualizer.py`, `openqto/excel_renderer.py`).
+
+### Changed
+- Updated `skills/openqto/SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `skills/openqto/references/mapping_and_sheetspec.md`, `README.md`, `README.ar.md`, and `llms.txt` with plain-language `<= 3`-question electrical PDF check-in workflows, pure physical QTO boundaries, and drawn-runs-only disclosures.
+
+### Fixed
+- **QA Audit Formula-Injection Neutralization & Hygiene**: Sanitized QA audit table text cells in `openqto/excel_renderer.py` so hostile leading formula tokens (`=`, `+`, `@`, multi-char `-`), pipes, and em dashes are safely stored as literal text (`data_type="s"`, `0` injected formula tags, `0` LibreOffice formula errors).
+- **Arabic RTL Multi-Floor Electrical Workbook Layout**: Fixed `Summary` 11-column (`A:K`) styling, widened column `A` for `"بطارية مركزية (CBS)"`, and balanced merged title/sub-header row heights across English and Arabic RTL workbooks.
+- **Dense Outlined-Text PDF Metadata & Multi-Panel Circuit Scoping**: Preserved PDF `/Title` metadata before closing `PdfReader` on dense outlined-text sheets, enforced multi-plan system-split validation across effective merged dispositions, tightened panel suffix regex matching (`E`/`N`), and isolated same-number circuits across distinct panels during fixture-count reconciliation.
+
 ## [0.0.6] - 2026-12-29
 
 ### Added

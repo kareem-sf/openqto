@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.6" src="assets/brand/svg/badge_release.svg"></a>
+  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.7" src="assets/brand/svg/badge_release.svg"></a>
   <a href="LICENSE"><img alt="License" src="assets/brand/svg/badge_license.svg"></a>
 </p>
 
@@ -36,6 +36,7 @@ Your agent reads [`llms.txt`](llms.txt) and [`skills/openqto/SKILL.md`](skills/o
 
 ### What It Does (Zero AI Guessing)
 
+- **Dense Vector PDF Acceleration & Electrical Lighting PDF Take-Off (`v0.0.7`):** Speeds up heavy multi-MB CAD PDFs with `0.000%` quantity parity (`70.33%` faster on `1.50M`-operator AutoCAD PDFs) and unlocks verified vector PDF vertical device drops, separate Normal / Emergency / CBS live `=SUMIFS` Excel summaries, and automatic bidirectional Plan-vs-DB load schedule QA with five color-coded visual proof overlays (drawn horizontal runs only; schematic homeruns strictly flagged with `0.00 m` added).
 - **2D Electrical Vertical Drops, Section Risers & DB Wire-Core Expansion (`v0.0.6`):** Pair a 2D electrical `DWG`/`DXF` plan with separate section and native `ACAD_TABLE` or PDF DB schedule files; calculates parametric device drops, section-delta risers, single-core conduit + wire + CPC expansion, and locked `1x` multi-core cable lengths with editable blue elevation inputs in Excel, while quarantining ambiguous specs and blocking NTS Single Line Diagrams.
 - **Native PDF Take-Off (`v0.0.5`):** Measures layered vector CAD exports, flattened layerless PDFs, multi-page mixed-scale tender packets, and skewed/red-stamped scanned blueprints while automatically blocking `94.5%` Fit-to-Page print shrinks and `>5%` X/Y scale distortion (`0.0%` silent hallucinations across 48 benchmark PDFs).
 - **Offline AutoCAD & 3D BIM (`DWG` / `DXF` / `IFC`):** Reads binary `.dwg` (`R14` to `2026`), `.dxf`, and 3D Revit/OpenBIM `.ifc` files locally inside your AI chat with zero cloud uploads, zero telemetry, and automatic opening deductions (`POMI` / `NRM2` / `CESMM4`).
