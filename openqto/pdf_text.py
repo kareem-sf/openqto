@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -64,8 +64,9 @@ SCHEDULE_HEADER_KEYWORDS = (
     "mark", "type", "width", "height", "size", "qty", "count", "quantity", "desc", "description",
     "unit", "area", "finish", "material", "rebar", "reinforcement", "footing", "column", "beam",
     "door", "window", "opening", "schedule", "boq", "item", "code", "remarks", "notes",
-    "panel", "db", "smdb", "mdb", "msb", "distribution", "circuit", "ckt", "breaker", "feeder",
-    "cable", "wire", "conductor", "conduit", "cpc", "earth", "mcb", "mccb", "load",
+    "panel", "db", "smdb", "mdb", "msb", "distribution", "circuit", "ckt", "cir", "phase", "sec",
+    "breaker", "rcbo", "feeder", "cable", "wire", "conductor", "conduit", "cpc", "earth", "mcb", "mccb",
+    "load", "watt", "amps", "controlled",
     "نموذج", "النوع", "العرض", "الارتفاع", "المقاس", "العدد", "الكمية", "البيان", "الوحدة",
     "التسليح", "قواعد", "أعمدة", "كمرات", "أبواب", "شبابيك", "ملاحظات", "جدول",
     "لوحة", "توزيع", "دوائر", "دائرة", "قاطع", "كابل", "سلك", "أسلاك", "مغذي", "أرضي", "ماسورة",
@@ -263,27 +264,59 @@ def _extract_spans_pypdf_fallback(
     user_unit: float,
     rotate_deg: int,
 ) -> list[PDFTextSpan]:
-    """100% pure-Python pypdf positioned text extractor fallback for Tier 0 offline sandboxes."""
+    """100% pure-Python pypdf positioned text extractor fallback for Tier 0 offline sandboxes.
+
+    Tracks per-operator (Tj/TJ/'/\") coordinates via ``visitor_operand_before`` so multi-column
+    table rows exported by Excel/CAD on a single baseline are split at real column boundaries
+    instead of collapsing into column 1.
+    """
     page = reader.pages[page_index_1based - 1]
     mat, _, _ = build_page_to_upright_mm_matrix(crop_box_pt, user_unit=user_unit, rotate_deg=rotate_deg)
     spans: list[PDFTextSpan] = []
+    op_queue: deque[tuple[float, float, list[float], list[float], int]] = deque()
 
-    def _visitor(text: str, cm: list[float], tm: list[float], _font_dict: Any, font_size: float) -> None:
-        raw_s = (text or "").strip()
-        if not raw_s:
+    def _op_non_ws_len(op: bytes, operands: Any) -> int:
+        pieces: list[Any] = []
+        if op in (b"Tj", b"'") and operands:
+            pieces = [operands[0]]
+        elif op == b'"' and len(operands) >= 3:
+            pieces = [operands[2]]
+        elif op == b"TJ" and operands and isinstance(operands[0], (list, tuple)):
+            pieces = [el for el in operands[0] if isinstance(el, (str, bytes))]
+        total_non_ws = 0
+        for p in pieces:
+            if isinstance(p, bytes):
+                total_non_ws += sum(1 for b in p if b not in (32, 9, 10, 13, 0))
+            elif isinstance(p, str):
+                total_non_ws += sum(1 for ch in p if not ch.isspace() and ch != "\x00")
+        return total_non_ws
+
+    def _visitor_before(op: Any, operands: Any, cm: list[float], tm: list[float]) -> None:
+        if op in (b"Tj", b"TJ", b"'", b'"'):
+            nlen = _op_non_ws_len(op, operands)
+            if nlen > 0:
+                tx = float(tm[4]) * float(cm[0]) + float(tm[5]) * float(cm[2]) + float(cm[4])
+                ty = float(tm[4]) * float(cm[1]) + float(tm[5]) * float(cm[3]) + float(cm[5])
+                op_queue.append((tx, ty, [float(v) for v in cm], [float(v) for v in tm], nlen))
+
+    def _effective_fs_pt(cm: list[float], tm: list[float], font_size: float) -> float:
+        scale_tm = max(math.hypot(float(tm[0]), float(tm[1])), math.hypot(float(tm[2]), float(tm[3])), 1e-3)
+        scale_cm = max(math.hypot(float(cm[0]), float(cm[1])), math.hypot(float(cm[2]), float(cm[3])), 1e-3)
+        return max(2.0, abs(float(font_size or 8.0)) * scale_tm * scale_cm)
+
+    def _emit_span(txt_s: str, tx: float, ty: float, cm: list[float], tm: list[float], font_size: float) -> None:
+        s_clean = (txt_s or "").strip()
+        if not s_clean:
             return
-        # Effective position in PDF user space: tm translated by cm
-        tx = float(tm[4]) * float(cm[0]) + float(tm[5]) * float(cm[2]) + float(cm[4])
-        ty = float(tm[4]) * float(cm[1]) + float(tm[5]) * float(cm[3]) + float(cm[5])
-        fs_pt = max(2.0, abs(float(font_size or 8.0)) * max(abs(float(tm[3])), abs(float(tm[0])), 1.0))
-        w_pt = max(fs_pt * 0.5, len(raw_s) * fs_pt * 0.52)
+        fs_pt = _effective_fs_pt(cm, tm, font_size)
+        w_pt = max(fs_pt * 0.5, len(s_clean) * fs_pt * 0.52)
         ux0, uy0, ux1, uy1 = _transform_bbox_with_matrix(tx, ty, tx + w_pt, ty + fs_pt, mat)
-        raw_s = _fix_imperial_stacked_fractions(raw_s)
-        dec = normalize_pdf_text(raw_s)
+        s_fixed = _fix_imperial_stacked_fractions(s_clean)
+        dec = normalize_pdf_text(s_fixed)
         spans.append(
             PDFTextSpan(
                 text=dec.text,
-                raw_text=raw_s,
+                raw_text=s_fixed,
                 x0_mm=round(ux0, 3),
                 y0_mm=round(uy0, 3),
                 x1_mm=round(ux1, 3),
@@ -297,8 +330,85 @@ def _extract_spans_pypdf_fallback(
             )
         )
 
+    def _visitor(text: str, cm: list[float], tm: list[float], _font_dict: Any, font_size: float) -> None:
+        raw_s = (text or "").strip()
+        if not raw_s:
+            return
+        tx = float(tm[4]) * float(cm[0]) + float(tm[5]) * float(cm[2]) + float(cm[4])
+        ty = float(tm[4]) * float(cm[1]) + float(tm[5]) * float(cm[3]) + float(cm[5])
+        fs_pt = _effective_fs_pt(cm, tm, font_size)
+        y_tol = max(1.5, fs_pt * 0.6)
+
+        eff_a = float(tm[0]) * float(cm[0]) + float(tm[1]) * float(cm[2])
+        eff_b = float(tm[0]) * float(cm[1]) + float(tm[1]) * float(cm[3])
+        is_horiz = abs(eff_a) >= abs(eff_b)
+
+        dec_non_ws = sum(1 for ch in raw_s if not ch.isspace())
+        matched_ops: list[tuple[float, float, list[float], list[float], int]] = []
+        if is_horiz and op_queue:
+            while op_queue and abs(op_queue[0][1] - ty) > y_tol and abs(op_queue[0][0] - tx) > y_tol:
+                if len(op_queue) == 1:
+                    break
+                op_queue.popleft()
+            acc_len = 0
+            while op_queue and abs(op_queue[0][1] - ty) <= y_tol:
+                if matched_ops and acc_len >= dec_non_ws and abs(op_queue[0][0] - tx) > 0.5:
+                    break
+                op_item = op_queue.popleft()
+                matched_ops.append(op_item)
+                acc_len += op_item[4]
+        else:
+            acc_len = 0
+
+        if len(matched_ops) <= 1:
+            _emit_span(raw_s, tx, ty, cm, tm, font_size)
+            return
+
+        if acc_len == dec_non_ws:
+            bpc = 1
+        elif acc_len == 2 * dec_non_ws and all(m[4] % 2 == 0 for m in matched_ops):
+            bpc = 2
+        else:
+            _emit_span(raw_s, tx, ty, cm, tm, font_size)
+            return
+
+        idx_s = 0
+        n_s = len(raw_s)
+        op_chunks: list[tuple[float, float, list[float], list[float], str]] = []
+        for o_tx, o_ty, o_cm, o_tm, o_nlen in matched_ops:
+            need = o_nlen // bpc
+            while idx_s < n_s and raw_s[idx_s].isspace():
+                idx_s += 1
+            start_i = idx_s
+            got = 0
+            while idx_s < n_s and got < need:
+                if not raw_s[idx_s].isspace():
+                    got += 1
+                idx_s += 1
+            chunk_txt = raw_s[start_i:idx_s].strip()
+            if chunk_txt:
+                op_chunks.append((o_tx, o_ty, o_cm, o_tm, chunk_txt))
+
+        if not op_chunks:
+            _emit_span(raw_s, tx, ty, cm, tm, font_size)
+            return
+
+        cur_x, cur_y, cur_cm, cur_tm, cur_txt = op_chunks[0]
+        cur_end_x = cur_x + max(fs_pt * 0.5, len(cur_txt) * fs_pt * 0.52)
+        for o_tx, o_ty, o_cm, o_tm, o_txt in op_chunks[1:]:
+            gap = o_tx - cur_end_x
+            if -fs_pt * 0.5 <= gap <= fs_pt * 1.8:
+                sep = " " if gap > fs_pt * 0.2 else ""
+                cur_txt = f"{cur_txt}{sep}{o_txt}"
+                cur_end_x = max(cur_end_x, o_tx + max(fs_pt * 0.5, len(o_txt) * fs_pt * 0.52))
+            else:
+                _emit_span(cur_txt, cur_x, cur_y, cur_cm, cur_tm, font_size)
+                cur_x, cur_y, cur_cm, cur_tm, cur_txt = o_tx, o_ty, o_cm, o_tm, o_txt
+                cur_end_x = cur_x + max(fs_pt * 0.5, len(o_txt) * fs_pt * 0.52)
+        _emit_span(cur_txt, cur_x, cur_y, cur_cm, cur_tm, font_size)
+
     try:
-        page.extract_text(visitor_text=_visitor)
+        page.extract_text(visitor_operand_before=_visitor_before, visitor_text=_visitor)
     except Exception:
         pass
     return spans
@@ -438,9 +548,9 @@ def reconstruct_pdf_schedules(
     sched_seq = start_id
     page_area_mm2 = max(1.0, paper_w_mm * paper_h_mm) if (paper_w_mm > 0 and paper_h_mm > 0) else 0.0
 
-    # 1. Bordered Vector Line-Grid Tables (handles PDF paper-mm coordinates cleanly)
-    horiz_segs: list[tuple[float, float, float]] = []
-    vert_segs: list[tuple[float, float, float]] = []
+    # 1. Bordered Vector Line-Grid Tables (handles PDF paper-mm coordinates & Excel merged-cell partial rules cleanly)
+    raw_horiz_segs: list[tuple[float, float, float]] = []
+    raw_vert_segs: list[tuple[float, float, float]] = []
     for it in items:
         if it.geom is None:
             continue
@@ -454,16 +564,101 @@ def reconstruct_pdf_schedules(
                 x1, y1 = coords[i]
                 x2, y2 = coords[i + 1]
                 dx, dy = abs(x2 - x1), abs(y2 - y1)
-                if dy <= max(0.3, dx * 0.01) and dx >= 15.0:
-                    horiz_segs.append(((y1 + y2) * 0.5, min(x1, x2), max(x1, x2)))
-                elif dx <= max(0.3, dy * 0.01) and dy >= 10.0:
-                    vert_segs.append(((x1 + x2) * 0.5, min(y1, y2), max(y1, y2)))
+                if dy <= max(0.3, dx * 0.01) and dx >= 10.0:
+                    raw_horiz_segs.append(((y1 + y2) * 0.5, min(x1, x2), max(x1, x2)))
+                elif dx <= max(0.3, dy * 0.01) and dy >= 8.0:
+                    raw_vert_segs.append(((x1 + x2) * 0.5, min(y1, y2), max(y1, y2)))
+
+    # Merge collinear touching/overlapping horizontal and vertical segments (handles segmented Excel PDF gridlines)
+    def _merge_axis_segments(segs: list[tuple[float, float, float]], coord_tol: float = 0.6, gap_tol: float = 1.0) -> list[tuple[float, float, float]]:
+        if not segs:
+            return []
+        s_sorted = sorted(segs, key=lambda t: (t[0], t[1]))
+        clusters: list[list[tuple[float, float, float]]] = []
+        for c, a, b in s_sorted:
+            if clusters and abs(c - clusters[-1][0][0]) <= coord_tol:
+                clusters[-1].append((c, a, b))
+            else:
+                clusters.append([(c, a, b)])
+        merged: list[tuple[float, float, float]] = []
+        for cl in clusters:
+            avg_c = sum(t[0] for t in cl) / len(cl)
+            intervals = sorted((t[1], t[2]) for t in cl)
+            cur_a, cur_b = intervals[0]
+            for a, b in intervals[1:]:
+                if a <= cur_b + gap_tol:
+                    cur_b = max(cur_b, b)
+                else:
+                    merged.append((avg_c, cur_a, cur_b))
+                    cur_a, cur_b = a, b
+            merged.append((avg_c, cur_a, cur_b))
+        return merged
+
+    horiz_segs = [s for s in _merge_axis_segments(raw_horiz_segs) if (s[2] - s[1]) >= 15.0]
+    vert_segs = [s for s in _merge_axis_segments(raw_vert_segs) if (s[2] - s[1]) >= 10.0]
 
     span_groups: dict[tuple[int, int], list[tuple[float, float, float]]] = defaultdict(list)
     for y, xmin, xmax in horiz_segs:
         w = xmax - xmin
         tol = max(1.5, w * 0.03)
         span_groups[(round(xmin / tol), round(xmax / tol))].append((y, xmin, xmax))
+
+    def _disambig_grid_headers(raw_hdrs: list[str]) -> list[str]:
+        seen_h: dict[str, int] = {}
+        out_h: list[str] = []
+        for idx_h, h_txt in enumerate(raw_hdrs, start=1):
+            base = h_txt.strip() or f"Col_{idx_h}"
+            cnt = seen_h.get(base, 0) + 1
+            seen_h[base] = cnt
+            out_h.append(base if cnt == 1 else f"{base}_{cnt}")
+        return out_h
+
+    def _row_kw_hits(row_vals: list[str]) -> int:
+        joined = " ".join(v.lower() for v in row_vals if v)
+        if not joined:
+            return 0
+        return sum(
+            1
+            for kw in SCHEDULE_HEADER_KEYWORDS
+            if (re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", joined) if kw.isascii() else kw in joined)
+        )
+
+    def _looks_like_banner_row(row_vals: list[str]) -> bool:
+        non_empty = [v.strip() for v in row_vals if v.strip()]
+        if not non_empty:
+            return True
+        if len(non_empty) == 1:
+            return True
+        joined = " ".join(non_empty)
+        if re.search(
+            r"\b(?:location|isolator|main\s+breaker|fed\s+from|incomer|supply|voltage|project)\s*:",
+            joined,
+            re.IGNORECASE,
+        ) and not re.search(r"\b(?:circuit|ckt|cir\.?|wire|cable|rcbo|mcb|description|points)\b", joined, re.IGNORECASE):
+            return True
+        if re.search(r"\b(?:location|isolator|main\s+breaker|fed\s+from|incomer|supply|voltage|project)\b", joined, re.IGNORECASE) and _row_kw_hits(non_empty) <= 1:
+            return True
+        return len(non_empty) <= 2 and _row_kw_hits(non_empty) == 0
+
+    def _looks_like_subheader_row(row_vals: list[str]) -> bool:
+        non_empty = [v.strip() for v in row_vals if v.strip()]
+        if not non_empty:
+            return False
+        joined = " ".join(non_empty)
+        # Never treat a real circuit/schedule data row (amps rating + mm2/wire value, or wattage numbers) as a sub-header
+        if re.search(r"\b\d+(?:\.\d+)?\s*(?:mm2|mm²|a\b|kw\b|kva\b)", joined, re.IGNORECASE) and not re.search(
+            r"\(\s*(?:mm2|mm²|amps?|watt|kva|kw)\s*\)", joined, re.IGNORECASE
+        ):
+            return False
+        if any(re.fullmatch(r"\d+(?:\.\d+)?", v) for v in non_empty):
+            return False
+        sub_tokens = sum(
+            1
+            for v in non_empty
+            if re.fullmatch(r"(?:[RYB]|L[123]|BY|\([A-Za-z0-9/ ]+\)|CU/PVC|XLPE|SIZE\s*\(mm2\)|2P,?\s*\d+mA|PHASE|NO\.?|QTY)", v, re.IGNORECASE)
+            or _row_kw_hits([v]) >= 1
+        )
+        return sub_tokens >= max(1, math.ceil(len(non_empty) * 0.6))
 
     grid_bubble_re = re.compile(r"^(?:[A-Z]{1,2}|\d{1,2})$")
     bordered_candidates: list[tuple[float, Polygon, ExtractedSchedule]] = []
@@ -474,12 +669,28 @@ def reconstruct_pdf_schedules(
         xmin = min(e[1] for e in entries)
         xmax = max(e[2] for e in entries)
         w = xmax - xmin
-        ys_raw = sorted((e[0] for e in entries), reverse=True)
+        ymin_base = min(e[0] for e in entries)
+        ymax_base = max(e[0] for e in entries)
+        h_base = ymax_base - ymin_base
+        if h_base < 8.0:
+            continue
+
+        # Pull in partial inner row horizontal dividers (e.g. Excel merged SEC./CONTROLLED BY cells starting at Col 2)
+        # spanning >= 55% of the table width inside [xmin, xmax] x [ymin_base, ymax_base]!
+        inner_y_entries = [
+            e[0]
+            for e in horiz_segs
+            if (ymin_base - 0.8) <= e[0] <= (ymax_base + 0.8)
+            and e[1] >= (xmin - w * 0.04)
+            and e[2] <= (xmax + w * 0.04)
+            and (e[2] - e[1]) >= w * 0.55
+        ]
+        ys_raw = sorted(inner_y_entries or [e[0] for e in entries], reverse=True)
         ys: list[float] = []
         for y in ys_raw:
-            if not ys or abs(y - ys[-1]) > 1.5:
+            if not ys or abs(y - ys[-1]) > 1.2:
                 ys.append(y)
-        if len(ys) < 3 or len(ys) > 120:
+        if len(ys) < 3 or len(ys) > 160:
             continue
         ymin, ymax = ys[-1], ys[0]
         h = ymax - ymin
@@ -493,39 +704,69 @@ def reconstruct_pdf_schedules(
         if med_row_h > 22.0 or (len(row_heights) <= 6 and max(row_heights) > 45.0):
             continue
 
+        # Accept vertical column borders covering >= 25% of table height (handles top title banners & bottom totals!)
         xs_raw = sorted(
             vx
             for vx, vy0, vy1 in vert_segs
-            if (xmin - w * 0.04) <= vx <= (xmax + w * 0.04) and (min(vy1, ymax) - max(vy0, ymin)) >= 0.45 * h
+            if (xmin - w * 0.04) <= vx <= (xmax + w * 0.04) and (min(vy1, ymax) - max(vy0, ymin)) >= 0.25 * h
         )
         xs: list[float] = []
         for vx in xs_raw:
-            if not xs or abs(vx - xs[-1]) > 1.5:
+            if not xs or abs(vx - xs[-1]) > 1.2:
                 xs.append(vx)
         if len(xs) < 3 or len(xs) > 25:
             continue
 
-        cell_texts: dict[tuple[int, int], list[str]] = defaultdict(list)
-        titles: list[str] = []
+        # Collect cell texts (preserving top-to-bottom, left-to-right reading order; split multi-word spans straddling column lines!)
+        cell_spans: dict[tuple[int, int], list[tuple[float, float, str]]] = defaultdict(list)
+        titles_above: list[tuple[float, str]] = []
+        footer_titles: list[tuple[float, str]] = []
         for sp in spans:
             if not sp.is_readable:
                 continue
-            if xs[0] - 5 <= sp.cx_mm <= xs[-1] + 5 and ymax < sp.cy_mm <= ymax + max(18.0, h * 0.30):
-                titles.append(sp.text.strip())
+            txt_s = sp.text.strip()
+            if not txt_s:
                 continue
-            if not (xs[0] - 1.0 <= sp.cx_mm <= xs[-1] + 1.0 and ys[-1] - 1.0 <= sp.cy_mm <= ys[0] + 1.0):
+            if xs[0] - 5 <= sp.cx_mm <= xs[-1] + 5 and ymax < sp.cy_mm <= ymax + max(25.0, h * 0.30):
+                titles_above.append((sp.cy_mm, txt_s))
+                continue
+            if xs[0] - 5 <= sp.cx_mm <= xs[-1] + 5 and ymin - 35.0 <= sp.cy_mm < ymin:
+                footer_titles.append((sp.cy_mm, txt_s))
+                continue
+            if not (xs[0] - 1.5 <= sp.cx_mm <= xs[-1] + 1.5 and ys[-1] - 1.0 <= sp.cy_mm <= ys[0] + 1.0):
                 continue
             r_idx = next((ri for ri in range(len(ys) - 1) if ys[ri + 1] - 0.5 <= sp.cy_mm <= ys[ri] + 0.5), -1)
-            c_idx = next((ci for ci in range(len(xs) - 1) if xs[ci] - 0.5 <= sp.cx_mm <= xs[ci + 1] + 0.5), -1)
-            if r_idx >= 0 and c_idx >= 0:
-                cell_texts[(r_idx, c_idx)].append(sp.text.strip())
+            if r_idx < 0:
+                continue
 
-        if len(cell_texts) < 4:
+            # Check whether this multi-word span straddles an internal vertical column line (common in compact PDF tables)
+            crossed_vxs = [vx for vx in xs[1:-1] if sp.x0_mm < vx - 0.4 and sp.x1_mm > vx + 0.4]
+            words = txt_s.split()
+            if crossed_vxs and len(words) >= 2 and (sp.x1_mm - sp.x0_mm) > 1e-3:
+                total_len = max(1, len(txt_s))
+                pos_ch = 0
+                span_w = sp.x1_mm - sp.x0_mm
+                for w_tok in words:
+                    w_start = txt_s.find(w_tok, pos_ch)
+                    if w_start < 0:
+                        w_start = pos_ch
+                    w_mid_frac = (w_start + len(w_tok) * 0.5) / total_len
+                    w_cx = sp.x0_mm + w_mid_frac * span_w
+                    pos_ch = w_start + len(w_tok)
+                    ci = next((c for c in range(len(xs) - 1) if xs[c] - 0.5 <= w_cx <= xs[c + 1] + 0.5), -1)
+                    if ci >= 0:
+                        cell_spans[(r_idx, ci)].append((sp.cy_mm, w_cx, w_tok))
+            else:
+                c_idx = next((ci for ci in range(len(xs) - 1) if xs[ci] - 0.5 <= sp.cx_mm <= xs[ci + 1] + 0.5), -1)
+                if c_idx >= 0:
+                    cell_spans[(r_idx, c_idx)].append((sp.cy_mm, sp.x0_mm, txt_s))
+
+        if len(cell_spans) < 4:
             continue
 
         # Reject page-spanning low-occupancy drawing borders / structural frames
         total_cells = max(1, (len(ys) - 1) * (len(xs) - 1))
-        occ_ratio = len(cell_texts) / total_cells
+        occ_ratio = len(cell_spans) / total_cells
         grid_area = (xs[-1] - xs[0]) * (ys[0] - ys[-1])
         if page_area_mm2 > 0.0 and (grid_area / page_area_mm2) > 0.55 and occ_ratio < 0.35:
             continue
@@ -534,33 +775,77 @@ def reconstruct_pdf_schedules(
 
         matrix: list[list[str]] = []
         for ri in range(len(ys) - 1):
-            row_vals = [" ".join(cell_texts.get((ri, ci), [])).strip() for ci in range(len(xs) - 1)]
+            row_vals: list[str] = []
+            for ci in range(len(xs) - 1):
+                pieces = cell_spans.get((ri, ci), [])
+                if not pieces:
+                    row_vals.append("")
+                else:
+                    # Group pieces on similar Y lines (top to bottom) and left to right within each line
+                    pieces_sorted = sorted(pieces, key=lambda t: (-round(t[0] / 1.5), t[1]))
+                    row_vals.append(" ".join(t[2] for t in pieces_sorted).strip())
             if any(row_vals):
                 matrix.append(row_vals)
         if len(matrix) < 2:
             continue
 
-        title = titles[0] if titles else ""
+        # Consume leading banner/panel-title/location/isolator rows inside the outer table box
+        banner_parts: list[str] = []
         start_r = 0
-        non_empty_0 = [v for v in matrix[0] if v]
-        if len(non_empty_0) == 1 and len(matrix) >= 3:
-            if not title:
-                title = non_empty_0[0]
-            start_r = 1
+        while start_r < min(4, len(matrix) - 2) and _looks_like_banner_row(matrix[start_r]):
+            b_txt = " ".join(v for v in matrix[start_r] if v).strip()
+            if b_txt:
+                banner_parts.append(b_txt)
+            start_r += 1
 
-        headers = [hv if hv else f"Col_{i + 1}" for i, hv in enumerate(matrix[start_r])]
+        # Build header row (and merge an immediate continuation sub-header row if present)
+        hdr_cells = list(matrix[start_r])
+        data_start_r = start_r + 1
+        if data_start_r < len(matrix) - 1 and _looks_like_subheader_row(matrix[data_start_r]):
+            sub_row = matrix[data_start_r]
+            # Inherit parent group header (e.g. "LOAD (WATT)") across adjacent R/Y/B child sub-columns when blank above
+            for ci in range(len(hdr_cells)):
+                if sub_row[ci]:
+                    if hdr_cells[ci]:
+                        hdr_cells[ci] = f"{hdr_cells[ci]} {sub_row[ci]}".strip()
+                    else:
+                        hdr_cells[ci] = sub_row[ci].strip()
+            data_start_r += 1
+
+        headers = _disambig_grid_headers(hdr_cells)
+        # Construct title from table banner rows + above-table title lines (preferring panel/schedule banners!)
+        titles_above_sorted = [t for _, t in sorted(titles_above, key=lambda p: p[0])]
+        title_parts: list[str] = []
+        if banner_parts:
+            title_parts.append(banner_parts[0])
+            if len(banner_parts) > 1 and not any(re.search(r"\b(?:DB|NDB|EDB|LDB|SMDB|MDB|CBS)\b", banner_parts[0], re.I) for _ in (0,)):
+                title_parts.append(banner_parts[1])
+        if titles_above_sorted and not title_parts:
+            title_parts.append(titles_above_sorted[0])
+        elif titles_above_sorted:
+            # Append above-table title if it carries a panel ID not already in banner_parts
+            joined_bp = " ".join(title_parts)
+            for ta in titles_above_sorted:
+                if re.search(r"\b(?:S?MDB|MSB|EMDB|EDB|NDB|CBS|LDB|DB)[\-_][A-Z0-9]", ta, re.I) and ta not in joined_bp:
+                    title_parts.insert(0, ta)
+                    break
+        if not title_parts and footer_titles:
+            for _, ft in sorted(footer_titles, key=lambda p: -p[0]):
+                if re.search(r"(?:schedule|loads|panel|db)", ft, re.I):
+                    title_parts.append(ft)
+                    break
+        title = " - ".join(title_parts)
+
         # Reject structural grid-axis frames (header cells dominated by single-token bubbles like A, B, C, 1, 2, 3)
-        hdr_non_empty = [v for v in matrix[start_r] if v]
+        hdr_non_empty = [v for v in hdr_cells if v]
         bubble_hits = sum(1 for v in hdr_non_empty if grid_bubble_re.match(v.strip()))
-        hdr_kw_hits = sum(
-            1 for kw in SCHEDULE_HEADER_KEYWORDS if kw in f"{title} {' '.join(hdr_non_empty)}".lower()
-        )
+        hdr_kw_hits = _row_kw_hits([title] + hdr_non_empty)
         if hdr_non_empty and (bubble_hits / len(hdr_non_empty)) >= 0.45 and hdr_kw_hits == 0:
             continue
 
         data_rows = [
             {headers[i]: rv[i] for i in range(len(headers))}
-            for rv in matrix[start_r + 1 :]
+            for rv in matrix[data_start_r:]
             if any(rv)
         ]
         if not data_rows:
@@ -578,8 +863,10 @@ def reconstruct_pdf_schedules(
         )
         bordered_candidates.append((grid_area, tb, cand_sched))
 
-    # Keep true inner schedule tables first; discard outer container frames enclosing any smaller valid schedule!
-    bordered_candidates.sort(key=lambda t: t[0])
+    # Prefer well-classified/wider inner schedule tables over partial sub-grids that only cover 3 columns of a wider table!
+    # Keep smaller inner tables when outer box is an unpopulated sheet frame, EXCEPT prefer a valid ELECTRICAL_DB / richer
+    # table over a narrower partial fragment (e.g. isolated LOAD R/Y/B sub-columns inside a TPN DB schedule).
+    bordered_candidates.sort(key=lambda t: (0 if t[2].schedule_type == "ELECTRICAL_DB" else 1, -len(t[2].headers), t[0]))
     for _area, tb, cand_sched in bordered_candidates:
         encloses_or_dups = False
         for ub in used_bboxes:
