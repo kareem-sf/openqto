@@ -325,11 +325,28 @@ def test_conductor_spec_classifier_english_arabic_and_quarantine() -> None:
     assert m3["conductor_basis"] == "multicore_cable"
     assert m3["core_count"] == 4 and m3["core_size_mm2"] == 70.0 and m3["cpc_core_count"] == 1
 
+    # CPC without explicit "1x" multiplier (inline and separate CPC column hint) must NEVER digit-split sizes!
+    c1 = parse_conductor_spec("4C x 70mm2 XLPE/SWA/PVC + 35mm2 CPC")
+    assert c1["conductor_basis"] == "multicore_cable"
+    assert c1["cpc_core_count"] == 1 and c1["cpc_size_mm2"] == 35.0 and c1["cpc_spec"] == "1x35mm2"
+
+    c2 = parse_conductor_spec("3x1C 2.5mm2 + 16mm2 CPC")
+    assert c2["conductor_basis"] == "single_core_wire"
+    assert c2["cpc_core_count"] == 1 and c2["cpc_size_mm2"] == 16.0 and c2["cpc_spec"] == "1x16mm2"
+
+    c3 = parse_conductor_spec("3x1C 2.5mm2 + 2.5mm2 CPC")
+    assert c3["conductor_basis"] == "single_core_wire"
+    assert c3["cpc_core_count"] == 1 and c3["cpc_size_mm2"] == 2.5 and c3["cpc_spec"] == "1x2.5mm2"
+
+    c4 = parse_conductor_spec("4C x 70mm2 XLPE/SWA/PVC", cpc_hint="25mm2")
+    assert c4["conductor_basis"] == "multicore_cable"
+    assert c4["cpc_core_count"] == 1 and c4["cpc_size_mm2"] == 25.0 and c4["cpc_spec"] == "1x25mm2"
+
     # Spare way cleanly separated
     sp = parse_conductor_spec("SPARE")
     assert sp["parse_status"] == "SPARE" and sp["conductor_basis"] == "SPARE"
 
-    # Ambiguous / conflicting / placeholder specs strictly quarantined as UNPARSED_CONDUCTOR_SPEC
+    # Ambiguous / conflicting / placeholder / parallel multi-run / compound reduced-neutral single-core specs strictly quarantined
     for bad in (
         "3x2.5mm2",
         "2.5mm2",
@@ -338,6 +355,10 @@ def test_conductor_spec_classifier_english_arabic_and_quarantine() -> None:
         "See Spec",
         "3x1C 2.5mm2 XLPE/SWA",
         "2x(4C x 185mm2 XLPE/SWA)",
+        "2x(4x240mm2) XLPE/SWA/PVC",
+        "2x(4x185mm2 XLPE/SWA/PVC)",
+        "3x1C 70mm2 + 1x1C 35mm2 N + 1x35mm2 E",
+        "3x1C 70mm2 + 1x1C 35mm2",
         "3x1C 2.5mm2 / 4C x 16mm2",
         "",
     ):
@@ -669,17 +690,21 @@ def test_electrical_ground_truth_exact_accuracy_and_live_libreoffice_recalculati
     ws_v0 = wb_v0.active
 
     def _find_subtotal_val(ws: Any, title_prefix: str) -> float:
-        # Locate Net Qty column in main table header
+        # Locate Net Qty and Description columns (supports both English and Arabic RTL headers)
         net_c = None
         desc_c = None
+        hdr_r = None
         for r in range(1, ws.max_row + 1):
             row_vals = [str(ws.cell(r, c).value or "") for c in range(1, ws.max_column + 1)]
-            if "Net Qty" in row_vals and "Element Description" in row_vals:
-                net_c = row_vals.index("Net Qty") + 1
-                desc_c = row_vals.index("Element Description") + 1
+            if ("Net Qty" in row_vals or "الكمية الصافية" in row_vals) and (
+                "Element Description" in row_vals or "بيان البند" in row_vals
+            ):
+                net_c = (row_vals.index("Net Qty") if "Net Qty" in row_vals else row_vals.index("الكمية الصافية")) + 1
+                desc_c = (row_vals.index("Element Description") if "Element Description" in row_vals else row_vals.index("بيان البند")) + 1
+                hdr_r = r
                 break
-        assert net_c and desc_c
-        for r in range(1, ws.max_row + 1):
+        assert net_c and desc_c and hdr_r
+        for r in range(hdr_r + 1, ws.max_row + 1):
             dv = str(ws.cell(r, desc_c).value or "")
             if dv.startswith(title_prefix):
                 return float(ws.cell(r, net_c).value)
@@ -732,11 +757,28 @@ def test_electrical_ground_truth_exact_accuracy_and_live_libreoffice_recalculati
     wb_ar = _recalc_libreoffice(tail_dir / "QTO_Takeoff.xlsx")
     ws_ar = wb_ar.active
     assert ws_ar.sheet_view.rightToLeft is True
-    # With 1.50 m explicit tail on L1: Run = 25 + 8 + 1.5 = 34.50 m; Wire = 34.50 * 3 = 103.50 m
+    # With 1.50 m explicit tail on L1: Run = 25 + 8 + 1.5 = 34.50 m; Wire = 34.50 * 3 = 103.50 m; CPC = 34.50 m
     qto_tail = json.loads((tail_dir / ".openqto_work" / "qto_result.json").read_text(encoding="utf-8"))
     tail_by_t = {g["title"]: g for g in qto_tail["groups"]}
     assert abs(tail_by_t["Lighting Circuit L1 - Conduit / Circuit Run (20mm PVC)"]["net_total"] - 34.500) < 1e-6
     assert abs(tail_by_t["Lighting Circuit L1 - Single-Core Wire (3x1C 2.5mm2 + 1x2.5mm2 CPC)"]["net_total"] - 103.500) < 1e-6
+
+    # Single source of truth for tail_m: CKT_L1_CPC Tail cell links via formula to CKT_L1 blue Tail cell;
+    # mutating CKT_L1 Tail 1.50 -> 2.50 updates Conduit (35.50), Wire (106.50), AND CPC (35.50) together!
+    wb_tail_raw = openpyxl.load_workbook(str(tail_dir / "QTO_Takeoff.xlsx"), data_only=False)
+    ws_tr = wb_tail_raw.active
+    l1_row = next(r for r in range(1, 35) if ws_tr.cell(r, 1).value == "CKT_L1")
+    l1_cpc_row = next(r for r in range(1, 35) if ws_tr.cell(r, 1).value == "CKT_L1_CPC")
+    assert str(ws_tr.cell(l1_cpc_row, 7).value) == f"=$G${l1_row}"
+    ws_tr.cell(l1_row, 7).value = 2.50
+    mut_tail_xlsx = tmp_path / "QTO_Tail_Edited.xlsx"
+    wb_tail_raw.save(str(mut_tail_xlsx))
+    wb_tail_v1 = _recalc_libreoffice(mut_tail_xlsx)
+    ws_tv1 = wb_tail_v1.active
+    assert abs(float(ws_tv1.cell(l1_cpc_row, 7).value) - 2.500) < 1e-6
+    assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - Conduit / Circuit Run") - 35.500) < 1e-6
+    assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - Single-Core Wire") - 106.500) < 1e-6
+    assert abs(_find_subtotal_val(ws_tv1, "Lighting Circuit L1 - CPC Earth Conductor") - 35.500) < 1e-6
 
 
 def test_electrical_negative_cases_hard_block_zero_silent_guesses(tmp_path: Path) -> None:
@@ -836,3 +878,241 @@ def test_electrical_negative_cases_hard_block_zero_silent_guesses(tmp_path: Path
     with pytest.raises(EITLGateError) as e9:
         run_calculation([sld_dxf], sld_insp, sld_map)
     assert e9.value.code == "E_NTS_SLD_BLOCKED"
+
+    # 10. Omitting --ref during live calculate/validate when inspection has reference_files must hard-block!
+    m10 = copy.deepcopy(base_map)
+    m10.pop("reference_sha256s", None)
+    with pytest.raises(EITLGateError) as e10:
+        validate_mapping_contract(insp, m10, [pkt["plan"]], None)
+    assert e10.value.code == "E_EITL_GATE_LOCKED"
+
+    # 11. Nonexistent --ref file path returns clean EITLGateError (not unhandled FileNotFoundError)
+    with pytest.raises(EITLGateError) as e11:
+        validate_mapping_contract(insp, base_map, [pkt["plan"]], [tmp_path / "does_not_exist.dxf", pkt["schedule"]])
+    assert e11.value.code == "E_EITL_GATE_LOCKED"
+
+    # 12. Omitting circuit_no on electrical_circuit_wire cannot bypass UNPARSED_CONDUCTOR_SPEC quarantine!
+    m12 = copy.deepcopy(base_map)
+    m12["dispositions"]["E-PWR-WIRE"].pop("circuit_no")
+    with pytest.raises(EITLGateError) as e12:
+        validate_mapping_contract(insp, m12, [pkt["plan"]], [pkt["section"], pkt["schedule"]])
+    assert e12.value.code == "E_UNPARSED_CONDUCTOR_SPEC"
+
+    # 13. Pointing electrical_circuit_wire schedule_ref at a non-ELECTRICAL_DB schedule must hard-block!
+    insp_non_db = copy.deepcopy(insp)
+    insp_non_db["intelligence"]["schedules"].append(
+        {"schedule_id": "DOOR_SCHED_1", "schedule_type": "DOOR_WINDOW", "title": "Door Schedule", "headers": ["Mark", "Width"], "rows": []}
+    )
+    m13 = copy.deepcopy(base_map)
+    m13["dispositions"]["E-PWR-WIRE"]["schedule_ref"] = "DOOR_SCHED_1"
+    with pytest.raises(EITLGateError) as e13:
+        validate_mapping_contract(insp_non_db, m13, [pkt["plan"]], [pkt["section"], pkt["schedule"]])
+    assert e13.value.code == "E_UNPARSED_CONDUCTOR_SPEC"
+
+    # 14. LEVEL_DELTA evidence verification: exact ref_id works, LEVEL_DELTA:FAKE_3.6 blocked, fake riser section_evidence_ref blocked!
+    from openqto.calculator import _verify_dimension_evidence_exists
+
+    assert _verify_dimension_evidence_exists(insp, "LEVEL_DELTA:REF_1") is True
+    assert _verify_dimension_evidence_exists(insp, "LEVEL_DELTA:FAKE_3.6") is False
+    m14 = copy.deepcopy(base_map)
+    m14["dispositions"]["E-RISER"]["section_evidence_ref"] = "LEVEL_DELTA:FAKE"
+    with pytest.raises(EITLGateError) as e14:
+        validate_mapping_contract(insp, m14, [pkt["plan"]], [pkt["section"], pkt["schedule"]])
+    assert e14.value.code == "E_UNGROUNDED_DIMENSION_HALLUCINATION"
+
+    # 15. Duplicate explicit elevation_rule_id across two layers must be blocked!
+    m15 = copy.deepcopy(base_map)
+    m15["dispositions"]["E-PWR-SOCK"]["elevation_rule_id"] = "SW_DROP"
+    with pytest.raises(EITLGateError) as e15:
+        validate_mapping_contract(insp, m15, [pkt["plan"]], [pkt["section"], pkt["schedule"]])
+    assert e15.value.code == "E_EITL_GATE_LOCKED"
+
+
+def test_electrical_high_density_compaction_and_multi_panel_rule_ids_libreoffice(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verifies >120-row electrical compaction preserves live blue-cell drops and zero double-counting,
+    and two panels both having circuit L1 without explicit circuit_rule_id never collide in Excel."""
+    # --- Part A: High-density (>120 rows) switches + wire segments ---
+    plan_hd = tmp_path / "hd_plan.dxf"
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 6
+    msp = doc.modelspace()
+    msp.add_text("ROUTING = 3.20m", dxfattribs={"layer": "E-ANNO", "height": 0.25}).set_placement((0.0, 20.0))
+    msp.add_text("MH = 1.20m", dxfattribs={"layer": "E-ANNO", "height": 0.25}).set_placement((5.0, 20.0))
+    blk = doc.blocks.new(name="SW_1G")
+    blk.add_circle((0, 0), 0.1)
+    # 130 switches -> 130 * 2.00 m = 260.0 m drops
+    for i in range(130):
+        msp.add_blockref("SW_1G", (float(i), 2.0), dxfattribs={"layer": "E-SW"})
+    # 130 separate 1.0 m horizontal segments -> 130.0 m horizontal
+    for i in range(130):
+        msp.add_lwpolyline([(float(i), 5.0), (float(i) + 1.0, 5.0)], dxfattribs={"layer": "E-WIRE"})
+    doc.saveas(str(plan_hd))
+
+    sched_p = tmp_path / "hd_sched.dxf"
+    doc_s = ezdxf.new("R2018")
+    doc_s.header["$INSUNITS"] = 6
+    _add_native_acad_table_r2007(
+        doc_s,
+        [
+            ["DB SCHEDULE - DB-1", "", "", ""],
+            ["Circuit No", "Description", "Cable / Wire Spec", "Conduit"],
+            ["L1", "Lighting", "3x1C 2.5mm2 + 1x2.5mm2 CPC", "20mm PVC"],
+        ],
+    )
+    doc_s.saveas(str(sched_p))
+
+    insp_p = tmp_path / "hd_insp.json"
+    assert cli_main(["inspect", str(plan_hd), "--ref", str(sched_p), "-o", str(insp_p)]) == 0
+    _ = capsys.readouterr()
+    insp = json.loads(insp_p.read_text(encoding="utf-8"))
+
+    hd_map = {
+        "inspection_id": insp["inspection_id"],
+        "source_sha256": insp["source_sha256"],
+        "reference_sha256s": [rf["sha256"] for rf in insp["reference_files"]],
+        "unit_scale_to_m": 1.0,
+        "mom_standard": "POMI",
+        "approval": {"status": "APPROVED", "mode": "DELEGATED_BEST_PRACTICES", "authorized_by": "QS", "confirmation_statement": "APPROVED"},
+        "dispositions": {
+            "E-ANNO": {"status": "EXCLUDED"},
+            "E-SW": {
+                "status": "MAPPED",
+                "code": "26 05 01",
+                "title": "HD Switches Drops",
+                "discipline": "Electrical",
+                "measurement_mode": "electrical_device_drop",
+                "block_filter": ["SW_1G"],
+                "routing_elevation_m": 3.20,
+                "mounting_elevation_m": 1.20,
+                "routing_elevation_evidence_ref": "CALLOUT:ROUTING = 3.20m",
+                "mounting_elevation_evidence_ref": "CALLOUT:MH = 1.20m",
+                "elevation_rule_id": "SW_DROP",
+            },
+            "E-WIRE": {
+                "status": "MAPPED",
+                "code": "26 05 02",
+                "title": "HD Lighting L1",
+                "discipline": "Electrical",
+                "measurement_mode": "electrical_circuit_wire",
+                "schedule_ref": "REF_1_ACAD_TABLE_1",
+                "circuit_no": "L1",
+                "conductor_basis": "single_core_wire",
+                "core_count": 3,
+                "linked_drop_layers": ["E-SW"],
+            },
+        },
+    }
+    hd_map_p = tmp_path / "hd_map.json"
+    hd_map_p.write_text(json.dumps(hd_map, indent=2), encoding="utf-8")
+    hd_out = tmp_path / "hd_out"
+    assert cli_main(["calculate", str(plan_hd), "--ref", str(sched_p), "--inspection", str(insp_p), "--mapping", str(hd_map_p), "--out-dir", str(hd_out)]) == 0
+    _ = capsys.readouterr()
+
+    def _subval(ws: Any, prefix: str) -> float:
+        net_c, desc_c, hdr_r = None, None, None
+        for r in range(1, ws.max_row + 1):
+            vals = [str(ws.cell(r, c).value or "") for c in range(1, ws.max_column + 1)]
+            if any("Net Qty" in v for v in vals) and any("Description" in v or "Item" in v for v in vals):
+                for c, v in enumerate(vals, start=1):
+                    if "Net Qty" in v:
+                        net_c = c
+                    if "Description" in v or "Item" in v:
+                        desc_c = c
+                hdr_r = r
+                break
+        assert net_c and desc_c and hdr_r
+        for r in range(hdr_r + 1, ws.max_row + 1):
+            if str(ws.cell(r, desc_c).value or "").startswith(prefix):
+                return float(ws.cell(r, net_c).value)
+        raise AssertionError(prefix)
+
+    wb0 = _recalc_libreoffice(hd_out / "QTO_Takeoff.xlsx")
+    ws0 = wb0.active
+    assert abs(_subval(ws0, "HD Switches Drops") - 260.0) < 1e-6
+    assert abs(_subval(ws0, "HD Lighting L1 - Conduit / Circuit Run") - 390.0) < 1e-6
+    assert abs(_subval(ws0, "HD Lighting L1 - Single-Core Wire") - 1170.0) < 1e-6  # (130+260)*3, NOT 1950!
+    assert abs(_subval(ws0, "HD Lighting L1 - CPC Earth Conductor") - 390.0) < 1e-6  # (130+260)*1, NOT 650!
+
+    # Mutate blue SW_DROP mounting 1.20 -> 1.40 -> Switches drop to 234.0, Conduit 364.0, Wire 1092.0, CPC 364.0!
+    wb_raw = openpyxl.load_workbook(str(hd_out / "QTO_Takeoff.xlsx"), data_only=False)
+    sw_r = next(r for r in range(1, 30) if wb_raw.active.cell(r, 1).value == "SW_DROP")
+    wb_raw.active.cell(sw_r, 4).value = 1.40
+    hd_mut = tmp_path / "hd_mut.xlsx"
+    wb_raw.save(str(hd_mut))
+    wb1 = _recalc_libreoffice(hd_mut)
+    ws1 = wb1.active
+    assert abs(_subval(ws1, "HD Switches Drops") - 234.0) < 1e-6
+    assert abs(_subval(ws1, "HD Lighting L1 - Conduit / Circuit Run") - 364.0) < 1e-6
+    assert abs(_subval(ws1, "HD Lighting L1 - Single-Core Wire") - 1092.0) < 1e-6
+    assert abs(_subval(ws1, "HD Lighting L1 - CPC Earth Conductor") - 364.0) < 1e-6
+
+    # --- Part B: Two panels both having circuit L1 (3 cores vs 2 cores), omitting circuit_rule_id ---
+    plan_mp = tmp_path / "mp_plan.dxf"
+    doc2 = ezdxf.new("R2018")
+    doc2.header["$INSUNITS"] = 6
+    msp2 = doc2.modelspace()
+    msp2.add_lwpolyline([(0.0, 0.0), (10.0, 0.0)], dxfattribs={"layer": "E-DB1-L1"})
+    msp2.add_lwpolyline([(0.0, 5.0), (10.0, 5.0)], dxfattribs={"layer": "E-DB2-L1"})
+    doc2.saveas(str(plan_mp))
+
+    sched_mp = tmp_path / "mp_sched.dxf"
+    doc_s2 = ezdxf.new("R2018")
+    doc_s2.header["$INSUNITS"] = 6
+    _add_native_acad_table_r2007(
+        doc_s2,
+        [
+            ["MULTI PANEL DB SCHEDULE", "", "", ""],
+            ["Panel", "Circuit No", "Cable / Wire Spec", "Conduit"],
+            ["DB-1", "L1", "3x1C 2.5mm2", "20mm PVC"],
+            ["DB-2", "L1", "2x1C 4mm2", "25mm PVC"],
+        ],
+    )
+    doc_s2.saveas(str(sched_mp))
+
+    insp2_p = tmp_path / "mp_insp.json"
+    assert cli_main(["inspect", str(plan_mp), "--ref", str(sched_mp), "-o", str(insp2_p)]) == 0
+    _ = capsys.readouterr()
+    insp2 = json.loads(insp2_p.read_text(encoding="utf-8"))
+    mp_map = {
+        "inspection_id": insp2["inspection_id"],
+        "source_sha256": insp2["source_sha256"],
+        "reference_sha256s": [rf["sha256"] for rf in insp2["reference_files"]],
+        "unit_scale_to_m": 1.0,
+        "mom_standard": "POMI",
+        "approval": {"status": "APPROVED", "mode": "STRICT_EITL", "authorized_by": "QS", "confirmation_statement": "APPROVED"},
+        "dispositions": {
+            "E-DB1-L1": {
+                "status": "MAPPED",
+                "code": "26 05 01",
+                "title": "DB-1 Circuit L1",
+                "discipline": "Electrical",
+                "measurement_mode": "electrical_circuit_wire",
+                "schedule_ref": "REF_1_ACAD_TABLE_1",
+                "panel_id": "DB-1",
+                "circuit_no": "L1",
+                "conductor_basis": "single_core_wire",
+                "core_count": 3,
+            },
+            "E-DB2-L1": {
+                "status": "MAPPED",
+                "code": "26 05 02",
+                "title": "DB-2 Circuit L1",
+                "discipline": "Electrical",
+                "measurement_mode": "electrical_circuit_wire",
+                "schedule_ref": "REF_1_ACAD_TABLE_1",
+                "panel_id": "DB-2",
+                "circuit_no": "L1",
+                "conductor_basis": "single_core_wire",
+                "core_count": 2,
+            },
+        },
+    }
+    mp_map_p = tmp_path / "mp_map.json"
+    mp_map_p.write_text(json.dumps(mp_map, indent=2), encoding="utf-8")
+    mp_out = tmp_path / "mp_out"
+    assert cli_main(["calculate", str(plan_mp), "--ref", str(sched_mp), "--inspection", str(insp2_p), "--mapping", str(mp_map_p), "--out-dir", str(mp_out)]) == 0
+    _ = capsys.readouterr()
+    wb_mp = _recalc_libreoffice(mp_out / "QTO_Takeoff.xlsx")
+    ws_mp = wb_mp.active
+    assert abs(_subval(ws_mp, "DB-1 Circuit L1 - Single-Core Wire") - 30.0) < 1e-6  # 10m * 3 cores (no clobber!)
+    assert abs(_subval(ws_mp, "DB-2 Circuit L1 - Single-Core Wire") - 20.0) < 1e-6  # 10m * 2 cores

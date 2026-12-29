@@ -35,7 +35,7 @@
 ```
 
 - **وكلاء سطح المكتب والبرمجة (Claude Code وCursor وAntigravity وGemini CLI):** يقرأ الوكيل ملف [`llms.txt`](llms.txt) و[`skills/openqto/SKILL.md`](skills/openqto/SKILL.md) ويثبّت الأداة تلقائياً ثم يستقبل أول لوحة فوراً.
-- **محادثات المتصفح الأوفلاين (ChatGPT Web وClaude Web وGemini Web):** إذا كانت مساحة عمل المتصفح بلا إنترنت، اسحب ملف [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`15.96 ميجابايت` دون فك الضغط) مع لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` مباشرةً داخل الشات واكتب `احصرلي اللوحة دي` دون الحاجة لأي قوائم إعدادات متداخلة.
+- **محادثات المتصفح الأوفلاين (ChatGPT Web وClaude Web وGemini Web):** إذا كانت مساحة عمل المتصفح بلا إنترنت، اسحب ملف [**`openqto-skill.zip`**](https://github.com/kareem-sf/openqto/releases/latest/download/openqto-skill.zip) (`~16 ميجابايت` دون فك الضغط) مع لوحة `.dwg` أو `.dxf` أو `.pdf` أو `.ifc` مباشرةً داخل الشات واكتب `احصرلي اللوحة دي` دون الحاجة لأي قوائم إعدادات متداخلة.
 
 **الموقع الرسمي والإثباتات البصرية والترخيص التجاري:** [**kareemsafwat.com/openqto**](https://kareemsafwat.com/openqto)
 

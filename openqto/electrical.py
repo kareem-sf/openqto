@@ -59,8 +59,12 @@ PLACEHOLDER_SPEC_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Multi-run compound pattern (e.g., "2x(4C x 185mm2)") -> quarantine in Phase 1 instead of silently dropping run count!
-COMPOUND_MULTI_RUN_RE = re.compile(r"\b\d+\s*[xX×*]\s*\(\s*\d+\s*C", re.IGNORECASE)
+# Multi-run compound pattern (e.g., "2x(4C x 185mm2)" or "2x(4x240mm2)") -> quarantine in Phase 1;
+# keeps single-core notation like "2x(1x4mm2)" valid.
+COMPOUND_MULTI_RUN_RE = re.compile(
+    r"\b\d+\s*[xX×*]\s*\(\s*(?:[2-9]|[1-9]\d+)\s*(?:C\b|[xX×*])",
+    re.IGNORECASE,
+)
 
 # Explicit single-core and multi-core classification markers
 SINGLE_CORE_EXPLICIT_RE = re.compile(
@@ -98,11 +102,15 @@ REDUCED_NEUTRAL_RE = re.compile(
     re.IGNORECASE,
 )
 
-# CPC / Earth suffix separator
+# CPC / Earth suffix separator (require explicit x/C separator when optional core count is present so "35mm2" never splits into "3x5")
+_CPC_COUNT_SIZE_RE_STR = (
+    r"(?<!\d)(?:(\d+)\s*(?:[xX×*]\s*(?:1\s*C\s*[xX×*\-\s]*)?|C\s*[xX×*\-\s]*))?"
+    r"(\d+(?:\.\d+)?)\s*(?:mm2|mm²|مم2|مم²|sq\.?\s*mm)?"
+)
 CPC_SPLIT_RE = re.compile(
     r"\+\s*(?:(?:cpc|ecc|earth|pe|gnd|e|أرضي|ارضي|تأريض|تاريض)\s*[:\-]?\s*)?"
-    r"(\d+)\s*(?:[xX×*]\s*(?:1\s*C\s*[xX×*\-\s]*)?|C\s*[xX×*\-\s]*)?(\d+(?:\.\d+)?)\s*"
-    r"(?:mm2|mm²|مم2|مم²|sq\.?\s*mm)?\s*(?:cpc|ecc|earth|pe|gnd|e|أرضي|ارضي|تأريض|تاريض)?",
+    + _CPC_COUNT_SIZE_RE_STR
+    + r"\s*(?:cpc|ecc|earth|pe|gnd|e|أرضي|ارضي|تأريض|تاريض)?",
     re.IGNORECASE,
 )
 CPC_KEYWORD_RE = re.compile(r"(?:\b(?:cpc|ecc|earth|pe|gnd|e)\b|أرضي|ارضي|تأريض|تاريض)", re.IGNORECASE)
@@ -177,36 +185,27 @@ def _extract_cpc_part(spec: str, cpc_hint: str = "") -> tuple[str, str, int, flo
     # First check explicit separate CPC column hint
     norm_hint = _normalize_spec_text(cpc_hint)
     if norm_hint and not SPARE_ROW_RE.match(norm_hint):
-        m_h = re.search(r"(?:(\d+)\s*(?:[xX*]\s*(?:1\s*C\s*[xX*\-\s]*)?|C\s*[xX*\-\s]*)?)?(\d+(?:\.\d+)?)\s*(?:mm2|مم2)?", norm_hint, re.IGNORECASE)
+        m_h = re.search(_CPC_COUNT_SIZE_RE_STR, norm_hint, re.IGNORECASE)
         if m_h:
             cpc_count = int(m_h.group(1) or 1)
             cpc_size = float(m_h.group(2))
             sz_str = f"{cpc_size:g}"
             cpc_spec = f"{cpc_count}x{sz_str}mm2"
 
-    # Next check trailing inline '+ 1x2.5mm2 CPC' / '+ 1C x 35mm2 ECC' / '+ 1x16mm2 E'
+    # Next check trailing inline '+ 1x2.5mm2 CPC' / '+ 35mm2 CPC' / '+ 1C x 35mm2 ECC' / '+ 1x16mm2 E'
     # Split from the right so reduced-neutral cables ("3x70 + 1x35 mm2 XLPE/SWA/PVC + 1x35mm2 CPC") keep their neutral intact!
+    # Require explicit CPC/earth keyword on the trailing term so untagged "+ 1x1C 35mm2" is never silently misclassified as CPC.
     if "+" in spec:
         left, right = spec.rsplit("+", 1)
         left, right = left.strip(), right.strip()
         if CPC_KEYWORD_RE.search(right):
             m_c = CPC_SPLIT_RE.search("+" + right)
             if m_c:
-                cpc_count = int(m_c.group(1))
+                cpc_count = int(m_c.group(1) or 1)
                 cpc_size = float(m_c.group(2))
                 cpc_spec = f"{cpc_count}x{cpc_size:g}mm2"
                 tail_after = right[m_c.end() - 1 :].strip(" ,;()")
                 main_part = left + (f" {tail_after}" if tail_after else "")
-        else:
-            # Handle "+ 1x2.5mm2" following an explicit single-core left side (e.g. "2x1C 2.5mm2 + 1x1C 2.5mm2")
-            m_left_1c = NX1C_SIZE_RE.search(left) or NX_PAREN_1X_SIZE_RE.search(left)
-            if m_left_1c:
-                m_c2 = CPC_SPLIT_RE.search("+" + right)
-                if m_c2:
-                    cpc_count = int(m_c2.group(1))
-                    cpc_size = float(m_c2.group(2))
-                    cpc_spec = f"{cpc_count}x{cpc_size:g}mm2"
-                    main_part = left
 
     return main_part.strip(), cpc_spec, cpc_count, cpc_size
 
@@ -344,6 +343,11 @@ def parse_conductor_spec(
         )
 
     basis = "single_core_wire" if has_single else "multicore_cable"
+    if basis == "single_core_wire" and "+" in main_part:
+        return _quarantine(
+            f"Compound or reduced-neutral single-core spec '{raw_clean}' requires explicit confirmation per conductor size.",
+            conduit_val,
+        )
     return {
         "conductor_spec_raw": raw_clean,
         "conductor_basis": basis,

@@ -301,6 +301,21 @@ def _validate_electrical_conductor_cfg(
         )
         return
 
+    sched_type = str(sched_obj.get("schedule_type") or "").strip().upper()
+    if sched_type != "ELECTRICAL_DB":
+        violations.append(
+            f"{prefix}E_UNPARSED_CONDUCTOR_SPEC: Layer '{lname}' schedule_ref '{sched_ref}' is not an ELECTRICAL_DB schedule "
+            f"(got '{sched_type or 'UNKNOWN'}')."
+        )
+        return
+
+    if not circuit_no and (required or sched_obj.get("electrical_circuits") or sched_obj.get("unparsed_rows")):
+        violations.append(
+            f"{prefix}E_UNPARSED_CONDUCTOR_SPEC: Layer '{lname}' must specify an explicit 'circuit_no' in DB schedule '{sched_ref}' "
+            "so conductor classification and UNPARSED_CONDUCTOR_SPEC quarantine checks cannot be bypassed."
+        )
+        return
+
     if circuit_no and ckt_obj is None:
         violations.append(
             f"{prefix}Layer '{lname}' references circuit_no '{circuit_no}' not found in schedule '{sched_ref}'."
@@ -380,6 +395,7 @@ def _validate_dispositions_block(
     prefix = f"[{scope_label}] " if scope_label else ""
     allowed_modes = VALID_CAD_MEASUREMENT_MODES if is_cad else VALID_IFC_MEASUREMENT_MODES
     scope_disps_view = all_scope_dispositions if all_scope_dispositions is not None else dispositions
+    seen_explicit_rule_ids: dict[str, str] = {}
     for lname, dcfg in dispositions.items():
         if not isinstance(dcfg, dict):
             violations.append(f"{prefix}Disposition entry for '{lname}' must be an object.")
@@ -493,10 +509,27 @@ def _validate_dispositions_block(
                 )
             _validate_electrical_conductor_cfg(lname, dcfg, inspection_dict, prefix, violations, required=False)
 
+        if mode in ("electrical_device_drop", "electrical_section_riser", "electrical_circuit_wire"):
+            for rkey in ("elevation_rule_id", "circuit_rule_id"):
+                explicit_rid = str(dcfg.get(rkey) or "").strip()
+                if explicit_rid:
+                    if explicit_rid in seen_explicit_rule_ids and seen_explicit_rule_ids[explicit_rid] != lname:
+                        violations.append(
+                            f"{prefix}Duplicate electrical {rkey} '{explicit_rid}' across layers "
+                            f"'{seen_explicit_rule_ids[explicit_rid]}' and '{lname}'; rule IDs must be unique."
+                        )
+                    else:
+                        seen_explicit_rule_ids[explicit_rid] = lname
+
         if mode == "electrical_section_riser":
             _, _, delta_err = _resolve_verified_section_deltas(inspection_dict, dcfg, approval_mode)
             if delta_err:
                 violations.append(f"{prefix}Layer '{lname}': {delta_err}")
+            sec_ref = dcfg.get("section_evidence_ref")
+            if sec_ref is not None and str(sec_ref).strip() and not _verify_dimension_evidence_exists(inspection_dict, sec_ref):
+                violations.append(
+                    f"{prefix}E_UNGROUNDED_DIMENSION_HALLUCINATION: Layer '{lname}' section_evidence_ref cites unverified evidence '{sec_ref}'."
+                )
             term_h = dcfg.get("termination_height_m")
             if not _is_finite_num(term_h) or float(term_h) < 0:
                 violations.append(
@@ -580,17 +613,24 @@ def validate_mapping_contract(
             )
 
     expected_refs = [rf for rf in (inspection_dict.get("reference_files") or []) if isinstance(rf, dict)]
+    expected_ref_shas = sorted(str(rf.get("sha256", "")) for rf in expected_refs if rf.get("sha256"))
     if actual_ref_paths:
-        expected_ref_shas = sorted(str(rf.get("sha256", "")) for rf in expected_refs if rf.get("sha256"))
-        live_ref_shas = sorted(compute_sha256([Path(p).resolve()]) for p in actual_ref_paths)
-        if live_ref_shas != expected_ref_shas:
-            violations.append(
-                "Reference file (--ref) SHA-256 changed or mismatched since inspection; re-run inspect with current reference files."
-            )
+        missing_refs = [str(p) for p in actual_ref_paths if not Path(p).is_file()]
+        if missing_refs:
+            violations.append(f"Reference file (--ref) not found on disk: {missing_refs}.")
+        else:
+            live_ref_shas = sorted(compute_sha256([Path(p).resolve()]) for p in actual_ref_paths)
+            if live_ref_shas != expected_ref_shas:
+                violations.append(
+                    "Reference file (--ref) SHA-256 changed or mismatched since inspection; re-run inspect with current reference files."
+                )
+    elif expected_ref_shas and actual_source_paths:
+        violations.append(
+            f"Inspection includes {len(expected_ref_shas)} reference file(s) (--ref); pass matching --ref file(s) during validate/calculate so SHA-256 provenance is re-verified."
+        )
     if mapping.get("reference_sha256s") is not None:
-        exp_shas = sorted(str(rf.get("sha256", "")) for rf in expected_refs if rf.get("sha256"))
         map_shas = sorted(str(x) for x in (mapping.get("reference_sha256s") or []))
-        if map_shas != exp_shas:
+        if map_shas != expected_ref_shas:
             violations.append("mapping.reference_sha256s does not match inspection.reference_files SHA-256 provenance.")
 
     if str(mapping.get("source_sha256", "")) != expected_src_sha:
@@ -1130,23 +1170,42 @@ def _verify_dimension_evidence_exists(inspection_dict: dict[str, Any], evidence_
         body = ref.split(":", 1)[1].strip()
         if not body:
             return False
-        # Verify concrete numbers if supplied (e.g., LEVEL_DELTA:0.2->3.6 or LEVEL_DELTA:REF_1:0.0->3.6 or LEVEL_DELTA:3.6)
-        nums = [float(m) for m in re.findall(r"[+\-]?\d+(?:\.\d+)?", body)]
+        low_b = body.lower()
+        # 1. Exact ref_id or view_id match first (so LEVEL_DELTA:REF_1 and LEVEL_DELTA:VIEW_1 resolve cleanly)
+        if any(
+            low_b == str(d.get("ref_id", "")).lower()
+            or low_b == str(d.get("view_id", "")).lower()
+            or str(d.get("view_id", "")).lower().endswith(f":{low_b}")
+            for d in deltas
+        ):
+            return True
         known_levels = [float(lv["elevation_value"]) for lv in levels if _is_finite_num(lv.get("elevation_value"))]
         known_deltas = [float(d["delta"]) for d in deltas if _is_finite_num(d.get("delta"))]
-        if "->" in body and len(nums) >= 2:
-            lo, hi = min(nums[-2], nums[-1]), max(nums[-2], nums[-1])
+        # 2. Strict arrow elevation pair (e.g., LEVEL_DELTA:0.0->7.0 or LEVEL_DELTA:REF_1:0.0->3.6)
+        m_arrow = re.fullmatch(
+            r"(?:([A-Za-z0-9_\-]+):)?\s*([+\-]?\d+(?:\.\d+)?)\s*->\s*([+\-]?\d+(?:\.\d+)?)\s*m?",
+            body,
+            re.IGNORECASE,
+        )
+        if m_arrow:
+            tag_prefix = (m_arrow.group(1) or "").strip().lower()
+            if tag_prefix and not any(
+                tag_prefix == str(d.get("ref_id", "")).lower()
+                or tag_prefix == str(d.get("view_id", "")).lower()
+                for d in deltas
+            ):
+                return False
+            v1, v2 = float(m_arrow.group(2)), float(m_arrow.group(3))
+            lo, hi = min(v1, v2), max(v1, v2)
             has_pair = any(abs(lv - lo) <= 0.02 for lv in known_levels) and any(abs(lv - hi) <= 0.02 for lv in known_levels)
             has_delta = any(abs(kd - (hi - lo)) <= 0.02 for kd in known_deltas)
             return has_pair or has_delta
-        if len(nums) == 1:
-            return any(abs(kd - abs(nums[0])) <= 0.02 for kd in known_deltas) or any(abs(lv - nums[0]) <= 0.02 for lv in known_levels)
-        # Non-numeric token (e.g., view_id / ref_id): must match an actual delta's view_id or ref_id (blocks LEVEL_DELTA:FAKE!)
-        low_b = body.lower()
-        return any(
-            low_b in str(d.get("view_id", "")).lower() or low_b == str(d.get("ref_id", "")).lower()
-            for d in deltas
-        )
+        # 3. Strict pure numeric delta/elevation body only (blocks LEVEL_DELTA:FAKE_3.6!)
+        m_single = re.fullmatch(r"([+\-]?\d+(?:\.\d+)?)\s*m?", body, re.IGNORECASE)
+        if m_single:
+            val = float(m_single.group(1))
+            return any(abs(kd - abs(val)) <= 0.02 for kd in known_deltas) or any(abs(lv - val) <= 0.02 for lv in known_levels)
+        return False
     if ref.startswith("SCHEDULE:"):
         sid = ref.split(":", 1)[1].strip()
         return bool(sid) and any(s.get("schedule_id") == sid for s in intel.get("schedules", []))
@@ -1384,6 +1443,7 @@ def _calculate_dxf(
         row_seq_start: int,
         scope_unit_scale: float,
         scope_anchors: list[dict[str, Any]] | None = None,
+        used_rule_ids: set[str] | None = None,
     ) -> tuple[list[QTOGroupSummary], list[QTOEntityRow], list[DefectItem], int, list[dict[str, Any]]]:
         collinear_tol_raw = max(1e-4, 0.001 / scope_unit_scale)
         # True geometric clipping on region_bbox / view_id crop_poly (prevents boundary-straddling elements from leaking!)
@@ -1477,6 +1537,22 @@ def _calculate_dxf(
         electrical_params: list[dict[str, Any]] = []
         scope_drop_registry: dict[str, dict[str, Any]] = {}
         scope_riser_registry: dict[str, dict[str, Any]] = {}
+        scope_used_rule_ids: set[str] = used_rule_ids if used_rule_ids is not None else set()
+
+        def _alloc_rule_id(raw_base: str) -> str:
+            cleaned = re.sub(r"[^A-Za-z0-9_\-]", "_", raw_base.strip()) or "RULE"
+            if group_prefix:
+                p_tag = re.sub(r"[^A-Za-z0-9_\-]", "_", group_prefix.split("_", 1)[0])
+                if p_tag and not cleaned.startswith(f"{p_tag}_"):
+                    cleaned = f"{p_tag}_{cleaned}"
+            cand = cleaned
+            sfx = 2
+            while cand in scope_used_rule_ids:
+                cand = f"{cleaned}_{sfx}"
+                sfx += 1
+            scope_used_rule_ids.add(cand)
+            return cand
+
         row_seq = row_seq_start
 
         # Process electrical_circuit_wire AFTER device drops & section risers so linked drop/riser totals resolve cleanly
@@ -2100,7 +2176,7 @@ def _calculate_dxf(
                 inc_tail = bool(cfg.get("include_termination_tail", False))
                 tail_m = round(float(cfg.get("termination_tail_m", 0.0) or 0.0), 4) if inc_tail else 0.0
                 per_pt_total = round(drop_per_pt + tail_m, 4)
-                rule_id = str(cfg.get("elevation_rule_id") or f"DROP_{len(electrical_params) + 1:02d}").strip()
+                rule_id = _alloc_rule_id(str(cfg.get("elevation_rule_id") or f"DROP_{len(electrical_params) + 1:02d}"))
                 ev_basis = str(
                     cfg.get("dimension_evidence_ref")
                     or cfg.get("routing_elevation_evidence_ref")
@@ -2188,7 +2264,7 @@ def _calculate_dxf(
                 inc_tail = bool(cfg.get("include_termination_tail", False))
                 tail_m = round(float(cfg.get("termination_tail_m", 0.0) or 0.0), 4) if inc_tail else 0.0
                 per_riser_total = round(riser_h + tail_m, 4)
-                rule_id = str(cfg.get("elevation_rule_id") or f"RISER_{len(electrical_params) + 1:02d}").strip()
+                rule_id = _alloc_rule_id(str(cfg.get("elevation_rule_id") or f"RISER_{len(electrical_params) + 1:02d}"))
                 deltas_txt = " + ".join(f"{dv:.2f}" for dv in verified_deltas)
                 ev_basis = str(
                     cfg.get("section_evidence_ref")
@@ -2297,7 +2373,7 @@ def _calculate_dxf(
                     cond_spec_txt = str(cfg.get("conductor_spec_raw") or (ckt_obj.get("conductor_spec_raw", "") if ckt_obj else "")).strip()
                     agg_b_m = group_rows[0].bbox_m
                     if basis == "single_core_wire":
-                        wire_rule_id = f"{rule_id}_WIRE"
+                        wire_rule_id = _alloc_rule_id(f"{rule_id}_WIRE")
                         wire_gkey = f"{group_key}_wire"
                         electrical_params.append(
                             {
@@ -2373,7 +2449,7 @@ def _calculate_dxf(
                             )
                         )
                     if cpc_cores > 0:
-                        cpc_rule_id = f"{rule_id}_CPC"
+                        cpc_rule_id = _alloc_rule_id(f"{rule_id}_CPC")
                         cpc_gkey = f"{group_key}_cpc"
                         electrical_params.append(
                             {
@@ -2645,8 +2721,15 @@ def _calculate_dxf(
                     )
                     row_seq += 1
 
-                # Register conductor multiplier parameter rule
-                base_rule_id = str(cfg.get("circuit_rule_id") or f"CKT_{circuit_no or len(electrical_params) + 1}").strip()
+                # Register conductor multiplier parameter rule with guaranteed-unique rule_id across panels/layers
+                resolved_panel = panel_id or (str(ckt_obj.get("panel_id") or "").strip() if ckt_obj else "")
+                if cfg.get("circuit_rule_id"):
+                    raw_base_rid = str(cfg["circuit_rule_id"])
+                elif resolved_panel and circuit_no:
+                    raw_base_rid = f"{resolved_panel}_{circuit_no}"
+                else:
+                    raw_base_rid = f"CKT_{circuit_no or len(electrical_params) + 1}"
+                base_rule_id = _alloc_rule_id(raw_base_rid)
                 electrical_params.append(
                     {
                         "rule_id": base_rule_id,
@@ -2807,7 +2890,7 @@ def _calculate_dxf(
                     # 4. Separate CPC / Earth Conductor group whenever present in DB schedule (both single-core & multi-core)
                     if cpc_cores > 0:
                         cpc_gkey = f"{group_key}_cpc"
-                        cpc_rule_id = f"{base_rule_id}_CPC"
+                        cpc_rule_id = _alloc_rule_id(f"{base_rule_id}_CPC")
                         cpc_title = (
                             f"{group_title} - CPC Earth Conductor ({cpc_spec_txt})"
                             if cpc_spec_txt
@@ -2824,6 +2907,7 @@ def _calculate_dxf(
                                 "core_multiplier": cpc_cores,
                                 "include_termination_tail": inc_tail,
                                 "termination_tail_m": tail_m,
+                                "tail_parent_rule_id": base_rule_id if (inc_tail and tail_m > 0) else "",
                                 "evidence_basis": ev_basis,
                             }
                         )
@@ -2858,6 +2942,7 @@ def _calculate_dxf(
                             metadata={
                                 "formula_kind": "wire_core_expansion",
                                 "param_rule_id": cpc_rule_id,
+                                "tail_param_rule_id": base_rule_id,
                                 "horiz_group_key": run_gkey,
                                 "horiz_row_count": len(horiz_rows),
                                 "vert_group_keys": [str(vl["group_key"]) for vl in vert_links],
@@ -2952,6 +3037,7 @@ def _calculate_dxf(
         elec_params_by_plan: dict[str, list[dict[str, Any]]] = {}
         use_subdirs = len(raw_plans) >= 2
         row_seq = 1
+        shared_rule_ids: set[str] = set()
 
         for idx, p_cfg in enumerate(raw_plans, start=1):
             plan_id = str(p_cfg.get("plan_id") or f"PLAN_{idx:02d}").strip()
@@ -2984,6 +3070,7 @@ def _calculate_dxf(
                 row_seq_start=row_seq,
                 scope_unit_scale=p_scale,
                 scope_anchors=p_anchors,
+                used_rule_ids=shared_rule_ids,
             )
             all_groups.extend(p_groups)
             all_rows.extend(p_rows)
