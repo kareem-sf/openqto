@@ -11,9 +11,7 @@ from typing import Any
 
 from . import __version__
 from .adapters import create_adapter
-from .calculator import compute_inspection_hash, run_calculation, validate_mapping_contract
 from .electrical import attach_reference_inspections
-from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
 from .licensing import (
     activate_license,
     decode_license_input,
@@ -21,9 +19,8 @@ from .licensing import (
     resolve_active_license,
     verify_license_document,
 )
-from .models import EITLGateError
+from .models import EITLGateError, compute_inspection_hash
 from .updater import maybe_get_update_notice, run_self_update
-from .visualizer import render_layer_disambiguation
 
 
 def _flatten_ref_args(raw_refs: Sequence[Sequence[str]] | None) -> list[Path]:
@@ -68,6 +65,13 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             "reference_files_count": len(inspection.reference_files),
             "inspection_json": str(out_p),
         }
+        epd_sum = inspection.intelligence.electrical_pdf_discovery
+        if isinstance(epd_sum, dict) and epd_sum.get("active"):
+            summary["electrical_pdf_discovery"] = {
+                "discovery_mode": epd_sum.get("discovery_mode"),
+                "stats": epd_sum.get("stats") or {},
+                "proposed_db_zones": epd_sum.get("proposed_db_zones") or [],
+            }
         conv_warns = inspection.conversion_info.get("warnings") or []
         if conv_warns:
             summary["conversion_warnings"] = conv_warns
@@ -89,15 +93,16 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
     for lyr in list(args.layer or []) + list(args.layers or []):
         if lyr and lyr not in target_layers:
             target_layers.append(lyr)
-    if not target_layers:
-        print(json.dumps({"status": "ERROR", "message": "Provide at least one target layer via -l/--layer or --layers."}))
+    want_elec_gallery = bool(getattr(args, "electrical_gallery", False))
+    if not target_layers and not want_elec_gallery:
+        print(json.dumps({"status": "ERROR", "message": "Provide at least one target layer via -l/--layer, --layers, or --electrical-gallery."}))
         return 2
     out_dir = Path(args.out_dir).resolve()
     page_filter = getattr(args, "page", None)
     view_bbox = None
     view_id = getattr(args, "view", None)
-    if view_id:
-        insp_v = adapter.inspect()
+    insp_v = adapter.inspect() if (view_id or want_elec_gallery) else None
+    if view_id and insp_v is not None:
         matched_v = next((v for v in insp_v.views if v.view_id == view_id), None)
         if matched_v is not None:
             view_bbox = matched_v.bbox
@@ -106,7 +111,7 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
     # Preload entities & PDF raster backdrops ONCE across all requested layers (cuts multi-page disambiguate from minutes to seconds!)
     preloaded_entities = adapter.extract_entities()
     preloaded_backdrops: list[dict[str, object]] | None = None
-    if adapter.__class__.__name__ == "PDFAdapter":
+    if adapter.__class__.__name__ == "PDFAdapter" and target_layers:
         from pypdf import PdfReader
 
         from .pdf_raster import deskew_rgb_image, render_pdf_page_rgb
@@ -125,7 +130,7 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
                     readers_cache[sf] = PdfReader(sf)
                 except Exception:
                     continue
-            if int(prec.get("raw_path_op_count", 0)) > 120_000 and str(prec.get("page_mode", "")) == "TRUE_VECTOR":
+            if int(prec.get("raw_path_op_count", 0)) > 120_000 and str(prec.get("page_mode", "")) != "SCANNED_RASTER":
                 continue
             rgb = render_pdf_page_rgb(Path(sf), readers_cache[sf], int(prec.get("local_page_index", 1)), dpi=140)
             if rgb is not None:
@@ -136,6 +141,8 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
                 pw = float(prec.get("paper_width_mm", 297.0))
                 ph = float(prec.get("paper_height_mm", 210.0))
                 preloaded_backdrops.append({"rgb": rgb, "extent": [x0, x0 + pw, 0.0, ph], "page_index": gpi})
+    from .visualizer import render_flattened_electrical_proofs, render_layer_disambiguation
+
     results = []
     skipped = []
     for lyr in target_layers:
@@ -153,13 +160,33 @@ def _cmd_disambiguate(args: argparse.Namespace) -> int:
         except ValueError as exc:
             skipped.append({"layer": lyr, "status": "SKIPPED_EMPTY", "message": str(exc)})
     payload: dict[str, object] = {"status": "OK" if results else "ERROR", "renders": results}
+    if want_elec_gallery and adapter.__class__.__name__ == "PDFAdapter":
+        disc_obj = adapter.get_electrical_pdf_discovery()  # type: ignore[union-attr]
+        if disc_obj is not None and getattr(disc_obj, "active", False):
+            out_dir.mkdir(parents=True, exist_ok=True)
+            gal_imgs = render_flattened_electrical_proofs(
+                all_items=preloaded_entities[0],
+                discovery=disc_obj,
+                unit_scale_to_m=float(getattr(disc_obj, "unit_scale_to_m", 0.1) or 0.1),
+                out_dir=out_dir,
+            )
+            payload["electrical_gallery"] = {
+                "discovery_mode": disc_obj.discovery_mode,
+                "stats": disc_obj.stats,
+                "proposed_db_zones": [z.to_dict() for z in disc_obj.proposed_db_zones],
+                "proof_images": gal_imgs,
+            }
+            if gal_imgs:
+                payload["status"] = "OK"
     if skipped:
         payload["skipped"] = skipped
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 0 if results else 1
+    return 0 if payload["status"] == "OK" else 1
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
+    from .calculator import validate_mapping_contract
+
     insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
     merged_files = list(args.pos_files or []) + list(args.files or [])
@@ -175,6 +202,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_calculate(args: argparse.Namespace) -> int:
+    from .calculator import run_calculation
+    from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
+
     insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
     if args.out_dir:
@@ -192,6 +222,12 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         explicit_key=args.license_key,
     )
 
+    sheet_spec = None
+    if args.sheet_spec:
+        sheet_spec = json.loads(Path(args.sheet_spec).read_text(encoding="utf-8"))
+    elif isinstance(mapping.get("sheet_spec"), dict):
+        sheet_spec = mapping["sheet_spec"]
+
     ref_paths = _flatten_ref_args(getattr(args, "ref", None)) or None
     try:
         qto_res = run_calculation(
@@ -202,6 +238,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
             cache_dir=Path(args.cache_dir) if args.cache_dir else (work_dir / "cache"),
             license_info=active_license,
             ref_paths=ref_paths,
+            sheet_spec=sheet_spec,
         )
     except EITLGateError as gate_err:
         print(json.dumps(gate_err.to_dict(), ensure_ascii=False, indent=2))
@@ -209,12 +246,6 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
 
     qto_json_path = work_dir / "qto_result.json"
     qto_json_path.write_text(json.dumps(qto_res.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
-
-    sheet_spec = None
-    if args.sheet_spec:
-        sheet_spec = json.loads(Path(args.sheet_spec).read_text(encoding="utf-8"))
-    elif isinstance(mapping.get("sheet_spec"), dict):
-        sheet_spec = mapping["sheet_spec"]
 
     excel_out = Path(args.excel_out).resolve() if args.excel_out else (out_dir / "QTO_Takeoff.xlsx")
     excel_info = render_single_sheet_qto_excel(
@@ -238,6 +269,9 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         for p_qa in qa_by_plan_meta.values():
             if isinstance(p_qa, dict):
                 active_proof_files.extend(str(p) for p in (p_qa.get("proof_images") or []) if p)
+    p2b_proofs = (qto_res.audit_metadata or {}).get("phase2b_proof_images") or []
+    if isinstance(p2b_proofs, list):
+        active_proof_files.extend(str(p) for p in p2b_proofs if p)
     pkg_zip = package_qto_deliverable_zip(
         xlsx_path=excel_out,
         proofs_dir=proofs_dir,
@@ -250,6 +284,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
 
     pdv_meta = (qto_res.audit_metadata or {}).get("pre_delivery_validation") or {}
     prov_meta = (qto_res.audit_metadata or {}).get("quantity_provenance_summary") or {}
+    p2b_meta = (qto_res.audit_metadata or {}).get("electrical_pdf_discovery") or {}
     cli_payload: dict[str, Any] = {
         "status": "OK",
         "calculation_id": qto_res.calculation_id,
@@ -272,6 +307,11 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
             "passed_checks": pdv_meta.get("passed_checks"),
             "failed_checks": pdv_meta.get("failed_checks"),
             "total_checks": pdv_meta.get("total_checks"),
+        }
+    if isinstance(p2b_meta, dict) and p2b_meta.get("active"):
+        cli_payload["electrical_pdf_discovery"] = {
+            "discovery_mode": p2b_meta.get("discovery_mode"),
+            "stats": p2b_meta.get("stats") or {},
         }
     print(json.dumps(cli_payload, ensure_ascii=False, indent=2))
     return 0
@@ -344,6 +384,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_dis.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, or .pdf file(s)")
     p_dis.add_argument("-l", "--layer", action="append", default=[], help="Target layer or PDF style cluster name (repeatable)")
     p_dis.add_argument("--layers", nargs="+", default=[], help="One or more target layers or PDF style cluster names")
+    p_dis.add_argument(
+        "--electrical-gallery",
+        action="store_true",
+        help="Render flattened-PDF numbered electrical symbol proof gallery and traced circuits preview before calculate",
+    )
     p_dis.add_argument("--page", type=int, help="Optional 1-based global page index to focus multi-page PDF previews")
     p_dis.add_argument("--view", help="Optional view_id from inspection.json to focus multi-view previews")
     p_dis.add_argument("-d", "--out-dir", required=True, help="Output directory for PNG renders")

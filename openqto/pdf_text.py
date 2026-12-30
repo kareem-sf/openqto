@@ -6,6 +6,7 @@ Supports both bordered vector-grid tables and borderless column-aligned schedule
 
 from __future__ import annotations
 
+import ctypes
 import math
 import re
 from collections import defaultdict, deque
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from pypdf import PdfReader
+from pypdf.generic import DecodedStreamObject, NameObject
 
 from ._geom_compat import Point, Polygon, STRtree, box
 from .arabic_text import normalize_arabic_indic_digits, normalize_pdf_text
@@ -25,14 +27,22 @@ from .intelligence import (
     detect_nts_or_sld_texts,
 )
 from .models import ExtractedSchedule, ViewType
-from .pdf_stream import PT_TO_MM, build_page_to_upright_mm_matrix
+from .pdf_stream import (
+    PT_TO_MM,
+    _estimate_contents_size,
+    _iter_content_streams,
+    _mul_ctm,
+    build_page_to_upright_mm_matrix,
+)
 
 try:
     import pypdfium2 as _pdfium  # type: ignore[import-not-found]
+    import pypdfium2.raw as _pdfium_c  # type: ignore[import-not-found]
 
     HAS_PYPDFIUM2 = True
 except Exception:
     _pdfium = None
+    _pdfium_c = None
     HAS_PYPDFIUM2 = False
 
 
@@ -50,6 +60,9 @@ class PDFTextSpan:
     is_arabic: bool
     encoding_method: str
     source: str = "pdf_vector"
+    angle_deg: float = 0.0
+    baseline_origin_mm: tuple[float, float] | None = None
+    baseline_advance_mm: float = 0.0
 
     @property
     def cx_mm(self) -> float:
@@ -112,6 +125,162 @@ def _transform_bbox_with_matrix(
     )
 
 
+def _is_diagonal_angle(angle_deg: float) -> bool:
+    rem = abs(angle_deg % 90.0)
+    return 6.0 < rem < 84.0
+
+
+def _angle_diff_deg(a: float, b: float) -> float:
+    return abs(((a - b + 180.0) % 360.0) - 180.0)
+
+
+def _stitch_rotated_text_spans(spans: list[PDFTextSpan]) -> list[PDFTextSpan]:
+    """Reassembles rotated (e.g. +-45 deg) PDF text fragments split across Tm/newline breaks along their baseline vector.
+
+    Strictly leaves orthogonal (0/90/180/270 deg) spans untouched to preserve 0.000% parity on standard tables/plans.
+    """
+    if len(spans) < 2:
+        return spans
+
+    ortho: list[tuple[int, PDFTextSpan]] = []
+    diag: list[tuple[int, PDFTextSpan]] = []
+    for idx, sp in enumerate(spans):
+        if _is_diagonal_angle(sp.angle_deg) and sp.text.strip():
+            diag.append((idx, sp))
+        else:
+            ortho.append((idx, sp))
+    if len(diag) < 2:
+        return spans
+
+    def _span_origin_and_adv(sp: PDFTextSpan) -> tuple[float, float, float, float, float]:
+        rad = math.radians(sp.angle_deg)
+        ux, uy = math.cos(rad), math.sin(rad)
+        if sp.baseline_origin_mm is not None:
+            ox, oy = sp.baseline_origin_mm
+        else:
+            ox = sp.x0_mm if ux >= 0 else sp.x1_mm
+            oy = sp.y0_mm if uy >= 0 else sp.y1_mm
+        adv = sp.baseline_advance_mm if sp.baseline_advance_mm > 0.1 else max(
+            sp.height_mm * 0.45,
+            math.hypot(sp.x1_mm - sp.x0_mm, sp.y1_mm - sp.y0_mm) - sp.height_mm * 0.45,
+            len(sp.text.strip()) * sp.height_mm * 0.52,
+        )
+        return ox, oy, ux, uy, adv
+
+    items = []
+    for orig_idx, sp in diag:
+        ox, oy, ux, uy, adv = _span_origin_and_adv(sp)
+        n_proj = -uy * ox + ux * oy
+        s_proj = ux * ox + uy * oy
+        items.append((orig_idx, sp, ox, oy, ux, uy, adv, n_proj, s_proj))
+
+    # Sort deterministically by quantized angle, baseline normal, then along-baseline position
+    items.sort(key=lambda t: (round(t[1].angle_deg / 5.0) % 72, round(t[7] / max(0.5, t[1].height_mm * 0.4)), t[8]))
+
+    chains: list[dict[str, Any]] = []
+    for orig_idx, sp, ox, oy, ux, uy, adv, _n_proj, _s_proj in items:
+        best_ci = -1
+        best_score = 1e9
+        for ci in range(len(chains) - 1, max(-1, len(chains) - 40), -1):
+            ch = chains[ci]
+            if _angle_diff_deg(sp.angle_deg, ch["ang"]) > 6.5:
+                continue
+            ref_h = max(sp.height_mm, ch["h"])
+            if abs(sp.height_mm - ch["h"]) / max(ref_h, 1e-6) > 0.30:
+                continue
+            dx = ox - ch["ox"]
+            dy = oy - ch["oy"]
+            dn = abs(-ch["uy"] * dx + ch["ux"] * dy)
+            if dn > ref_h * 0.55:
+                continue
+            ds = ch["ux"] * dx + ch["uy"] * dy
+            gap = ds - ch["end_s"]
+            # Allow tight continuation (including kerning overlap) up to 0.72*h; never merge unrelated labels across wide gaps
+            if -ref_h * 0.75 <= gap <= ref_h * 0.72:
+                score = abs(gap) + dn * 2.0
+                if score < best_score:
+                    best_score = score
+                    best_ci = ci
+        if best_ci != -1:
+            ch = chains[best_ci]
+            dx = ox - ch["ox"]
+            dy = oy - ch["oy"]
+            ds = ch["ux"] * dx + ch["uy"] * dy
+            gap = ds - ch["end_s"]
+            ref_h = max(sp.height_mm, ch["h"])
+            # Preserve spaces between distinct words while joining hyphen/slash-broken circuit codes cleanly
+            prev_t = ch["text"]
+            cur_t = sp.text.strip()
+            join_tight = (
+                gap <= ref_h * 0.38
+                or prev_t.endswith(("/", "-"))
+                or cur_t.startswith(("/", "-"))
+            )
+            sep = "" if join_tight else " "
+            ch["text"] = f"{prev_t}{sep}{cur_t}"
+            ch["raw_text"] = f"{ch['raw_text']}{sep}{sp.raw_text.strip()}"
+            ch["end_s"] = max(ch["end_s"], ds + adv)
+            ch["x0"] = min(ch["x0"], sp.x0_mm)
+            ch["y0"] = min(ch["y0"], sp.y0_mm)
+            ch["x1"] = max(ch["x1"], sp.x1_mm)
+            ch["y1"] = max(ch["y1"], sp.y1_mm)
+            ch["h"] = max(ch["h"], sp.height_mm)
+        else:
+            chains.append(
+                {
+                    "orig_idx": orig_idx,
+                    "sp": sp,
+                    "text": sp.text.strip(),
+                    "raw_text": sp.raw_text.strip(),
+                    "ox": ox,
+                    "oy": oy,
+                    "ux": ux,
+                    "uy": uy,
+                    "ang": sp.angle_deg,
+                    "h": sp.height_mm,
+                    "end_s": adv,
+                    "x0": sp.x0_mm,
+                    "y0": sp.y0_mm,
+                    "x1": sp.x1_mm,
+                    "y1": sp.y1_mm,
+                }
+            )
+
+    merged_diag: list[tuple[int, PDFTextSpan]] = []
+    for ch in chains:
+        base_sp: PDFTextSpan = ch["sp"]
+        # Collapse spurious kerning space right before a dash/slash inside panel/circuit IDs (e.g. "EDB-G -01" -> "EDB-G-01")
+        clean_raw = re.sub(r"([A-Za-z0-9])\s+([-/:])\s*([A-Za-z0-9])", r"\1\2\3", ch["raw_text"]).strip()
+        clean_raw = _fix_imperial_stacked_fractions(clean_raw)
+        dec = normalize_pdf_text(clean_raw)
+        merged_diag.append(
+            (
+                ch["orig_idx"],
+                PDFTextSpan(
+                    text=dec.text,
+                    raw_text=clean_raw,
+                    x0_mm=round(ch["x0"], 3),
+                    y0_mm=round(ch["y0"], 3),
+                    x1_mm=round(ch["x1"], 3),
+                    y1_mm=round(ch["y1"], 3),
+                    height_mm=round(ch["h"], 3),
+                    page_index=base_sp.page_index,
+                    is_readable=dec.is_readable,
+                    is_arabic=dec.is_arabic,
+                    encoding_method=dec.encoding_method,
+                    source=base_sp.source,
+                    angle_deg=round(ch["ang"], 2),
+                    baseline_origin_mm=(round(ch["ox"], 3), round(ch["oy"], 3)),
+                    baseline_advance_mm=round(ch["end_s"], 3),
+                ),
+            )
+        )
+
+    combined = ortho + merged_diag
+    combined.sort(key=lambda t: t[0])
+    return [t[1] for t in combined]
+
+
 def _extract_spans_pypdfium2(
     pdf_path: Path,
     page_index_1based: int,
@@ -119,11 +288,18 @@ def _extract_spans_pypdfium2(
     user_unit: float,
     rotate_deg: int,
 ) -> list[PDFTextSpan]:
-    """Extracts line-grouped text spans with exact upright paper-mm bboxes via pypdfium2 (handles LTR, RTL & fractions)."""
+    """Extracts line-grouped text spans with exact upright paper-mm bboxes via pypdfium2 (handles LTR, RTL, rotated Tm & fractions)."""
     if not HAS_PYPDFIUM2 or _pdfium is None:
         return []
     mat, _, _ = build_page_to_upright_mm_matrix(crop_box_pt, user_unit=user_unit, rotate_deg=rotate_deg)
     spans: list[PDFTextSpan] = []
+    has_fpdf_mat = (
+        _pdfium_c is not None
+        and hasattr(_pdfium_c, "FPDFText_GetMatrix")
+        and hasattr(_pdfium_c, "FS_MATRIX")
+    )
+    has_fpdf_ang = _pdfium_c is not None and hasattr(_pdfium_c, "FPDFText_GetCharAngle")
+    fs_mat = _pdfium_c.FS_MATRIX() if has_fpdf_mat else None
     doc = _pdfium.PdfDocument(str(pdf_path))
     try:
         page = doc[page_index_1based - 1]
@@ -133,11 +309,12 @@ def _extract_spans_pypdfium2(
             return []
 
         raw_full = tp.get_text_range(0, n_chars)
-        chars: list[tuple[str, float, float, float, float]] = []
+        # Tuple: (ch, ux0, uy0, ux1, uy1, angle_deg, ox_mm, oy_mm, font_h_mm)
+        chars: list[tuple[str, float, float, float, float, float, float, float, float]] = []
         for idx in range(min(n_chars, len(raw_full))):
             ch = raw_full[idx]
             if ch in ("\r", "\n", "\x00"):
-                chars.append(("\n", 0.0, 0.0, 0.0, 0.0))
+                chars.append(("\n", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
                 continue
             try:
                 l_pt, b_pt, r_pt, t_pt = tp.get_charbox(idx, loose=True)
@@ -147,52 +324,117 @@ def _extract_spans_pypdfium2(
                 continue
             # PDFium get_charbox returns raw unrotated user-space coords (before UserUnit, CropBox, or Rotate)
             ux0, uy0, ux1, uy1 = _transform_bbox_with_matrix(l_pt, b_pt, r_pt, t_pt, mat)
-            chars.append((ch, ux0, uy0, ux1, uy1))
+            ang_deg = 0.0
+            ox_mm = ux0
+            oy_mm = uy0
+            fh_mm = max(0.8, uy1 - uy0)
+            if has_fpdf_mat and fs_mat is not None and not ch.isspace():
+                try:
+                    if _pdfium_c.FPDFText_GetMatrix(tp.raw, idx, ctypes.byref(fs_mat)):
+                        vx = mat[0] * float(fs_mat.a) + mat[2] * float(fs_mat.b)
+                        vy = mat[1] * float(fs_mat.a) + mat[3] * float(fs_mat.b)
+                        hx = mat[0] * float(fs_mat.c) + mat[2] * float(fs_mat.d)
+                        hy = mat[1] * float(fs_mat.c) + mat[3] * float(fs_mat.d)
+                        if abs(vx) > 1e-6 or abs(vy) > 1e-6:
+                            ang_deg = math.degrees(math.atan2(vy, vx)) % 360.0
+                        ox_mm = mat[0] * float(fs_mat.e) + mat[2] * float(fs_mat.f) + mat[4]
+                        oy_mm = mat[1] * float(fs_mat.e) + mat[3] * float(fs_mat.f) + mat[5]
+                        hl = math.hypot(hx, hy)
+                        vl = math.hypot(vx, vy)
+                        # FPDFText_GetMatrix returns Tm without Tf font size when Tf != 1; query font size directly!
+                        f_pt = 0.0
+                        if hasattr(_pdfium_c, "FPDFText_GetFontSize"):
+                            f_pt = float(_pdfium_c.FPDFText_GetFontSize(tp.raw, idx) or 0.0)
+                        mat_scale = math.hypot(mat[0], mat[1])
+                        font_mm = f_pt * mat_scale if f_pt > 0.1 else 0.0
+                        rad_c = math.radians(ang_deg)
+                        proj_span = max(ux1 - ux0, uy1 - uy0) / max(1.0, abs(math.cos(rad_c)) + abs(math.sin(rad_c)))
+                        fh_mm = max(0.8, hl if hl > 0.2 else vl, font_mm, proj_span)
+                except Exception:
+                    pass
+            elif has_fpdf_ang and not ch.isspace():
+                try:
+                    raw_a = math.degrees(float(_pdfium_c.FPDFText_GetCharAngle(tp.raw, idx)))
+                    ang_deg = (raw_a - float(rotate_deg)) % 360.0
+                except Exception:
+                    pass
+            chars.append((ch, ux0, uy0, ux1, uy1, ang_deg, ox_mm, oy_mm, fh_mm))
 
-        # Group contiguous characters into logical horizontal OR vertical runs (supports LTR, RTL & 90/270-deg rotated text)
-        cur_chars: list[tuple[str, float, float, float, float]] = []
-        run_orient: str = ""  # "", "H", or "V"
+        # Group contiguous characters into logical horizontal, vertical, OR arbitrary rotated-baseline ("D") runs
+        cur_chars: list[tuple[str, float, float, float, float, float, float, float, float]] = []
+        run_orient: str = ""  # "", "H", "V", or "D"
+        run_diag_ang: float = 0.0
 
         def _flush() -> None:
-            nonlocal cur_chars, run_orient
+            nonlocal cur_chars, run_orient, run_diag_ang
             if not cur_chars:
                 run_orient = ""
+                run_diag_ang = 0.0
                 return
             non_ws = [c for c in cur_chars if not c[0].isspace()]
             if not non_ws:
                 cur_chars = []
                 run_orient = ""
+                run_diag_ang = 0.0
                 return
             x0 = min(c[1] for c in non_ws)
             y0 = min(c[2] for c in non_ws)
             x1 = max(c[3] for c in non_ws)
             y1 = max(c[4] for c in non_ws)
             is_vert = run_orient == "V"
-            char_size_mm = max(0.8, (x1 - x0) if is_vert else (y1 - y0))
+            is_diag = run_orient == "D"
+            if is_diag:
+                char_size_mm = max(0.8, sum(c[8] for c in non_ws) / len(non_ws))
+                ang_out = run_diag_ang
+                rad = math.radians(ang_out)
+                dux, duy = math.cos(rad), math.sin(rad)
+            else:
+                char_size_mm = max(0.8, (x1 - x0) if is_vert else (y1 - y0))
+                ang_out = 90.0 if is_vert else 0.0
+                dux, duy = (0.0, 1.0) if is_vert else (1.0, 0.0)
 
             # Build string preserving explicit spaces and inserting space only on true word gaps (>= 0.45 * char_size_mm)
             out_s: list[str] = []
-            prev_c: tuple[str, float, float, float, float] | None = None
-            for ch, cx0, cy0, cx1, cy1 in cur_chars:
+            prev_c: tuple[str, float, float, float, float, float, float, float, float] | None = None
+            for item_c in cur_chars:
+                ch, cx0, cy0, cx1, cy1 = item_c[0], item_c[1], item_c[2], item_c[3], item_c[4]
                 if ch.isspace():
                     if out_s and out_s[-1] != " ":
                         out_s.append(" ")
                     continue
                 if prev_c is not None:
-                    if is_vert:
+                    if is_diag:
+                        pcx, pcy = (prev_c[1] + prev_c[3]) * 0.5, (prev_c[2] + prev_c[4]) * 0.5
+                        ccx, ccy = (cx0 + cx1) * 0.5, (cy0 + cy1) * 0.5
+                        step_d = (ccx - pcx) * dux + (ccy - pcy) * duy
+                        gap = max(0.0, step_d - char_size_mm * 0.72)
+                    elif is_vert:
                         gap = max(0.0, cy0 - prev_c[4], prev_c[2] - cy1)
                     else:
                         gap = max(0.0, cx0 - prev_c[3], prev_c[1] - cx1)
                     if gap > char_size_mm * 0.45 and out_s and out_s[-1] != " ":
                         out_s.append(" ")
                 out_s.append(ch)
-                prev_c = (ch, cx0, cy0, cx1, cy1)
+                prev_c = item_c
 
             raw_s = "".join(out_s).strip()
             raw_s = re.sub(r"\s{2,}", " ", raw_s)
             if raw_s:
                 raw_s = _fix_imperial_stacked_fractions(raw_s)
                 dec = normalize_pdf_text(raw_s)
+                first_c = non_ws[0]
+                last_c = non_ws[-1]
+                orig_pt = (round(first_c[6], 3), round(first_c[7], 3)) if is_diag else None
+                adv_mm = (
+                    max(
+                        char_size_mm * 0.5,
+                        ((last_c[1] + last_c[3]) * 0.5 - (first_c[1] + first_c[3]) * 0.5) * dux
+                        + ((last_c[2] + last_c[4]) * 0.5 - (first_c[2] + first_c[4]) * 0.5) * duy
+                        + char_size_mm * 0.65,
+                    )
+                    if is_diag
+                    else 0.0
+                )
                 spans.append(
                     PDFTextSpan(
                         text=dec.text,
@@ -207,14 +449,18 @@ def _extract_spans_pypdfium2(
                         is_arabic=dec.is_arabic,
                         encoding_method=dec.encoding_method,
                         source="pypdfium2_vector",
+                        angle_deg=round(ang_out, 2),
+                        baseline_origin_mm=orig_pt,
+                        baseline_advance_mm=round(adv_mm, 3),
                     )
                 )
             cur_chars = []
             run_orient = ""
+            run_diag_ang = 0.0
 
-        last_non_ws: tuple[str, float, float, float, float] | None = None
+        last_non_ws: tuple[str, float, float, float, float, float, float, float, float] | None = None
         for item in chars:
-            ch, x0, y0, x1, y1 = item
+            ch, x0, y0, x1, y1, c_ang, _ox, _oy, c_fh = item
             if ch == "\n":
                 _flush()
                 last_non_ws = None
@@ -223,38 +469,215 @@ def _extract_spans_pypdfium2(
                 if cur_chars:
                     cur_chars.append(item)
                 continue
+            c_is_diag = _is_diagonal_angle(c_ang)
             if last_non_ws is not None:
-                _, px0, py0, px1, py1 = last_non_ws
+                _, px0, py0, px1, py1, p_ang, _pox, _poy, p_fh = last_non_ws
                 prev_cx, prev_cy = (px0 + px1) * 0.5, (py0 + py1) * 0.5
                 cur_cx, cur_cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
-                ref_h = max(1.2, py1 - py0, y1 - y0)
-                ref_w = max(1.2, px1 - px0, x1 - x0)
-                same_line_h = abs(cur_cy - prev_cy) <= ref_h * 0.95
-                dist_h = max(0.0, x0 - px1, px0 - x1)
-                same_col_v = abs(cur_cx - prev_cx) <= ref_w * 0.95
-                dist_v = max(0.0, y0 - py1, py0 - y1)
-
-                is_h_step = same_line_h and dist_h <= ref_h * 2.2
-                is_v_step = same_col_v and dist_v <= ref_w * 2.2
-                if run_orient == "H":
-                    if not is_h_step:
-                        _flush()
-                elif run_orient == "V":
-                    if not is_v_step:
-                        _flush()
-                else:
-                    if is_h_step and (not is_v_step or abs(cur_cx - prev_cx) >= abs(cur_cy - prev_cy)):
-                        run_orient = "H"
-                    elif is_v_step:
-                        run_orient = "V"
+                if run_orient == "D" or (run_orient == "" and c_is_diag and _is_diagonal_angle(p_ang)):
+                    ang_ref = run_diag_ang if run_orient == "D" else p_ang
+                    if _angle_diff_deg(c_ang, ang_ref) <= 6.5:
+                        rad = math.radians(ang_ref)
+                        ux, uy = math.cos(rad), math.sin(rad)
+                        dx_c, dy_c = cur_cx - prev_cx, cur_cy - prev_cy
+                        ds = dx_c * ux + dy_c * uy
+                        dn = abs(-uy * dx_c + ux * dy_c)
+                        ref_f = max(1.0, p_fh, c_fh)
+                        if dn <= ref_f * 0.70 and -ref_f * 0.45 <= ds <= ref_f * 2.4:
+                            run_orient = "D"
+                            run_diag_ang = ang_ref
+                        else:
+                            _flush()
+                            if c_is_diag:
+                                run_orient = "D"
+                                run_diag_ang = c_ang
                     else:
                         _flush()
+                        if c_is_diag:
+                            run_orient = "D"
+                            run_diag_ang = c_ang
+                elif c_is_diag:
+                    _flush()
+                    run_orient = "D"
+                    run_diag_ang = c_ang
+                else:
+                    ref_h = max(1.2, py1 - py0, y1 - y0)
+                    ref_w = max(1.2, px1 - px0, x1 - x0)
+                    same_line_h = abs(cur_cy - prev_cy) <= ref_h * 0.95
+                    dist_h = max(0.0, x0 - px1, px0 - x1)
+                    same_col_v = abs(cur_cx - prev_cx) <= ref_w * 0.95
+                    dist_v = max(0.0, y0 - py1, py0 - y1)
+
+                    is_h_step = same_line_h and dist_h <= ref_h * 2.2
+                    is_v_step = same_col_v and dist_v <= ref_w * 2.2
+                    if run_orient == "H":
+                        if not is_h_step:
+                            _flush()
+                    elif run_orient == "V":
+                        if not is_v_step:
+                            _flush()
+                    else:
+                        if is_h_step and (not is_v_step or abs(cur_cx - prev_cx) >= abs(cur_cy - prev_cy)):
+                            run_orient = "H"
+                        elif is_v_step:
+                            run_orient = "V"
+                        else:
+                            _flush()
+            elif c_is_diag:
+                run_orient = "D"
+                run_diag_ang = c_ang
             cur_chars.append(item)
             last_non_ws = item
         _flush()
     finally:
         doc.close()
-    return spans
+    return _stitch_rotated_text_spans(spans)
+
+
+_PDF_LEX_TOKEN_RE = re.compile(
+    rb"%[^\r\n]*"
+    rb"|/(?:[^\s\[\]<>(){}/%]+)"
+    rb"|<(?![<])[0-9A-Fa-f\s]*>"
+    rb"|\("
+    rb"|(?<![A-Za-z0-9_./])(?:BT|ET|cm|q|Q)(?![A-Za-z0-9_.])"
+)
+_PDF_BT_ONLY_LEX_RE = re.compile(
+    rb"%[^\r\n]*"
+    rb"|/(?:[^\s\[\]<>(){}/%]+)"
+    rb"|<(?![<])[0-9A-Fa-f\s]*>"
+    rb"|\("
+    rb"|(?<![A-Za-z0-9_./])(?:BT|ET)(?![A-Za-z0-9_.])"
+)
+_CM_SIX_NUMS_RE = re.compile(
+    rb"(?:^|[\s\[\]<>(){}/%])"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s+"
+    rb"([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*$"
+)
+
+
+def _skip_pdf_literal_string(data: bytes, start: int) -> int:
+    """Advances past a PDF literal string `(...)` starting at `data[start] == b'('[0]`, handling escapes and nesting."""
+    n = len(data)
+    pos = start + 1
+    depth = 1
+    while pos < n and depth > 0:
+        b = data[pos]
+        if b == 92:  # '\\'
+            pos += 2
+            continue
+        if b == 40:  # '('
+            depth += 1
+        elif b == 41:  # ')'
+            depth -= 1
+        pos += 1
+    return pos
+
+
+def _page_contents_has_bt(page: Any) -> bool:
+    """Fast stream check returning True iff any /Contents chunk contains a PDF BT text-object marker."""
+    return any(b"BT" in chunk for chunk in _iter_content_streams(page.get("/Contents")))
+
+
+def _extract_compact_text_stream_bytes(page: Any) -> bytes:
+    """Projects a dense vector PDF page's /Contents down to only its BT..ET blocks plus active CTM state.
+
+    Lexically skips PDF comments (`%`), names (`/Name`), hex strings (`<...>`), and escaped/nested literal
+    strings (`(...)`), and preserves cross-chunk `cm` / `q` / `Q` CTM state across multi-part `/Contents` arrays.
+    """
+    out_parts: list[bytes] = []
+    ident: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    ctm = ident
+    stack: list[tuple[float, float, float, float, float, float]] = []
+    in_bt = False
+    bt_ctm = ident
+    bt_chunks: list[bytes] = []
+    prev_tail = b""
+
+    for chunk in _iter_content_streams(page.get("/Contents")):
+        has_bt = b"BT" in chunk
+        has_cm = b"cm" in chunk
+        if not in_bt:
+            if not has_bt and not has_cm and (b"q" not in chunk and b"Q" not in chunk):
+                prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
+                continue
+            # Safe fast-skip when NO BT and NO cm exist in this chunk and CTM/stack are clean
+            if not has_bt and not has_cm and not stack and ctm == ident and chunk.count(b"q") == chunk.count(b"Q"):
+                prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
+                continue
+
+        # When this chunk has NO cm and CTM/stack are identity, scan lexically ONLY for BT/ET (skips 100k+ path q/Q!)
+        lex_re = (
+            _PDF_BT_ONLY_LEX_RE
+            if (not has_cm and not stack and ctm == ident and chunk.count(b"q") == chunk.count(b"Q"))
+            else _PDF_LEX_TOKEN_RE
+        )
+        pos = 0
+        bt_slice_start = 0 if in_bt else -1
+        while True:
+            m = lex_re.search(chunk, pos)
+            if m is None:
+                break
+            tok = m.group(0)
+            b0 = tok[0]
+            if b0 == 40:  # '(' literal string
+                pos = _skip_pdf_literal_string(chunk, m.start())
+                continue
+            if b0 in (37, 47, 60):  # '%' comment, '/' name, '<' hex string
+                pos = m.end()
+                continue
+            pos = m.end()
+            if in_bt:
+                if tok == b"ET":
+                    bt_chunks.append(chunk[bt_slice_start:pos])
+                    blk = b"\n".join(bt_chunks)
+                    if bt_ctm != ident:
+                        cm_line = (
+                            f"q {bt_ctm[0]:.6g} {bt_ctm[1]:.6g} {bt_ctm[2]:.6g} "
+                            f"{bt_ctm[3]:.6g} {bt_ctm[4]:.6g} {bt_ctm[5]:.6g} cm\n"
+                        ).encode("ascii")
+                        out_parts.append(cm_line + blk + b"\nQ")
+                    else:
+                        out_parts.append(blk)
+                    in_bt = False
+                    bt_chunks = []
+                    bt_slice_start = -1
+            else:
+                if tok == b"BT":
+                    in_bt = True
+                    bt_ctm = ctm
+                    bt_chunks = []
+                    bt_slice_start = m.start()
+                elif tok == b"q":
+                    stack.append(ctm)
+                elif tok == b"Q":
+                    if stack:
+                        ctm = stack.pop()
+                elif tok == b"cm":
+                    s_idx = m.start()
+                    window = chunk[s_idx - 160 : s_idx] if s_idx >= 160 else (prev_tail + b" " + chunk[:s_idx])
+                    m_nums = _CM_SIX_NUMS_RE.search(window)
+                    if m_nums:
+                        try:
+                            cm_m = (
+                                float(m_nums.group(1)),
+                                float(m_nums.group(2)),
+                                float(m_nums.group(3)),
+                                float(m_nums.group(4)),
+                                float(m_nums.group(5)),
+                                float(m_nums.group(6)),
+                            )
+                            ctm = _mul_ctm(cm_m, ctm)
+                        except ValueError:
+                            pass
+        if in_bt and bt_slice_start >= 0:
+            bt_chunks.append(chunk[bt_slice_start:])
+        prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
+
+    return b"\n".join(out_parts)
 
 
 def _extract_spans_pypdf_fallback(
@@ -263,12 +686,14 @@ def _extract_spans_pypdf_fallback(
     crop_box_pt: tuple[float, float, float, float],
     user_unit: float,
     rotate_deg: int,
+    *,
+    compact_stream_bytes: bytes | None = None,
 ) -> list[PDFTextSpan]:
-    """100% pure-Python pypdf positioned text extractor fallback for Tier 0 offline sandboxes.
+    """100% pure-Python pypdf positioned text extractor fallback for Tier 0 offline sandboxes & ultra-dense sheets.
 
     Tracks per-operator (Tj/TJ/'/\") coordinates via ``visitor_operand_before`` so multi-column
-    table rows exported by Excel/CAD on a single baseline are split at real column boundaries
-    instead of collapsing into column 1.
+    table rows exported by Excel/CAD on a single baseline are split at real column boundaries,
+    and projects rotated ``Tm * cm`` baselines accurately into upright paper millimeters.
     """
     page = reader.pages[page_index_1based - 1]
     mat, _, _ = build_page_to_upright_mm_matrix(crop_box_pt, user_unit=user_unit, rotate_deg=rotate_deg)
@@ -308,9 +733,48 @@ def _extract_spans_pypdf_fallback(
         s_clean = (txt_s or "").strip()
         if not s_clean:
             return
-        fs_pt = _effective_fs_pt(cm, tm, font_size)
-        w_pt = max(fs_pt * 0.5, len(s_clean) * fs_pt * 0.52)
-        ux0, uy0, ux1, uy1 = _transform_bbox_with_matrix(tx, ty, tx + w_pt, ty + fs_pt, mat)
+        ta = float(tm[0]) * float(cm[0]) + float(tm[1]) * float(cm[2])
+        tb = float(tm[0]) * float(cm[1]) + float(tm[1]) * float(cm[3])
+        tc = float(tm[2]) * float(cm[0]) + float(tm[3]) * float(cm[2])
+        td = float(tm[2]) * float(cm[1]) + float(tm[3]) * float(cm[3])
+        ox = mat[0] * tx + mat[2] * ty + mat[4]
+        oy = mat[1] * tx + mat[3] * ty + mat[5]
+        vx = mat[0] * ta + mat[2] * tb
+        vy = mat[1] * ta + mat[3] * tb
+        hx = mat[0] * tc + mat[2] * td
+        hy = mat[1] * tc + mat[3] * td
+        vlen = math.hypot(vx, vy)
+        hlen = math.hypot(hx, hy)
+        ang_deg = math.degrees(math.atan2(vy, vx)) % 360.0 if vlen > 1e-6 else 0.0
+        fs_raw = abs(float(font_size or 8.0))
+        if vlen > 1e-6 and (
+            _is_diagonal_angle(ang_deg)
+            or abs(ta) < abs(tb)
+            or (abs(ang_deg - 90.0) <= 6.0)
+            or (abs(ang_deg - 270.0) <= 6.0)
+            or rotate_deg != 0
+        ):
+            h_mm = max(0.8, (hlen if hlen > 1e-6 else vlen) * fs_raw)
+            adv_mm = max(h_mm * 0.48, len(s_clean) * h_mm * 0.56)
+            ux = vx / vlen
+            uy = vy / vlen
+            nx, ny = (hx / hlen, hy / hlen) if hlen > 1e-6 else (-uy, ux)
+            corners = [
+                (ox, oy),
+                (ox + ux * adv_mm, oy + uy * adv_mm),
+                (ox + ux * adv_mm + nx * h_mm, oy + uy * adv_mm + ny * h_mm),
+                (ox + nx * h_mm, oy + ny * h_mm),
+            ]
+            ux0 = min(p[0] for p in corners)
+            uy0 = min(p[1] for p in corners)
+            ux1 = max(p[0] for p in corners)
+            uy1 = max(p[1] for p in corners)
+        else:
+            fs_pt = _effective_fs_pt(cm, tm, font_size)
+            w_pt = max(fs_pt * 0.5, len(s_clean) * fs_pt * 0.52)
+            ux0, uy0, ux1, uy1 = _transform_bbox_with_matrix(tx, ty, tx + w_pt, ty + fs_pt, mat)
+            h_mm = max(0.8, fs_pt * user_unit * PT_TO_MM)
+            adv_mm = max(0.5, ux1 - ux0)
         s_fixed = _fix_imperial_stacked_fractions(s_clean)
         dec = normalize_pdf_text(s_fixed)
         spans.append(
@@ -321,12 +785,15 @@ def _extract_spans_pypdf_fallback(
                 y0_mm=round(uy0, 3),
                 x1_mm=round(ux1, 3),
                 y1_mm=round(uy1, 3),
-                height_mm=round(max(0.8, fs_pt * user_unit * PT_TO_MM), 3),
+                height_mm=round(h_mm, 3),
                 page_index=page_index_1based,
                 is_readable=dec.is_readable,
                 is_arabic=dec.is_arabic,
                 encoding_method=dec.encoding_method,
                 source="pypdf_pure",
+                angle_deg=round(ang_deg, 2),
+                baseline_origin_mm=(round(ox, 3), round(oy, 3)),
+                baseline_advance_mm=round(adv_mm, 3),
             )
         )
 
@@ -337,22 +804,35 @@ def _extract_spans_pypdf_fallback(
         tx = float(tm[4]) * float(cm[0]) + float(tm[5]) * float(cm[2]) + float(cm[4])
         ty = float(tm[4]) * float(cm[1]) + float(tm[5]) * float(cm[3]) + float(cm[5])
         fs_pt = _effective_fs_pt(cm, tm, font_size)
-        y_tol = max(1.5, fs_pt * 0.6)
+        base_tol = max(1.5, fs_pt * 0.6)
 
         eff_a = float(tm[0]) * float(cm[0]) + float(tm[1]) * float(cm[2])
         eff_b = float(tm[0]) * float(cm[1]) + float(tm[1]) * float(cm[3])
-        is_horiz = abs(eff_a) >= abs(eff_b)
+        eff_len = math.hypot(eff_a, eff_b)
+        if eff_len > 1e-6:
+            b_ux, b_uy = eff_a / eff_len, eff_b / eff_len
+        else:
+            b_ux, b_uy = 1.0, 0.0
+        # Normal distance to this text run's baseline (works identically for 0, 90, 180, 270, and +-45 deg!)
+        b_nx, b_ny = -b_uy, b_ux
+        ref_n = tx * b_nx + ty * b_ny
+
+        def _op_normal_dist(o_x: float, o_y: float) -> float:
+            return abs((o_x * b_nx + o_y * b_ny) - ref_n)
+
+        def _op_along(o_x: float, o_y: float) -> float:
+            return o_x * b_ux + o_y * b_uy
 
         dec_non_ws = sum(1 for ch in raw_s if not ch.isspace())
         matched_ops: list[tuple[float, float, list[float], list[float], int]] = []
-        if is_horiz and op_queue:
-            while op_queue and abs(op_queue[0][1] - ty) > y_tol and abs(op_queue[0][0] - tx) > y_tol:
+        if op_queue:
+            while op_queue and _op_normal_dist(op_queue[0][0], op_queue[0][1]) > base_tol and math.hypot(op_queue[0][0] - tx, op_queue[0][1] - ty) > base_tol:
                 if len(op_queue) == 1:
                     break
                 op_queue.popleft()
             acc_len = 0
-            while op_queue and abs(op_queue[0][1] - ty) <= y_tol:
-                if matched_ops and acc_len >= dec_non_ws and abs(op_queue[0][0] - tx) > 0.5:
+            while op_queue and _op_normal_dist(op_queue[0][0], op_queue[0][1]) <= base_tol:
+                if matched_ops and acc_len >= dec_non_ws and math.hypot(op_queue[0][0] - tx, op_queue[0][1] - ty) > 0.5:
                     break
                 op_item = op_queue.popleft()
                 matched_ops.append(op_item)
@@ -361,7 +841,11 @@ def _extract_spans_pypdf_fallback(
             acc_len = 0
 
         if len(matched_ops) <= 1:
-            _emit_span(raw_s, tx, ty, cm, tm, font_size)
+            if "\n" in raw_s:
+                for sub_ln in (ln.strip() for ln in raw_s.splitlines() if ln.strip()):
+                    _emit_span(sub_ln, tx, ty, cm, tm, font_size)
+            else:
+                _emit_span(raw_s, tx, ty, cm, tm, font_size)
             return
 
         if acc_len == dec_non_ws:
@@ -394,29 +878,53 @@ def _extract_spans_pypdf_fallback(
             return
 
         cur_x, cur_y, cur_cm, cur_tm, cur_txt = op_chunks[0]
-        cur_end_x = cur_x + max(fs_pt * 0.5, len(cur_txt) * fs_pt * 0.52)
+        cur_end_s = _op_along(cur_x, cur_y) + max(fs_pt * 0.5, len(cur_txt) * fs_pt * 0.52)
         for o_tx, o_ty, o_cm, o_tm, o_txt in op_chunks[1:]:
-            gap = o_tx - cur_end_x
+            o_s = _op_along(o_tx, o_ty)
+            gap = o_s - cur_end_s
             if -fs_pt * 0.5 <= gap <= fs_pt * 1.8:
                 sep = " " if gap > fs_pt * 0.2 else ""
                 cur_txt = f"{cur_txt}{sep}{o_txt}"
-                cur_end_x = max(cur_end_x, o_tx + max(fs_pt * 0.5, len(o_txt) * fs_pt * 0.52))
+                cur_end_s = max(cur_end_s, o_s + max(fs_pt * 0.5, len(o_txt) * fs_pt * 0.52))
             else:
                 _emit_span(cur_txt, cur_x, cur_y, cur_cm, cur_tm, font_size)
                 cur_x, cur_y, cur_cm, cur_tm, cur_txt = o_tx, o_ty, o_cm, o_tm, o_txt
-                cur_end_x = cur_x + max(fs_pt * 0.5, len(o_txt) * fs_pt * 0.52)
+                cur_end_s = o_s + max(fs_pt * 0.5, len(o_txt) * fs_pt * 0.52)
         _emit_span(cur_txt, cur_x, cur_y, cur_cm, cur_tm, font_size)
 
-    try:
-        page.extract_text(visitor_operand_before=_visitor_before, visitor_text=_visitor)
-    except Exception:
-        pass
-    return spans
+    def _run_extract_on_compact(pre_bytes: bytes | None = None) -> None:
+        compact_bytes = pre_bytes if pre_bytes is not None else _extract_compact_text_stream_bytes(page)
+        if not compact_bytes:
+            return
+        orig_contents = page.get(NameObject("/Contents"))
+        tmp_stream = DecodedStreamObject()
+        tmp_stream.set_data(compact_bytes)
+        page[NameObject("/Contents")] = tmp_stream
+        try:
+            op_queue.clear()
+            page.extract_text(visitor_operand_before=_visitor_before, visitor_text=_visitor)
+        except Exception:
+            pass
+        finally:
+            if orig_contents is not None:
+                page[NameObject("/Contents")] = orig_contents
+            else:
+                page.pop(NameObject("/Contents"), None)
+
+    if compact_stream_bytes is not None:
+        _run_extract_on_compact(compact_stream_bytes)
+    else:
+        try:
+            page.extract_text(visitor_operand_before=_visitor_before, visitor_text=_visitor)
+        except Exception:
+            spans.clear()
+            _run_extract_on_compact()
+    return _stitch_rotated_text_spans(spans)
 
 
 def extract_pdf_page_texts(
     pdf_path: Path,
-    reader: PdfReader,
+    reader: PdfReader | None,
     page_index_1based: int,
     crop_box_pt: tuple[float, float, float, float],
     user_unit: float,
@@ -425,15 +933,60 @@ def extract_pdf_page_texts(
     x_offset_mm: float = 0.0,
     raw_text_op_count: int | None = None,
 ) -> tuple[list[PDFTextSpan], list[DecodedTextEntity], dict[str, int]]:
-    """Extracts positioned PDF text spans (pypdfium2 primary, pypdf pure-Python fallback) + DecodedTextEntities."""
+    """Extracts positioned PDF text spans (pypdfium2 primary, compact BT..ET streaming for dense sheets, pypdf fallback)."""
     # Outlined-text / pure-vector CAD pages with 0 PDF text operators (Tj/TJ/'/") have no embedded PDF text;
     # skipping the pypdf ContentStream AST fallback avoids 3-5s + >500 MB RSS overhead on 1.5M-op CAD sheets.
     if raw_text_op_count == 0:
         return [], [], {}
 
-    spans = _extract_spans_pypdfium2(pdf_path, page_index_1based, crop_box_pt, user_unit, rotate_deg)
-    if not spans:
-        spans = _extract_spans_pypdf_fallback(reader, page_index_1based, crop_box_pt, user_unit, rotate_deg)
+    # On ultra-dense vector sheets (>= 1.5 MB compressed /Contents) with 0 Form XObjects, pypdfium2's
+    # FPDFText_LoadPage parses millions of C++ path objects (+180 MB RSS) just to read ~80 KB of BT..ET text.
+    # Projecting only BT..ET + CTM into pypdf extracts every span (including rotated +-45 deg Tm tags) in ~0.15s
+    # and <15 MB overhead; fall back to pypdfium2 if no readable spans are found (e.g. text inside Form XObjects).
+    spans: list[PDFTextSpan] = []
+    used_compact_fastpath = False
+    has_form_xobj = True
+    pg_obj_cached: Any = None
+    if reader is not None:
+        try:
+            pg_obj = reader.pages[page_index_1based - 1]
+            pg_obj_cached = pg_obj
+            c_raw = pg_obj.get("/Contents")
+            c_obj = c_raw.get_object() if hasattr(c_raw, "get_object") else c_raw
+            n_parts = len(c_obj) if isinstance(c_obj, list) else (1 if c_obj is not None else 0)
+            est_sz = _estimate_contents_size(c_raw)
+            res_obj = pg_obj.get("/Resources")
+            res_d = res_obj.get_object() if hasattr(res_obj, "get_object") else (res_obj or {})
+            xobjs = res_d.get("/XObject") if isinstance(res_d, dict) else None
+            xobj_d = xobjs.get_object() if hasattr(xobjs, "get_object") else (xobjs or {})
+            has_form_xobj = any(
+                str(v.get_object().get("/Subtype", "")) == "/Form"
+                for v in (xobj_d.values() if isinstance(xobj_d, dict) else ())
+                if hasattr(v, "get_object")
+            )
+            if (est_sz >= 6_000_000 or (n_parts >= 7 and est_sz >= 2_500_000)) and not has_form_xobj:
+                compact_probe = _extract_compact_text_stream_bytes(pg_obj)
+                if not compact_probe:
+                    return [], [], {}
+                spans = _extract_spans_pypdf_fallback(
+                    reader,
+                    page_index_1based,
+                    crop_box_pt,
+                    user_unit,
+                    rotate_deg,
+                    compact_stream_bytes=compact_probe,
+                )
+                if spans and any(sp.is_readable for sp in spans):
+                    used_compact_fastpath = True
+                else:
+                    spans = []
+        except Exception:
+            spans = []
+
+    if not used_compact_fastpath:
+        spans = _extract_spans_pypdfium2(pdf_path, page_index_1based, crop_box_pt, user_unit, rotate_deg)
+        if not spans and reader is not None and (has_form_xobj or pg_obj_cached is None or _page_contents_has_bt(pg_obj_cached)):
+            spans = _extract_spans_pypdf_fallback(reader, page_index_1based, crop_box_pt, user_unit, rotate_deg)
 
     decoded_entities: list[DecodedTextEntity] = []
     enc_stats: dict[str, int] = defaultdict(int)

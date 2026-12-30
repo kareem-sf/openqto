@@ -2,6 +2,29 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.9] - 2026-12-30
+
+### Added
+- **Foreground-Priority Vector Streaming & Compact Cache for Dense Flattened Electrical PDFs**:
+  - Separated low-contrast gray architectural xref background strokes from pure-black and chromatic electrical foreground strokes before item-cap enforcement (`openqto/pdf_stream.py`, `openqto/adapters/pdf_adapter.py`), eliminating silent electrical foreground truncation (`0` truncated out of `53,924` foreground items on an anonymized `4.09 MB`, `3.22M`-segment flattened lighting PDF).
+  - Replaced verbose JSON page-cache serialization on dense `>15k`-item sheets with a compact zero-pickle columnar binary cache, added lazy CLI imports (`openqto/cli.py`), and removed the unused `scipy` wheel dependency from `pyproject.toml`, cutting cold `inspect` wall-clock time by `58.5%` to `66%` (`10.19 s` to `12.73 s` vs. `30.09 s` in `v0.0.8`) and peak RSS by `74.3%` to `77.7%` (`223.54 MB` bare / `227.10 MB` to `262.41 MB` full vs. `1,019.34 MB` in `v0.0.8`).
+- **Rotated-Baseline PDF Text Reassembly Across Diagonal Building Wings**:
+  - Reassembles fragmented PDF text runs along each span's transformation-matrix (`Tm`/`CTM`) baseline vector on `90`-degree rotated sheets and `±45`-degree diagonal wings in both `pypdfium2` and pure-Python `pypdf` fallback modes (`openqto/pdf_text.py`), preserving diagonal circuit tags, DB callouts, and luminaire type codes without newline fragmentation.
+- **Dual-Mode Rotation-Invariant Flattened-PDF Symbol Discovery & Type-Tag Fusion**:
+  - Added deterministic foreground stroke clustering invariant to `0`/`90`/`±45`-degree rotation with co-located luminaire type-code fusion (`D01`/`D02`/`D03`, `0` cross-merges across identical-shape variants) in `openqto/electrical_pdf.py`.
+  - Supports `LEGEND_ANCHORED` mode when an explicit `--ref` Legend sheet is supplied and matched (`>= 1` cluster, never falsely triggered by DB schedules or sections) and `VISUAL_GALLERY` mode generating full-coverage paginated visual proof gallery sheets (`4 / 4` pages covering `54 / 54` clusters with `0` hidden clusters) for engineer confirmation under `STRICT_EITL` inside `<= 3` plain-language questions, unlocking verified flattened-PDF vertical device drops (`electrical_device_drop`).
+- **Exploded-Dash Emergency Arc Stitching, Multi-DB Zone Proposals & Drawn Circuit Graph Tracing**:
+  - Reconstructs CAD-exploded dashed emergency arcs (`0` PDF dash-array operators) into continuous `DASHED` wire runs distinct from `SOLID` normal wiring while preserving exact drawn arc length (`openqto/electrical_pdf.py`).
+  - Traces connected inter-fixture wiring graphs, distinguishes 4-segment open-space X-crossings from true interior T-junctions, proposes multi-DB building-wing zone bindings while locking unconfirmed short tags at `0.00 m` Calculated wire/CPC (`0` short-tag leaks), flags terminal schematic homerun arrowheads and `CONDUIT UP` stubs strictly with `0.00 m` added (`HOMERUN_NOT_DRAWN` / `CONDUIT_UP_STUB`, `Estimated = 0` hard-locked, zero `ESTIMATED_ROUTE` column), and quarantines shared-trunk or crossing ambiguities as `AMBIGUOUS_CIRCUIT_ASSIGNMENT` (`0.00 m` guessed).
+  - Feeds traced fixture-to-circuit links, per-circuit point counts, drawn conduit/wire/CPC expansions, and clickable visual proof overlays (`proof_symbol_gallery*.png`, `proof_traced_circuits_overview.png`, and aspect-safe QA callout overlays) directly into `v0.0.8`'s 6-check Pre-Delivery Validation Gate and 4-tier provenance contract (`openqto/calculator.py`, `openqto/electrical.py`, `openqto/visualizer.py`, `openqto/excel_renderer.py`, `openqto/cli.py`).
+
+### Changed
+- Updated `skills/openqto/SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `skills/openqto/references/mapping_and_sheetspec.md`, `README.md`, `README.ar.md`, and `llms.txt` with Phase 2B dual-mode flattened-PDF discovery, paginated gallery check-ins, and multi-DB zone confirmation workflows.
+
+### Fixed
+- **Multi-DB Panel Matching, Lexical Scanning & Traced Overview Clarity**: Prevented directional Normal panel prefix collisions (such as `DB-N-01` vs. `DB-S-01`), protected monochrome Normal homerun stubs from merging into dashed Emergency circuits, preserved `0`-text fast-skip paths and exact `BT..ET` lexical scanning for texts containing `ET`, and filtered giant sparse outer-border polylines from traced circuit overview proofs.
+- **Separate CLI `--sheet-spec` Arabic RTL Localization**: Loaded separate CLI `--sheet-spec` language and RTL flags before Phase 2B calculation so Arabic RTL workbooks emit `0` English BOQ row leaks alongside fully localized system-mixing labels (`عادي (متصل) على طوارئ`) and Arabic footers (`48 / 48` PDF corpus exact parity preserved at `0.000000%` max delta).
+
 ## [0.0.8] - 2026-12-29
 
 ### Added

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openqto"
-version = "0.0.8"
+version = "0.0.9"
 description = "Prompt-first, deterministic Quantity Take-Off (QTO) for AutoCAD (DWG/DXF), PDF drawings, & BIM (IFC) inside ChatGPT, Claude, Gemini, or any AI"
 readme = "README.md"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -35,7 +35,6 @@ dependencies = [
     "matplotlib>=3.8.0",
     "Pillow>=10.0.0",
     "numpy>=1.24.0",
-    "scipy>=1.11.0",
 ]
 
 [project.optional-dependencies]
