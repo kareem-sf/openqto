@@ -162,17 +162,18 @@ def test_deterministic_qto_accuracy_and_basic_monochrome_excel(calibrated_inspec
     assert wb["_OpenQTO_Audit"].sheet_state == "veryHidden"
     ws = wb.active
 
-    # Tufte/Few Minimal Horizontal Aesthetic Verification:
-    # Default gridlines OFF, ONLY table header has #F3F4F6 fill, zero vertical/double borders, calm charcoal/slate/blue ink, zero em-dashes or pipes
+    # Approved #02 Warm Charcoal & Precision Cobalt Executive Aesthetic Verification:
+    # Default gridlines OFF, Warm Charcoal #11100E banner + #F3EFEA header + #FAF8F5 zebra fills, zero vertical/double borders, Approved #02 ink/stone/cobalt/banner fonts, zero em-dashes or pipes
     assert ws.views.sheetView[0].showGridLines is False
-    allowed_fonts = ("111827", "6B7280", "1D4ED8")
+    allowed_fills = ("11100E", "F3EFEA", "FAF8F5")
+    allowed_fonts = ("11100E", "F3EFEA", "57534E", "1D4ED8")
     for r_idx in range(1, ws.max_row + 1):
         for c_idx in range(1, ws.max_column + 1):
             cell = ws.cell(row=r_idx, column=c_idx)
             f_type = cell.fill.fill_type
             if f_type is not None:
                 assert f_type == "solid"
-                assert cell.fill.start_color.rgb.endswith("F3F4F6")
+                assert any(cell.fill.start_color.rgb.endswith(hx) for hx in allowed_fills)
             if cell.value is not None and cell.font and cell.font.color and cell.font.color.rgb:
                 assert any(cell.font.color.rgb.endswith(hx) for hx in allowed_fonts)
             if cell.border:
@@ -184,10 +185,10 @@ def test_deterministic_qto_accuracy_and_basic_monochrome_excel(calibrated_inspec
                 assert "\u2014" not in cell.value
                 assert "|" not in cell.value
 
-    # Verify OOXML theme hyperlinks are patched to calm #111827 charcoal
+    # Verify OOXML theme hyperlinks are patched to Approved #02 Precision Cobalt #1D4ED8
     with zipfile.ZipFile(str(xlsx_path), "r") as zf:
         theme_xml = zf.read("xl/theme/theme1.xml").decode("utf-8")
-        assert '<a:hlink><a:srgbClr val="111827"/></a:hlink>' in theme_xml
+        assert '<a:hlink><a:srgbClr val="1D4ED8"/></a:hlink>' in theme_xml
 
 
 def test_visual_layer_disambiguation(tmp_path: Path) -> None:
@@ -1117,10 +1118,11 @@ def test_multi_plan_spatial_detection_adaptive_workbook_and_clean_delivery(
     assert calc_out["excel"]["sheets"] == ["ملخص_الحصر", "01_الأساسات", "02_الدور_الأرضي", "03_الدور_المتكرر"]
     assert calc_out["excel"]["formula_fallbacks"] == 0
 
-    # Clean delivery folder check: root contains ONLY QTO_Takeoff.xlsx, QTO_Package.zip, proofs/, and hidden .openqto_work/
+    # Clean delivery folder check: root contains ONLY QTO_Takeoff.xlsx, QTO_Report.html, QTO_Package.zip, proofs/, and hidden .openqto_work/
     visible_entries = sorted(p.name for p in out_dir.iterdir() if not p.name.startswith("."))
-    assert visible_entries == ["QTO_Package.zip", "QTO_Takeoff.xlsx", "proofs"]
+    assert visible_entries == ["QTO_Package.zip", "QTO_Report.html", "QTO_Takeoff.xlsx", "proofs"]
     assert (out_dir / ".openqto_work" / "qto_result.json").exists()
+    assert calc_out["html_report"]["html_path"] == str((out_dir / "QTO_Report.html").resolve())
 
     # Ordered per-plan proofs subfolders must exist and match bottom-up tab order
     proof_subdirs = sorted(p.name for p in (out_dir / "proofs").iterdir() if p.is_dir())
@@ -1155,8 +1157,9 @@ def test_multi_plan_spatial_detection_adaptive_workbook_and_clean_delivery(
     ws_gf = wb["02_الدور_الأرضي"]
     assert ws_gf.cell(4, 2).value == "إنشائي"
 
-    # Every visible tab must obey Tufte/Few Minimal Horizontal design: soft fills, no vertical/double borders, zero em-dashes or pipes
-    allowed_fonts = ("111827", "6B7280", "1D4ED8")
+    # Every visible tab must obey Approved #02 Executive Boardroom design: no vertical/double borders, zero em-dashes or pipes
+    allowed_fills = ("11100E", "F3EFEA", "FAF8F5")
+    allowed_fonts = ("11100E", "F3EFEA", "57534E", "1D4ED8")
     for sname in visible_tabs:
         ws = wb[sname]
         assert ws.views.sheetView[0].showGridLines is False
@@ -1165,7 +1168,7 @@ def test_multi_plan_spatial_detection_adaptive_workbook_and_clean_delivery(
                 cell = ws.cell(row=r_idx, column=c_idx)
                 if cell.fill.fill_type is not None:
                     assert cell.fill.fill_type == "solid"
-                    assert cell.fill.start_color.rgb.endswith("F3F4F6")
+                    assert any(cell.fill.start_color.rgb.endswith(hx) for hx in allowed_fills)
                 if cell.value is not None and cell.font and cell.font.color and cell.font.color.rgb:
                     assert any(cell.font.color.rgb.endswith(hx) for hx in allowed_fonts)
                 if cell.border:
@@ -1177,10 +1180,11 @@ def test_multi_plan_spatial_detection_adaptive_workbook_and_clean_delivery(
                     assert "\u2014" not in cell.value
                     assert "|" not in cell.value
 
-    # Verify QTO_Package.zip bundles QTO_Takeoff.xlsx + ordered proofs subfolders + provenance archive comment cleanly
+    # Verify QTO_Package.zip bundles QTO_Takeoff.xlsx + QTO_Report.html + ordered proofs subfolders + provenance archive comment cleanly
     with zipfile.ZipFile(str(out_dir / "QTO_Package.zip"), "r") as zf:
         znames = set(zf.namelist())
         assert "QTO_Takeoff.xlsx" in znames
+        assert "QTO_Report.html" in znames
         assert any(n.startswith("proofs/01_Foundations/") and n.endswith(".png") for n in znames)
         assert any(n.startswith("proofs/02_Ground_Floor/") and n.endswith(".png") for n in znames)
         assert any(n.startswith("proofs/03_Typical_Floor/") and n.endswith(".png") for n in znames)

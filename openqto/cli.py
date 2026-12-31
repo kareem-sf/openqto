@@ -204,6 +204,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 def _cmd_calculate(args: argparse.Namespace) -> int:
     from .calculator import run_calculation
     from .excel_renderer import package_qto_deliverable_zip, render_single_sheet_qto_excel
+    from .html_renderer import render_qto_html_report
 
     insp = json.loads(Path(args.inspection).read_text(encoding="utf-8"))
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
@@ -255,6 +256,14 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         proofs_dir=proofs_dir,
         license_info=active_license,
     )
+    html_out = Path(args.html_out).resolve() if getattr(args, "html_out", None) else (out_dir / "QTO_Report.html")
+    html_info = render_qto_html_report(
+        result=qto_res,
+        out_html_path=html_out,
+        sheet_spec=sheet_spec,
+        proofs_dir=proofs_dir,
+        license_info=active_license,
+    )
     active_proof_files: list[str] = []
     for grp in qto_res.groups:
         active_proof_files.extend(grp.proof_images)
@@ -276,6 +285,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         xlsx_path=excel_out,
         proofs_dir=proofs_dir,
         zip_out_path=out_dir / "QTO_Package.zip",
+        html_path=html_out,
         license_info=active_license,
         calculation_id=qto_res.calculation_id,
         source_files=qto_res.source_files,
@@ -298,6 +308,7 @@ def _cmd_calculate(args: argparse.Namespace) -> int:
         "license": active_license.to_public_dict(),
         "qto_result_json": str(qto_json_path),
         "excel": excel_info,
+        "html_report": html_info,
         "package_zip": str(pkg_zip),
     }
     if isinstance(pdv_meta, dict) and pdv_meta.get("active"):
@@ -403,7 +414,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument("--ref", action="append", nargs="+", default=[], help="Optional live reference file(s) to verify SHA-256")
     p_val.set_defaults(func=_cmd_validate)
 
-    p_calc = sub.add_parser("calculate", help="Run locked deterministic QTO calculation and generate adaptive Excel workbook + QTO_Package.zip")
+    p_calc = sub.add_parser("calculate", help="Run locked deterministic QTO calculation and generate adaptive Excel workbook, standalone HTML report, and QTO_Package.zip")
     p_calc.add_argument("files", nargs="+", help="Path(s) to .dwg, .dxf, .ifc, or .pdf file(s)")
     p_calc.add_argument("--inspection", required=True, help="Path to inspection.json")
     p_calc.add_argument("--mapping", required=True, help="Path to approved mapping.json")
@@ -411,6 +422,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_calc.add_argument("--out-dir", help="Output delivery folder (default: QTO_<DrawingName>/)")
     p_calc.add_argument("--sheet-spec", help="Optional AI-authored DynamicSheetSpec JSON for custom Excel columns/header")
     p_calc.add_argument("--excel-out", help="Optional custom output path for the .xlsx workbook")
+    p_calc.add_argument("--html-out", help="Optional custom output path for the standalone interactive HTML report")
     p_calc.add_argument("--cache-dir", help="Optional directory for DWG->DXF conversion cache")
     p_calc.add_argument("--license", help="Optional path to an offline openqto-license.json file")
     p_calc.add_argument("--license-key", help="Optional offline OPENQTO-LIC-... commercial license token")

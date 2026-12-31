@@ -658,7 +658,8 @@ def test_calibrated_electrical_lighting_pdf_packet_normal_emergency_cbs_sumifs_a
     wb_f = openpyxl.load_workbook(str(xlsx_path), data_only=False)
     ws_f = wb_f.active
     assert ws_f.views.sheetView[0].showGridLines is False
-    allowed_fonts = ("111827", "6B7280", "1D4ED8")
+    allowed_fills = ("11100E", "F3EFEA", "FAF8F5")
+    allowed_fonts = ("11100E", "F3EFEA", "57534E", "1D4ED8")
     all_str_cells: list[str] = []
     proof_rels: list[str] = []
     sw_param_row: int | None = None
@@ -674,7 +675,7 @@ def test_calibrated_electrical_lighting_pdf_packet_normal_emergency_cbs_sumifs_a
             cell = ws_f.cell(r_i, c_i)
             if cell.fill.fill_type is not None:
                 assert cell.fill.fill_type == "solid"
-                assert cell.fill.start_color.rgb.endswith("F3F4F6")
+                assert any(cell.fill.start_color.rgb.endswith(hx) for hx in allowed_fills)
             if cell.value is not None and cell.font and cell.font.color and cell.font.color.rgb:
                 assert any(cell.font.color.rgb.endswith(hx) for hx in allowed_fonts)
             if cell.border:

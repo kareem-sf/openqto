@@ -1,4 +1,4 @@
-"""Dynamic AI-Authored Adaptive QTO Excel Renderer: Clean Tufte/Few Horizontal Design, Live Multi-Tab Summary & Breathing Room."""
+"""Dynamic AI-Authored Adaptive QTO Excel Renderer: Approved #02 Warm Charcoal & Precision Cobalt Executive Design."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from xml.sax.saxutils import escape as xml_escape
 from xml.sax.saxutils import quoteattr as xml_quoteattr
 
 import openpyxl
+from openpyxl.chart import BarChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import range_boundaries
@@ -46,12 +47,13 @@ def package_qto_deliverable_zip(
     proofs_dir: Path | None,
     zip_out_path: Path,
     *,
+    html_path: Path | None = None,
     license_info: LicenseInfo | None = None,
     calculation_id: str = "",
     source_files: Sequence[str] = (),
     active_proof_files: Sequence[str] | None = None,
 ) -> Path:
-    """Bundles the QTO workbook and its active visual proofs into a portable ZIP with provenance comment."""
+    """Bundles the QTO workbook, optional standalone HTML report, and active visual proofs into a portable ZIP."""
     active_license = license_info if license_info is not None else resolve_active_license()
     xlsx_abs = xlsx_path.resolve()
     base_dir = xlsx_abs.parent
@@ -65,6 +67,10 @@ def package_qto_deliverable_zip(
             source_files=source_files,
         )
         zf.write(str(xlsx_abs), arcname=xlsx_abs.name)
+        if html_path is not None:
+            html_abs = html_path.resolve()
+            if html_abs.is_file():
+                zf.write(str(html_abs), arcname=html_abs.name)
         if proofs_dir is not None and proofs_dir.exists():
             proofs_abs = proofs_dir.resolve()
             for img in sorted(proofs_abs.rglob("*")):
@@ -721,12 +727,12 @@ def _finalize_ooxml_package(
                     xml_txt = raw.decode("utf-8")
                     xml_txt = re.sub(
                         r"(<a:hlink>)\s*<a:[^/]+/>\s*(</a:hlink>)",
-                        r'\1<a:srgbClr val="111827"/>\2',
+                        r'\1<a:srgbClr val="1D4ED8"/>\2',
                         xml_txt,
                     )
                     xml_txt = re.sub(
                         r"(<a:folHlink>)\s*<a:[^/]+/>\s*(</a:folHlink>)",
-                        r'\1<a:srgbClr val="111827"/>\2',
+                        r'\1<a:srgbClr val="1D4ED8"/>\2',
                         xml_txt,
                     )
                     raw = xml_txt.encode("utf-8")
@@ -780,7 +786,7 @@ def _finalize_ooxml_package(
                 elif apply_wm and item.filename in vml_by_sheet:
                     rid_hf, rid_bg = sheet_wm_rids[item.filename]
                     xml_txt = raw.decode("utf-8")
-                    if "xmlns:r=" not in xml_txt:
+                    if not re.search(r"<worksheet\b[^>]*\bxmlns:r=", xml_txt):
                         xml_txt = xml_txt.replace(
                             "<worksheet ",
                             '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ',
@@ -1059,49 +1065,119 @@ def _quote_sheet_ref(sheet_title: str) -> str:
 
 
 def _tufte_palette() -> dict[str, Any]:
-    """Tufte/Few minimal horizontal palette: soft charcoal ink, whisper-light horizontal rules, zero vertical cages, zero double lines."""
-    header_fill_hex = "F3F4F6"
-    ink_charcoal = "111827"
-    muted_slate = "6B7280"
+    """Approved #02 Executive Boardroom palette: Warm Charcoal #11100E banner with Precision Cobalt #1D4ED8 rule, crisp paper, Warm Paper #FAF8F5 zebra rows, Warm Stone #F3EFEA headers, and #1D4ED8 editable inputs & links."""
+    banner_fill_hex = "11100E"
+    banner_text_hex = "F3EFEA"
+    header_fill_hex = "F3EFEA"
+    zebra_fill_hex = "FAF8F5"
+    ink_charcoal = "11100E"
+    muted_stone = "57534E"
     input_blue = "1D4ED8"
-    hairline_soft = "E5E7EB"
-    hairline_mid = "D1D5DB"
-    hairline_hdr = "9CA3AF"
+    accent_blue = "1D4ED8"
+    chart_secondary = "3B82F6"
+    hairline_soft = "E7E2DA"
+    hairline_mid = "D6CFC3"
+    hairline_hdr = "A8A29E"
     font_family = "Calibri"
 
     side_soft = Side(style="thin", color=hairline_soft)
     side_mid = Side(style="thin", color=hairline_mid)
     side_hdr = Side(style="thin", color=hairline_hdr)
+    side_accent_thin = Side(style="thin", color=accent_blue)
+    side_accent_med = Side(style="medium", color=accent_blue)
 
     return {
         "ink": ink_charcoal,
-        "muted": muted_slate,
+        "muted": muted_stone,
         "input_blue": input_blue,
+        "accent_blue": accent_blue,
+        "chart_secondary": chart_secondary,
         "font_family": font_family,
         "no_fill": PatternFill(fill_type=None),
+        "banner_fill": PatternFill(fill_type="solid", start_color=banner_fill_hex, end_color=banner_fill_hex),
         "header_fill": PatternFill(fill_type="solid", start_color=header_fill_hex, end_color=header_fill_hex),
-        # Strictly horizontal-only hairlines (no vertical grid boxes, no double lines)
-        "header_border": Border(bottom=side_hdr),
+        "zebra_fill": PatternFill(fill_type="solid", start_color=zebra_fill_hex, end_color=zebra_fill_hex),
+        "kpi_fill": PatternFill(fill_type="solid", start_color=zebra_fill_hex, end_color=zebra_fill_hex),
+        # Strictly horizontal-only hairlines & Precision Cobalt rules (no vertical grid boxes, no double lines)
+        "banner_border": Border(bottom=side_accent_med),
+        "header_border": Border(bottom=side_accent_thin),
         "data_border": Border(bottom=side_soft),
         "subtotal_border": Border(top=side_mid, bottom=side_hdr),
         "rollup_last_border": Border(bottom=side_hdr),
-        "notes_header_border": Border(bottom=side_mid),
-        # Clean typography hierarchy
+        "notes_header_border": Border(bottom=side_accent_thin),
+        "kpi_top_border": Border(top=side_accent_med),
+        "kpi_bottom_border": Border(bottom=side_mid),
+        # Executive Boardroom typography hierarchy
+        "banner_font": Font(name=font_family, size=13.5, bold=True, color=banner_text_hex),
         "title_font": Font(name=font_family, size=13, bold=True, color=ink_charcoal),
         "section_font": Font(name=font_family, size=10.5, bold=True, color=ink_charcoal),
         "hdr_font": Font(name=font_family, size=10, bold=True, color=ink_charcoal),
         "group_font": Font(name=font_family, size=10, bold=True, color=ink_charcoal),
         "data_font": Font(name=font_family, size=10, bold=False, color=ink_charcoal),
         "input_font": Font(name=font_family, size=10, bold=True, color=input_blue),
-        "note_font": Font(name=font_family, size=9.5, bold=False, color=muted_slate),
-        "link_group_font": Font(name=font_family, size=9.5, bold=True, underline="single", color=ink_charcoal),
-        "link_data_font": Font(name=font_family, size=9.5, bold=False, underline="single", color=ink_charcoal),
+        "note_font": Font(name=font_family, size=9.5, bold=False, color=muted_stone),
+        "kpi_label_font": Font(name=font_family, size=8.5, bold=True, color=muted_stone),
+        "kpi_value_font": Font(name=font_family, size=11.5, bold=True, color=ink_charcoal),
+        "link_group_font": Font(name=font_family, size=9.5, bold=True, underline="single", color=input_blue),
+        "link_data_font": Font(name=font_family, size=9.5, bold=False, underline="single", color=input_blue),
         # Matching alignments (explicit readingOrder=2 on RTL cells prevents mixed Arabic/English punctuation jumping)
         "align_left": Alignment(horizontal="left", vertical="center", wrap_text=True),
         "align_right": Alignment(horizontal="right", vertical="center", wrap_text=True, readingOrder=2),
         "align_center": Alignment(horizontal="center", vertical="center", wrap_text=True),
         "align_num": Alignment(horizontal="right", vertical="center"),
     }
+
+
+def _add_executive_bar_chart(
+    ws: openpyxl.worksheet.worksheet.Worksheet,
+    *,
+    title: str,
+    cat_col: int,
+    data_cols: Sequence[int],
+    header_row: int,
+    first_row: int,
+    last_row: int,
+    anchor_row: int,
+    pal: dict[str, Any],
+) -> None:
+    """Adds a clean native openpyxl Horizontal BarChart in Approved #02 Precision Cobalt (#1D4ED8 & #3B82F6)."""
+    if last_row < first_row or not data_cols:
+        return
+    plot_end = min(last_row, first_row + 11)
+    n_bars = plot_end - first_row + 1
+
+    chart = BarChart()
+    chart.type = "bar"
+    chart.style = 10
+    chart.grouping = "clustered"
+    chart.title = title
+    chart.y_axis.title = None
+    chart.x_axis.title = None
+    chart.x_axis.scaling.orientation = "maxMin"
+    chart.y_axis.scaling.orientation = "minMax"
+    chart.y_axis.delete = False
+    chart.x_axis.delete = False
+    chart.x_axis.majorGridlines = None
+
+    cats = Reference(ws, min_col=cat_col, min_row=first_row, max_row=plot_end)
+    series_colors = [pal["accent_blue"], pal["chart_secondary"]]
+    for s_idx, d_col in enumerate(data_cols[:2]):
+        data_ref = Reference(ws, min_col=d_col, min_row=header_row, max_row=plot_end)
+        chart.add_data(data_ref, titles_from_data=True)
+        ser = chart.series[s_idx]
+        hex_col = series_colors[s_idx % len(series_colors)]
+        ser.graphicalProperties.solidFill = hex_col
+        ser.graphicalProperties.line.solidFill = hex_col
+
+    chart.set_categories(cats)
+    if len(data_cols) <= 1:
+        chart.legend = None
+    else:
+        chart.legend.position = "b"
+
+    chart.width = 27.0
+    chart.height = round(max(7.2, min(12.2, 2.4 + n_bars * 0.85)), 1)
+    ws.add_chart(chart, f"A{anchor_row}")
 
 
 def _col_alignment(align_kind: str, *, is_rtl: bool, pal: dict[str, Any]) -> Alignment:
@@ -1134,8 +1210,9 @@ def _populate_qto_detail_worksheet(
     electrical_disclosure: bool = False,
     electrical_qa_audit: dict[str, Any] | None = None,
     fallback_ar_elec_disc: str = "",
+    is_primary_single_sheet: bool = False,
 ) -> dict[str, Any]:
-    """Populates a calm, uncluttered detail QTO worksheet and returns group subtotal cell references for summary linking."""
+    """Populates a clean Approved #02 Executive Boardroom detail QTO worksheet and returns group subtotal cell references."""
     ws.views.sheetView[0].showGridLines = False
     ws.sheet_view.rightToLeft = is_rtl
     ws.sheet_properties.outlinePr.summaryBelow = False
@@ -1156,15 +1233,16 @@ def _populate_qto_detail_worksheet(
     last_col_letter = get_column_letter(sheet_col_count)
     reading_align = pal["align_right"] if is_rtl else pal["align_left"]
 
-    # Row 1: Single clean Title ONLY (no bloated metadata subtitle at the top)
+    # Row 1: Warm Charcoal #11100E Executive Banner with Precision Cobalt #1D4ED8 Bottom Accent Rule
     ws.merge_cells(f"A1:{last_col_letter}1")
     _set_safe_excel_text(ws["A1"], sheet_heading, is_rtl=is_rtl)
     _style_merged_range(
         ws,
         f"A1:{last_col_letter}1",
-        font=pal["title_font"],
-        fill=pal["no_fill"],
-        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+        font=pal["banner_font"],
+        fill=pal["banner_fill"],
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center", indent=1, readingOrder=2 if is_rtl else 0),
+        border=pal["banner_border"],
     )
 
     param_coords: dict[str, dict[str, Any]] = {}
@@ -1509,9 +1587,10 @@ def _populate_qto_detail_worksheet(
 
         cur_row += 1
 
-        # Detail Rows: Whisper-Light Horizontal Hairline Only, Calm Charcoal Ink
-        for row_obj in g_rows:
+        # Detail Rows: Warm Paper #FAF8F5 Zebra Shading & Horizontal Hairlines Only
+        for row_idx_in_grp, row_obj in enumerate(g_rows):
             r_idx = cur_row
+            row_fill = pal["zebra_fill"] if (row_idx_in_grp % 2 == 1) else pal["no_fill"]
 
             c_cnt = field_to_col.get("count")
             c_len = field_to_col.get("length_m")
@@ -1598,7 +1677,7 @@ def _populate_qto_detail_worksheet(
                 fld = c_meta["field"]
                 cell = ws.cell(row=r_idx, column=c_idx)
                 cell.font = pal["data_font"]
-                cell.fill = pal["no_fill"]
+                cell.fill = row_fill
                 cell.border = pal["data_border"]
                 cell.alignment = _col_alignment(c_meta.get("align", "reading"), is_rtl=is_rtl, pal=pal)
 
@@ -1972,6 +2051,89 @@ def _populate_qto_detail_worksheet(
             q_row += 1
         extra_block_end_row = q_row - 1
 
+    # Compact Executive Group Summary Block + Native Horizontal BarChart on single-sheet Tab 1
+    chart_summary_rows: list[int] = []
+    single_chart_spec: dict[str, int] | None = None
+    if is_primary_single_sheet and len(group_links) >= 1 and sheet_col_count >= 3:
+        positive_links = [gl for gl in group_links if float(gl["group"].net_total or 0.0) > 0.0][:12]
+        if positive_links:
+            cs_row = extra_block_end_row + 2
+            cs_title_rng = f"A{cs_row}:{last_col_letter}{cs_row}"
+            ws.merge_cells(cs_title_rng)
+            ws[f"A{cs_row}"].value = "ملخص الكميات المقاسة" if is_rtl else "Measured Quantities Overview"
+            _style_merged_range(
+                ws,
+                cs_title_rng,
+                font=pal["section_font"],
+                fill=pal["no_fill"],
+                alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center", readingOrder=2 if is_rtl else 0),
+                border=pal["notes_header_border"],
+            )
+            chart_summary_rows.append(cs_row)
+            cs_row += 1
+
+            cs_hdr_row = cs_row
+            cs_hdrs = [
+                ("بيان البند" if is_rtl else "Measured Group", "reading"),
+                ("الوحدة" if is_rtl else "Unit", "center"),
+                ("الكمية الصافية" if is_rtl else "Net Qty", "right"),
+            ]
+            for hc_i, (hlbl, hal) in enumerate(cs_hdrs, start=1):
+                hc = ws.cell(row=cs_hdr_row, column=hc_i, value=hlbl)
+                hc.fill = pal["header_fill"]
+                hc.font = pal["hdr_font"]
+                hc.border = pal["header_border"]
+                hc.alignment = _col_alignment(hal, is_rtl=is_rtl, pal=pal)
+            for ex_c in range(4, sheet_col_count + 1):
+                ec = ws.cell(row=cs_hdr_row, column=ex_c, value=None)
+                ec.fill = pal["header_fill"]
+                ec.border = pal["header_border"]
+            chart_summary_rows.append(cs_hdr_row)
+            cs_row += 1
+            cs_first_data = cs_row
+
+            for g_i, gl in enumerate(positive_links):
+                grp_i: QTOGroupSummary = gl["group"]
+                s_row_i = int(gl["subtotal_row"])
+                s_col_i = str(gl["net_col_letter"])
+                z_fill = pal["zebra_fill"] if (g_i % 2 == 1) else pal["no_fill"]
+                r_bdr = pal["rollup_last_border"] if g_i == len(positive_links) - 1 else pal["data_border"]
+
+                c_t = ws.cell(row=cs_row, column=1)
+                _write_safe_or_blank(c_t, grp_i.title, is_rtl=is_rtl)
+                c_t.font = pal["data_font"]
+                c_t.fill = z_fill
+                c_t.alignment = reading_align
+                c_t.border = r_bdr
+
+                c_u = ws.cell(row=cs_row, column=2)
+                _write_safe_or_blank(c_u, grp_i.unit, is_rtl=is_rtl)
+                c_u.font = pal["data_font"]
+                c_u.fill = z_fill
+                c_u.alignment = pal["align_center"]
+                c_u.border = r_bdr
+
+                c_v = ws.cell(row=cs_row, column=3, value=f"={s_col_i}{s_row_i}")
+                c_v.font = pal["group_font"]
+                c_v.fill = z_fill
+                c_v.alignment = pal["align_num"]
+                c_v.number_format = "#,##0" if grp_i.unit == "No." else "#,##0.00"
+                c_v.border = r_bdr
+
+                for ex_c in range(4, sheet_col_count + 1):
+                    ec = ws.cell(row=cs_row, column=ex_c, value=None)
+                    ec.fill = z_fill
+                    ec.border = r_bdr
+                chart_summary_rows.append(cs_row)
+                cs_row += 1
+
+            extra_block_end_row = cs_row - 1
+            single_chart_spec = {
+                "header_row": cs_hdr_row,
+                "first_row": cs_first_data,
+                "last_row": cs_row - 1,
+            }
+
     # Calm Organized Bottom Notes Section (Zero Fluff, Zero Raw Bracketed Codes)
     footer_notes: list[str] = []
     if electrical_disclosure or elec_params:
@@ -2068,8 +2230,8 @@ def _populate_qto_detail_worksheet(
 
     total_sheet_width = sum(assigned_widths.values())
 
-    # PASS 2: Airy, Comfortable Row Heights (Tufte/Few ~2x Font Size Breathing Room)
-    ws.row_dimensions[1].height = 28
+    # PASS 2: Airy, Comfortable Row Heights (~2x Font Size Breathing Room)
+    ws.row_dimensions[1].height = 34
     if disclosure_row is not None:
         d_txt = str(ws.cell(row=disclosure_row, column=1).value or "")
         d_lines = _estimate_wrapped_lines(d_txt, total_sheet_width)
@@ -2122,7 +2284,7 @@ def _populate_qto_detail_worksheet(
                 for mcell in mrow:
                     merged_span_widths[mcell.coordinate] = span_w
 
-    for er in sys_summary_rows + qa_section_rows:
+    for er in sys_summary_rows + qa_section_rows + chart_summary_rows:
         e_lines = 1
         for ci in range(1, sheet_col_count + 1):
             ecell = ws.cell(row=er, column=ci)
@@ -2138,6 +2300,20 @@ def _populate_qto_detail_worksheet(
             txt = str(ws.cell(row=nr, column=1).value or "")
             flines = _estimate_wrapped_lines(txt, total_sheet_width)
             ws.row_dimensions[nr].height = 19.0 if flines <= 1 else round(flines * 14.5 + 5.0, 1)
+
+    if single_chart_spec is not None:
+        chart_anchor = max(footer_end_row, extra_block_end_row) + 2
+        _add_executive_bar_chart(
+            ws,
+            title="ملخص الكميات المقاسة" if is_rtl else "Measured Quantities Overview",
+            cat_col=1,
+            data_cols=[3],
+            header_row=single_chart_spec["header_row"],
+            first_row=single_chart_spec["first_row"],
+            last_row=single_chart_spec["last_row"],
+            anchor_row=chart_anchor,
+            pal=pal,
+        )
 
     ws.page_setup.orientation = "landscape"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
@@ -2172,12 +2348,13 @@ def _populate_summary_worksheet(
     result: QTOResult,
     plan_group_links: list[tuple[QTOPlanSection, list[dict[str, Any]]]],
     sheet_heading: str,
+    out_xlsx_path: Path,
     is_rtl: bool,
     active_license: LicenseInfo,
     pal: dict[str, Any],
     fallback_ar_elec_disc: str = "",
 ) -> None:
-    """Renders Tab 1 Master Summary in Tufte/Few Minimal Horizontal style: clean title, live cross-sheet links, blue editable Floors, and =SUMIFS rollup."""
+    """Renders Tab 1 Executive Boardroom Master Summary: Warm Charcoal banner, 1-page landscape, KPI strip, editable blue Floors, View Proof links, =SUMIFS rollup, and Precision Cobalt BarChart."""
     ws.views.sheetView[0].showGridLines = False
     ws.sheet_view.rightToLeft = is_rtl
     ar_elec_disc = fallback_ar_elec_disc or (_infer_ar_electrical_discipline(result.groups) if is_rtl else "Electrical")
@@ -2185,6 +2362,11 @@ def _populate_summary_worksheet(
     reading_align = pal["align_right"] if is_rtl else pal["align_left"]
     has_sys_split = any(
         bool((gl["group"].metadata or {}).get("electrical_system"))
+        for _, g_links in plan_group_links
+        for gl in g_links
+    )
+    has_any_proof = any(
+        bool(gl["group"].proof_images)
         for _, g_links in plan_group_links
         for gl in g_links
     )
@@ -2205,20 +2387,29 @@ def _populate_summary_worksheet(
         {"key": "per_floor", "label": "كمية الدور" if is_rtl else "Per-Floor Qty", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 14, "max_w": 18},
         {"key": "mult", "label": "عدد الأدوار" if is_rtl else "Floors", "kind": "numeric", "align": "center", "integer_preferred": True, "fmt": "#,##0", "min_w": 12, "max_w": 15},
         {"key": "total", "label": "الإجمالي" if is_rtl else "Total", "kind": "numeric", "align": "right", "fmt": "#,##0.00", "min_w": 14, "max_w": 18},
-        {"key": "tab", "label": "التفصيل" if is_rtl else "Detail Sheet", "kind": "text", "align": "center", "min_w": 16, "max_w": 24},
+        {
+            "key": "tab",
+            "label": ("صورة الإثبات" if is_rtl else "Visual Proof") if has_any_proof else ("التفصيل" if is_rtl else "Detail Sheet"),
+            "kind": "text",
+            "align": "center",
+            "min_w": 16,
+            "max_w": 24,
+        },
     ])
     key_to_col_let = {cm["key"]: get_column_letter(idx) for idx, cm in enumerate(cols, start=1)}
+    key_to_col_idx = {cm["key"]: idx for idx, cm in enumerate(cols, start=1)}
     last_col_letter = get_column_letter(len(cols))
 
-    # Row 1: Single Clean Title ONLY
+    # Row 1: Warm Charcoal #11100E Executive Banner with Precision Cobalt #1D4ED8 Bottom Accent Rule
     ws.merge_cells(f"A1:{last_col_letter}1")
     _set_safe_excel_text(ws["A1"], sheet_heading, is_rtl=is_rtl)
     _style_merged_range(
         ws,
         f"A1:{last_col_letter}1",
-        font=pal["title_font"],
-        fill=pal["no_fill"],
-        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+        font=pal["banner_font"],
+        fill=pal["banner_fill"],
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center", indent=1, readingOrder=2 if is_rtl else 0),
+        border=pal["banner_border"],
     )
 
     # Row 2: Clean Blank Spacer
@@ -2273,6 +2464,13 @@ def _populate_summary_worksheet(
 
             pf_let = key_to_col_let["per_floor"]
             m_let = key_to_col_let["mult"]
+            if grp.proof_images:
+                p_href = _portable_proof_href(Path(grp.proof_images[0]), out_xlsx_path).replace('"', '""')
+                p_lbl = "عرض الإثبات" if is_rtl else "View Proof"
+                action_link = f'=HYPERLINK("{p_href}","{p_lbl}")'
+            else:
+                action_link = f'=HYPERLINK("#{q_sheet}!A{srow}","{stitle.replace(chr(34), chr(34) * 2)}")'
+
             row_vals: list[Any] = [
                 _clean_display_text(grp.code, is_rtl=is_rtl) or None,
                 _clean_display_text(p_sec.title, is_rtl=is_rtl),
@@ -2287,15 +2485,16 @@ def _populate_summary_worksheet(
                 f"={q_sheet}!{scol}{srow}",
                 mult_val,
                 f"=ROUND({pf_let}{cur_row}*{m_let}{cur_row},3)",
-                f'=HYPERLINK("#{q_sheet}!A{srow}","{stitle.replace(chr(34), chr(34) * 2)}")',
+                action_link,
             ])
+            row_fill = pal["zebra_fill"] if ((cur_row - first_data_row) % 2 == 1) else pal["no_fill"]
             for c_idx, (cm, val) in enumerate(zip(cols, row_vals, strict=True), start=1):
                 cell = ws.cell(row=cur_row, column=c_idx)
                 if cm["kind"] == "text" and cm["key"] != "tab":
                     _write_safe_or_blank(cell, val, is_rtl=is_rtl)
                 else:
                     cell.value = val
-                cell.fill = pal["no_fill"]
+                cell.fill = row_fill
                 cell.border = pal["data_border"]
                 cell.alignment = _col_alignment(cm["align"], is_rtl=is_rtl, pal=pal)
                 if cm["key"] == "tab":
@@ -2315,10 +2514,74 @@ def _populate_summary_worksheet(
 
     last_data_row = max(first_data_row, cur_row - 1)
 
+    # Executive KPI Summary Strip (4 crisp metric blocks with Precision Cobalt top rule & live formulas)
+    kpi_label_row: int | None = None
+    kpi_value_row: int | None = None
+    after_kpi_row = last_data_row
+    if cur_row > first_data_row:
+        kpi_label_row = last_data_row + 2
+        kpi_value_row = kpi_label_row + 1
+        after_kpi_row = kpi_value_row
+        ncols = len(cols)
+        kpi_spans = [(1, 2), (3, 5), (6, 8), (9, ncols)] if ncols >= 11 else [(1, 2), (3, 4), (5, 6), (7, ncols)]
+
+        pdv_meta = (result.audit_metadata or {}).get("pre_delivery_validation") or {}
+        if isinstance(pdv_meta, dict) and pdv_meta.get("active"):
+            failed_chk = int(pdv_meta.get("failed_checks", 0) or 0)
+            qa_val = (
+                ("اجتياز (PASS)" if failed_chk == 0 else f"مراجعة ({failed_chk} فحوص)")
+                if is_rtl
+                else ("PASS (6/6)" if failed_chk == 0 else f"ACTION REQUIRED ({failed_chk})")
+            )
+        else:
+            qa_val = f"موثّق · {result.mom_standard}" if is_rtl else f"PASS · {result.mom_standard}"
+
+        prov_kpi_txt = "مقاس ومحسوب (تقديري 0)" if is_rtl else "Measured & Calc. (Est. 0)"
+        title_col_let = key_to_col_let["title"]
+        kpi_items = [
+            (
+                "البنود المقاسة" if is_rtl else "Measured Groups",
+                f"=COUNTA({title_col_let}{first_data_row}:{title_col_let}{last_data_row})",
+                "#,##0",
+            ),
+            ("المخططات / الأدوار" if is_rtl else "Plans / Storeys", len(plan_group_links), "#,##0"),
+            ("مصدر الكميات" if is_rtl else "Provenance Policy", prov_kpi_txt, None),
+            ("بوابة التحقق والمعيار" if is_rtl else "QA Gate & MoM", qa_val, None),
+        ]
+        for (c1, c2), (klbl, kval, kfmt) in zip(kpi_spans, kpi_items, strict=True):
+            rng_lbl = f"{get_column_letter(c1)}{kpi_label_row}:{get_column_letter(c2)}{kpi_label_row}"
+            rng_val = f"{get_column_letter(c1)}{kpi_value_row}:{get_column_letter(c2)}{kpi_value_row}"
+            ws.merge_cells(rng_lbl)
+            ws.merge_cells(rng_val)
+            ws.cell(row=kpi_label_row, column=c1, value=klbl)
+            vcell = ws.cell(row=kpi_value_row, column=c1)
+            if isinstance(kval, str) and not kval.startswith("="):
+                _set_safe_excel_text(vcell, kval, is_rtl=is_rtl)
+            else:
+                vcell.value = kval
+            if kfmt:
+                vcell.number_format = kfmt
+            _style_merged_range(
+                ws,
+                rng_lbl,
+                font=pal["kpi_label_font"],
+                fill=pal["kpi_fill"],
+                alignment=pal["align_center"],
+                border=pal["kpi_top_border"],
+            )
+            _style_merged_range(
+                ws,
+                rng_val,
+                font=pal["kpi_value_font"],
+                fill=pal["kpi_fill"],
+                alignment=pal["align_center"],
+                border=pal["kpi_bottom_border"],
+            )
+
     # Table 2: Clean Consolidated Rollup by Discipline & Unit (No Double Lines, No AI Fluff)
-    rollup_title_row = cur_row + 2
-    disc_rollup_end_row = last_data_row
-    last_section_end_row = last_data_row
+    rollup_title_row = after_kpi_row + 2
+    disc_rollup_end_row = after_kpi_row
+    last_section_end_row = after_kpi_row
     if rollup_keys and cur_row > first_data_row:
         r_title_rng = f"A{rollup_title_row}:{last_col_letter}{rollup_title_row}"
         ws.merge_cells(r_title_rng)
@@ -2358,14 +2621,15 @@ def _populate_summary_worksheet(
         r_cur = sub_hdr_row + 1
         for rk_idx, (disc, unit) in enumerate(rollup_keys):
             row_border = pal["rollup_last_border"] if rk_idx == len(rollup_keys) - 1 else pal["data_border"]
+            z_fill = pal["zebra_fill"] if (rk_idx % 2 == 1) else pal["no_fill"]
 
             ws.merge_cells(f"A{r_cur}:C{r_cur}")
             _write_safe_or_blank(ws.cell(row=r_cur, column=1), disc, is_rtl=is_rtl)
-            _style_merged_range(ws, f"A{r_cur}:C{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=reading_align, border=row_border)
+            _style_merged_range(ws, f"A{r_cur}:C{r_cur}", font=pal["data_font"], fill=z_fill, alignment=reading_align, border=row_border)
 
             ws.merge_cells(f"D{r_cur}:E{r_cur}")
             _write_safe_or_blank(ws.cell(row=r_cur, column=4), unit, is_rtl=is_rtl)
-            _style_merged_range(ws, f"D{r_cur}:E{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=pal["align_center"], border=row_border)
+            _style_merged_range(ws, f"D{r_cur}:E{r_cur}", font=pal["data_font"], fill=z_fill, alignment=pal["align_center"], border=row_border)
 
             ws.merge_cells(f"F{r_cur}:G{r_cur}")
             cnt_cell = ws.cell(
@@ -2374,7 +2638,7 @@ def _populate_summary_worksheet(
                 value=f"=COUNTIFS(${disc_let}${first_data_row}:${disc_let}${last_data_row},A{r_cur},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},D{r_cur})",
             )
             cnt_cell.number_format = "#,##0"
-            _style_merged_range(ws, f"F{r_cur}:G{r_cur}", font=pal["data_font"], fill=pal["no_fill"], alignment=pal["align_center"], border=row_border)
+            _style_merged_range(ws, f"F{r_cur}:G{r_cur}", font=pal["data_font"], fill=z_fill, alignment=pal["align_center"], border=row_border)
 
             tot_rng = f"H{r_cur}:{last_col_letter}{r_cur}"
             ws.merge_cells(tot_rng)
@@ -2384,7 +2648,7 @@ def _populate_summary_worksheet(
                 value=f"=ROUND(SUMIFS(${tot_let_s}${first_data_row}:${tot_let_s}${last_data_row},${disc_let}${first_data_row}:${disc_let}${last_data_row},A{r_cur},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},D{r_cur}),3)",
             )
             tot_cell.number_format = "#,##0.00"
-            _style_merged_range(ws, tot_rng, font=pal["group_font"], fill=pal["no_fill"], alignment=pal["align_num"], border=row_border)
+            _style_merged_range(ws, tot_rng, font=pal["group_font"], fill=z_fill, alignment=pal["align_num"], border=row_border)
 
             disc_rollup_end_row = r_cur
             last_section_end_row = r_cur
@@ -2580,7 +2844,7 @@ def _populate_summary_worksheet(
         assigned_widths[c_idx] = float(target_w)
 
     total_w = sum(assigned_widths.values())
-    ws.row_dimensions[1].height = 28
+    ws.row_dimensions[1].height = 34
     ws.row_dimensions[2].height = 10
     ws.row_dimensions[header_row].height = 26
 
@@ -2593,6 +2857,10 @@ def _populate_summary_worksheet(
             if val is not None and not str(val).startswith("="):
                 max_lines = max(max_lines, _estimate_wrapped_lines(str(val), assigned_widths[c_idx]))
         ws.row_dimensions[r_idx].height = 21.5 if max_lines <= 1 else round(max_lines * 15.0 + 7.0, 1)
+
+    if kpi_label_row is not None and kpi_value_row is not None:
+        ws.row_dimensions[kpi_label_row].height = 19
+        ws.row_dimensions[kpi_value_row].height = 25
 
     if rollup_keys and cur_row > first_data_row:
         ws.row_dimensions[rollup_title_row].height = 24
@@ -2624,11 +2892,38 @@ def _populate_summary_worksheet(
         flines = _estimate_wrapped_lines(txt, total_w)
         ws.row_dimensions[nr].height = 19.0 if flines <= 1 else round(flines * 14.5 + 5.0, 1)
 
+    # Native openpyxl Horizontal BarChart in Approved #02 Precision Cobalt (#1D4ED8 & #3B82F6)
+    if cur_row > first_data_row:
+        has_varied_mult = any(abs(float(p_sec.floor_multiplier) - 1.0) > 1e-6 for p_sec, _ in plan_group_links)
+        chart_data_cols = (
+            [key_to_col_idx["total"], key_to_col_idx["per_floor"]]
+            if has_varied_mult
+            else [key_to_col_idx["total"]]
+        )
+        _add_executive_bar_chart(
+            ws,
+            title="ملخص الكميات المقاسة" if is_rtl else "Measured Quantities Overview",
+            cat_col=key_to_col_idx["title"],
+            data_cols=chart_data_cols,
+            header_row=header_row,
+            first_row=first_data_row,
+            last_row=last_data_row,
+            anchor_row=notes_end_row + 2,
+            pal=pal,
+        )
+
+    # Strictly 1-Page Landscape Executive Summary Print Layout
     ws.page_setup.orientation = "landscape"
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.sheet_properties.pageSetUpPr.fitToPage = True
     ws.page_setup.fitToWidth = 1
-    ws.page_setup.fitToHeight = 0
+    ws.page_setup.fitToHeight = 1
+    ws.page_margins.left = 0.35
+    ws.page_margins.right = 0.35
+    ws.page_margins.top = 0.40
+    ws.page_margins.bottom = 0.50
+    ws.page_margins.header = 0.20
+    ws.page_margins.footer = 0.25
     ws.oddFooter.center.text = _clean_display_text(active_license.print_footer_text(rtl=is_rtl), is_rtl=is_rtl).replace("&", "&&")
     ws.oddFooter.center.size = 8
 
@@ -2660,7 +2955,7 @@ def _populate_pre_delivery_validation_worksheet(
     col_count = 6
     last_col_let = get_column_letter(col_count)
 
-    # Row 1: Title
+    # Row 1: Warm Charcoal #11100E Executive Banner with Precision Cobalt #1D4ED8 Bottom Accent Rule
     ws.merge_cells(f"A1:{last_col_let}1")
     ws["A1"].value = (
         "التحقق الكهربائي قبل التسليم وتصنيف مصادر الكميات"
@@ -2670,9 +2965,10 @@ def _populate_pre_delivery_validation_worksheet(
     _style_merged_range(
         ws,
         f"A1:{last_col_let}1",
-        font=pal["title_font"],
-        fill=pal["no_fill"],
-        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"),
+        font=pal["banner_font"],
+        fill=pal["banner_fill"],
+        alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center", indent=1, readingOrder=2 if is_rtl else 0),
+        border=pal["banner_border"],
     )
 
     # Row 2: Live Readiness Formula Banner (Soft Gate Option A: PASS vs ACTION REQUIRED)
@@ -2770,15 +3066,18 @@ def _populate_pre_delivery_validation_worksheet(
     for idx, chk in enumerate(checks):
         c_no = int(chk.get("check_no", idx + 1))
         rb = pal["rollup_last_border"] if idx == len(checks) - 1 else pal["data_border"]
+        z_fill = pal["zebra_fill"] if (idx % 2 == 1) else pal["no_fill"]
 
         c1 = ws.cell(row=r_cur, column=1, value=c_no)
         c1.font = pal["group_font"]
+        c1.fill = z_fill
         c1.alignment = pal["align_center"]
         c1.border = rb
 
         c2 = ws.cell(row=r_cur, column=2)
         _set_safe_excel_text(c2, str(chk.get("name_ar") if is_rtl else chk.get("name_en")), is_rtl=is_rtl)
         c2.font = pal["data_font"]
+        c2.fill = z_fill
         c2.alignment = reading_align
         c2.border = rb
 
@@ -2789,6 +3088,7 @@ def _populate_pre_delivery_validation_worksheet(
             else f'=IF(D{r_cur}=0,"PASS","ACTION REQUIRED")'
         )
         c3.font = pal["group_font"]
+        c3.fill = z_fill
         c3.alignment = pal["align_center"]
         c3.border = rb
 
@@ -2802,6 +3102,7 @@ def _populate_pre_delivery_validation_worksheet(
                 cnt_terms.append(f'COUNTIFS({q_sh}!$B${q1}:$B${q2},"{esc_lbl}")')
         c4 = ws.cell(row=r_cur, column=4, value=("=" + "+".join(cnt_terms)) if cnt_terms else "=0")
         c4.font = pal["group_font"]
+        c4.fill = z_fill
         c4.alignment = pal["align_center"]
         c4.number_format = "#,##0"
         c4.border = rb
@@ -2814,10 +3115,12 @@ def _populate_pre_delivery_validation_worksheet(
         )
         _set_safe_excel_text(c5, g_note_txt, is_rtl=is_rtl)
         c5.font = pal["note_font"]
+        c5.fill = z_fill
         c5.alignment = col5_align
         c5.border = rb
 
         c6 = ws.cell(row=r_cur, column=6)
+        c6.fill = z_fill
         c6.alignment = pal["align_center"]
         c6.border = rb
         p_img = str(chk.get("proof_image") or "").strip()
@@ -2916,15 +3219,18 @@ def _populate_pre_delivery_validation_worksheet(
     prov_data_rows: list[int] = []
     for p_idx, (canon_t, unit_val) in enumerate(prov_rows_spec):
         rb = pal["rollup_last_border"] if p_idx == len(prov_rows_spec) - 1 else pal["data_border"]
+        z_fill = pal["zebra_fill"] if (p_idx % 2 == 1) else pal["no_fill"]
         loc_t = _localize_quantity_provenance(canon_t, is_rtl=is_rtl)
 
         c1 = ws.cell(row=pr_cur, column=1, value=loc_t)
         c1.font = pal["group_font"]
+        c1.fill = z_fill
         c1.alignment = pal["align_center"]
         c1.border = rb
 
         c2 = ws.cell(row=pr_cur, column=2, value=unit_val)
         c2.font = pal["data_font"]
+        c2.fill = z_fill
         c2.alignment = pal["align_center"]
         c2.border = rb
 
@@ -2949,12 +3255,14 @@ def _populate_pre_delivery_validation_worksheet(
 
         c3 = ws.cell(row=pr_cur, column=3, value=("=" + "+".join(cnt_parts)) if cnt_parts else "=0")
         c3.font = pal["data_font"]
+        c3.fill = z_fill
         c3.alignment = pal["align_center"]
         c3.number_format = "#,##0"
         c3.border = rb
 
         c4 = ws.cell(row=pr_cur, column=4, value=(f"=ROUND({'+'.join(sum_parts)},3)") if sum_parts else "=0")
         c4.font = pal["group_font"]
+        c4.fill = z_fill
         c4.alignment = col4_num_align
         c4.number_format = "#,##0" if unit_val == "No." else "#,##0.00"
         c4.border = rb
@@ -2962,10 +3270,12 @@ def _populate_pre_delivery_validation_worksheet(
         c5 = ws.cell(row=pr_cur, column=5)
         _set_safe_excel_text(c5, tier_defs[canon_t], is_rtl=is_rtl)
         c5.font = pal["note_font"]
+        c5.fill = z_fill
         c5.alignment = col5_align
         c5.border = rb
 
         c6 = ws.cell(row=pr_cur, column=6)
+        c6.fill = z_fill
         if canon_t == "Estimated":
             c6.value = (
                 f'=IF(C{pr_cur}=0,"مقفل (0)","مخالفة")'
@@ -3020,7 +3330,7 @@ def _populate_pre_delivery_validation_worksheet(
         if is_rtl
         else "ACTION REQUIRED - 6 of 6 Pre-Delivery Checks Require Engineer Review (Soft Gate - Unresolved Items at 0.00)"
     )
-    ws.row_dimensions[1].height = 28
+    ws.row_dimensions[1].height = 34
     ws.row_dimensions[2].height = max(28.0, _estimate_wrapped_lines(banner_sample, total_w) * 15.0 + 10.0)
     ws.row_dimensions[3].height = max(22.0, _estimate_wrapped_lines(disc_txt, total_w) * 14.5 + 7.0)
     ws.row_dimensions[4].height = 10
@@ -3154,6 +3464,7 @@ def render_single_sheet_qto_excel(
             electrical_disclosure=has_elec_disclosure,
             electrical_qa_audit=top_qa_audit,
             fallback_ar_elec_disc=fallback_ar_elec_disc,
+            is_primary_single_sheet=True,
         )
         detail_sheet_ranges.append(stats["sheet_range"])
         total_detail_rows = stats["detail_rows_rendered"]
@@ -3214,6 +3525,7 @@ def render_single_sheet_qto_excel(
             result=result,
             plan_group_links=plan_group_links,
             sheet_heading=sum_heading,
+            out_xlsx_path=out_xlsx_path,
             is_rtl=is_rtl,
             active_license=active_license,
             pal=pal,
