@@ -2,6 +2,25 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.10] - 2026-12-31
+
+### Added
+- **Standalone Offline Bilingual Interactive HTML Report (`QTO_Report.html`)**:
+  - Added `openqto/html_renderer.py`, automatically emitted alongside Excel during `openqto calculate` (with optional `--html-out` override) and bundled inside `QTO_Package.zip`.
+  - Generates a single zero-CDN, zero-external-network (`0` outbound requests) Stitch v7 report featuring inline Approved `#02` Ribbon-Q CSS-variable SVGs and embedded base64 favicon, Warm Charcoal (`#11100E`) dark-first and Warm Paper (`#FAF8F5`) light themes, Precision Cobalt (`#2563EB` / `#3B82F6` / `#1D4ED8`) accents, a morphing floating glass topbar (`60px -> 48px` pill) with `0px` borderless utility controls, a hairline 4-KPI summary strip, a top-lit Visual Proof Stage toggling between **2D Proof Lens** (1:1 aspect-matched hover magnifying loupe and fullscreen lightbox) and interactive **3D Cutaway** massing, a searchable/filterable BOQ table with expandable entity **Audit Drawers**, Electrical System / Discipline Summary, 6-check Pre-Delivery Validation Gate, open 3-column audit notes, full English and Arabic RTL parity with `<bdi dir="ltr">` isolation, and clean white-paper `@media print` styling.
+- **Approved `#02` Ribbon-Q Brand System (`assets/brand/`)**:
+  - Unified all brand marks, horizontal/stacked SVG lockups (outlined paths with zero external font dependencies), customizable CSS-variable SVGs (`assets/brand/customizable/`), PNG icons, multi-size favicons, GitHub social/OG preview cards (`1280x640`), README banners (`1600x400`), Warm Charcoal license badge, and `brand_sheet.png` around the interlocked Ribbon-Q identity.
+
+### Changed
+- **Executive Excel Workbook Upgrade (`openqto/excel_renderer.py`)**:
+  - Upgraded single-plan and multi-floor workbooks to the Approved `#02` Warm Charcoal (`#11100E`) executive banner with Precision Cobalt (`#1D4ED8` / `#3B82F6`) accent rule and OOXML hyperlink theme, Warm Paper (`#FAF8F5`) zebra shading, `#F3EFEA` warm headers, thin horizontal hairlines, live 4-cell KPI summary strip, strict 1-page landscape executive summary print fit, native `openpyxl` horizontal BarCharts (`#1D4ED8` / `#3B82F6`), clickable relative `proofs/...` hyperlinks on Tab 1 `Summary`, and automatic `QTO_Report.html` bundling inside `QTO_Package.zip`.
+- **Skill, Manifest & Documentation Sync**:
+  - Updated `skills/openqto/SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `skills/openqto/references/mapping_and_sheetspec.md`, `README.md`, `README.ar.md`, `llms.txt`, `.claude-plugin/plugin.json`, `gemini-extension.json`, and `assets/brand/svg/badge_release.svg` for `v0.0.10`.
+
+### Fixed
+- **HTML Report Hardening & Cross-Surface Verification**:
+  - Ensured single-plan `floor_multiplier` parity in Audit Drawers, stable group-index drawer binding across sorted/filtered rows, RTL lightbox arrow mirroring and mobile RTL-to-LTR scroll reset, complete Arabic discipline/provenance/electrical translation, raster-only proof data-URI embedding, and strict XSS/Unicode sanitization (`<`, `>`, `&`, `U+2028`, `U+2029`, zero `U+2014` em dashes; `99 / 99` standard and pure-Python offline tests passing, `0` LibreOffice formula errors, and `0` Chromium console/network errors).
+
 ## [0.0.9] - 2026-12-30
 
 ### Added
