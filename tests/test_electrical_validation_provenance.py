@@ -892,8 +892,9 @@ def test_6check_pre_delivery_validation_gate_defective_vs_clean_en_and_ar_rtl_li
         assert ws_pdv.sheet_view.rightToLeft is is_rtl
         assert ws_pdv.title == ("التحقق_قبل_التسليم" if is_rtl else "Pre-Delivery Validation")
 
-        # Check Tufte/Few aesthetics & zero em-dash/pipe across BOTH tabs
-        allowed_fonts = ("111827", "6B7280", "1D4ED8")
+        # Check Approved #02 Executive Boardroom aesthetics & zero em-dash/pipe across BOTH tabs
+        allowed_fills = ("11100E", "F3EFEA", "FAF8F5")
+        allowed_fonts = ("11100E", "F3EFEA", "57534E", "1D4ED8")
         pdv_proof_rels: list[str] = []
         has_countifs = False
         has_sumifs = False
@@ -904,7 +905,7 @@ def test_6check_pre_delivery_validation_gate_defective_vs_clean_en_and_ar_rtl_li
                     cell = ws_chk.cell(r_i, c_i)
                     if cell.fill.fill_type is not None:
                         assert cell.fill.fill_type == "solid"
-                        assert cell.fill.start_color.rgb.endswith("F3F4F6")
+                        assert any(cell.fill.start_color.rgb.endswith(hx) for hx in allowed_fills)
                     if cell.value is not None and cell.font and cell.font.color and cell.font.color.rgb:
                         assert any(cell.font.color.rgb.endswith(hx) for hx in allowed_fonts)
                     if cell.border:

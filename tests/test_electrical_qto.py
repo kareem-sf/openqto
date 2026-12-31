@@ -641,7 +641,8 @@ def test_electrical_ground_truth_exact_accuracy_and_live_libreoffice_recalculati
     assert "Drawn Horizontal Runs Only" in str(ws_f["A2"].value)
     assert "Electrical Elevations & Mounting Rules" in str(ws_f["A4"].value)
 
-    allowed_fonts = ("111827", "6B7280", "1D4ED8")
+    allowed_fills = ("11100E", "F3EFEA", "FAF8F5")
+    allowed_fonts = ("11100E", "F3EFEA", "57534E", "1D4ED8")
     all_text_cells: list[str] = []
     found_proof_rels: list[str] = []
     sw_param_row: int | None = None
@@ -652,7 +653,7 @@ def test_electrical_ground_truth_exact_accuracy_and_live_libreoffice_recalculati
             cell = ws_f.cell(r_i, c_i)
             if cell.fill.fill_type is not None:
                 assert cell.fill.fill_type == "solid"
-                assert cell.fill.start_color.rgb.endswith("F3F4F6")
+                assert any(cell.fill.start_color.rgb.endswith(hx) for hx in allowed_fills)
             if cell.value is not None and cell.font and cell.font.color and cell.font.color.rgb:
                 assert any(cell.font.color.rgb.endswith(hx) for hx in allowed_fonts)
             if cell.border:
