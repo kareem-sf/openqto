@@ -17,10 +17,9 @@
 
 > **AI chat models guess drawing quantities. OpenQTO measures real `DWG`, `DXF`, `PDF`, and `IFC` geometry deterministically inside ChatGPT, Claude, Gemini, Cursor, or Antigravity, 100% offline.**
 
-<!-- DEMO_SLOT: replace with zero-CLI ChatGPT/Claude prompt v0.0.5 demo GIF when ready -->
 <p align="center">
   <a href="https://kareemsafwat.com/openqto">
-    <img src="assets/demo/openqto_v005_preview.png" alt="OpenQTO v0.0.5 deterministic PDF visual proof overlay and live-formula Excel output" width="100%">
+    <img src="assets/demo/openqto_v010_stitch_v7_preview.png" alt="OpenQTO v0.0.10 standalone offline interactive HTML report showcasing 2D Proof Lens, interactive 3D Cutaway massing, and expandable BOQ entity audit drawer" width="100%">
   </a>
 </p>
 

@@ -19,10 +19,9 @@
 
 > **نماذج الذكاء الاصطناعي العادية بتخمّن كميات اللوحات. OpenQTO بيقيس هندسة ملفات `DWG` و`DXF` و`PDF` و`IFC` بدقة حتمية 100% داخل ChatGPT أو Claude أو Gemini أو Cursor أو Antigravity أوفلاين بالكامل.**
 
-<!-- DEMO_SLOT: replace with zero-CLI ChatGPT/Claude prompt v0.0.5 demo GIF when ready -->
 <p align="center">
   <a href="https://kareemsafwat.com/openqto">
-    <img src="assets/demo/openqto_v005_preview.png" alt="OpenQTO v0.0.5 معاينة إثبات بصري لحصر لوحات الـ PDF وشيت الإكسيل بالمعادلات الحية" width="100%">
+    <img src="assets/demo/openqto_v010_stitch_v7_preview.png" alt="معاينة تقرير OpenQTO v0.0.10 التفاعلي الأوفلاين: عدسة الإثبات البصري 2D، والمقطع ثلاثي الأبعاد التفاعلي، ودرج تدقيق بنود جدول الكميات" width="100%">
   </a>
 </p>
 
