@@ -637,3 +637,161 @@ def test_cli_calculate_custom_html_out_and_zip_packaging(tmp_path: Path, capsys:
         znames = set(zf.namelist())
         assert "QTO_Takeoff.xlsx" in znames
         assert "Executive_QTO_Report.html" in znames
+
+
+def test_html_report_review_fixes_loupe_rtl_search_stable_keys_multiplier_and_image_allowlist(tmp_path: Path) -> None:
+    proofs_dir = tmp_path / "proofs"
+    valid_png = str(_make_dummy_png(proofs_dir / "valid_proof.png", (37, 99, 235)))
+    bogus_svg = proofs_dir / "not_raster.svg"
+    bogus_svg.write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+    bogus_txt = proofs_dir / "notes.txt"
+    bogus_txt.write_text("not an image", encoding="utf-8")
+
+    # Single-plan QTOPlanSection with floor_multiplier != 1.0 + em dashes in electrical metadata and unit
+    g1 = QTOGroupSummary(
+        group_key="TYP_LTG",
+        code="26 51 00",
+        title="Typical Floor Luminaires",
+        discipline="Electrical",
+        location_storey="Typical Floor",
+        layer_or_class="E-LTG-TYP",
+        measurement_mode="entity_count",
+        unit="No.\u2014ea",
+        item_count=10,
+        gross_total=10.0,
+        deduction_total=0.0,
+        net_total=10.0,
+        dimension_source="Vector Blocks",
+        decision_source="STRICT_EITL",
+        proof_images=[valid_png, str(bogus_svg), str(bogus_txt)],
+        quantity_provenance="Measured",
+        metadata={
+            "electrical_system": "Normal\u2014Main",
+            "electrical_category": "Fixtures\u2014LED",
+        },
+    )
+    r1 = QTOEntityRow(
+        row_id="RT1",
+        group_key="TYP_LTG",
+        group_title=g1.title,
+        code=g1.code,
+        discipline="Electrical",
+        location_storey="Typical Floor",
+        grid_ref="A-1",
+        room_ref="Office",
+        layer_or_class="E-LTG-TYP",
+        entity_handle_or_id="H100",
+        entity_type="INSERT",
+        measurement_mode="entity_count",
+        count=10.0,
+        length_m=0.0,
+        width_or_thk_m=0.0,
+        height_m=0.0,
+        gross_qty=10.0,
+        deduction_qty=0.0,
+        net_qty=10.0,
+        unit="No.\u2014ea",
+        dimension_source="Vector Blocks",
+        decision_source="STRICT_EITL",
+        quantity_provenance="Measured",
+    )
+    single_mult_plan = QTOPlanSection(
+        plan_id="TYP_ONLY",
+        title="Typical Floors (x4)",
+        tab_name="01_Typical",
+        floor_multiplier=4.0,
+        groups=[g1],
+        ledger_rows=[r1],
+    )
+    res = QTOResult(
+        calculation_id="CALC-REV-FIX",
+        source_files=["/tmp/Typical_Lighting.pdf"],
+        source_sha256="a" * 64,
+        inspection_sha256="b" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CSI_MASTERFORMAT",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=0.1,
+        groups=[g1],
+        ledger_rows=[r1],
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+        plan_sections=[single_mult_plan],
+    )
+    out_html = tmp_path / "QTO_Review_Fixes.html"
+    info = render_qto_html_report(res, out_html, proofs_dir=proofs_dir)
+    raw = out_html.read_text(encoding="utf-8")
+
+    # 8. Defense-in-depth: only allowlisted raster extension (.png) embedded; .svg & .txt rejected
+    assert info["embedded_proofs_count"] == 1
+    assert raw.count("data:image/png;base64,") == 1
+    assert "not_raster.svg" not in raw
+    assert "notes.txt" not in raw
+
+    # 4. Runtime electrical metadata & unit keys stripped of U+2014 em dashes
+    assert "\u2014" not in raw
+    m = re.search(r'<script id="openqto-data" type="application/json">(.*?)</script>', raw, flags=re.DOTALL)
+    assert m is not None
+    payload = json.loads(m.group(1))
+    assert payload["groups"][0]["electrical_system"] == "Normal - Main"
+    assert payload["groups"][0]["electrical_category"] == "Fixtures - LED"
+    assert payload["groups"][0]["building_total"] == 40.0
+    assert payload["groups"][0]["floor_multiplier"] == 4.0
+
+    # 1. Specimen image uses natural layout box matching painted pixels for zoom loupe
+    assert "width: auto;\n  height: auto;\n  max-width: 100%;\n  max-height: 370px;" in raw
+    # 2. Segmented indicator subtracts list.clientLeft with .toFixed(2)
+    assert "(tr.left - lr.left - list.clientLeft).toFixed(2)" in raw
+    assert 'tr.width.toFixed(2) + "px"' in raw
+    # 3. Lightbox mirrors chevrons in RTL and negates ArrowRight/ArrowLeft delta in RTL
+    assert 'html[dir="rtl"] .lb-step-btn svg { transform: scaleX(-1); }' in raw
+    assert 'const rtlSign = document.documentElement.dir === "rtl" ? -1 : 1;' in raw
+    # 5. Arabic BOQ search haystack includes localized discipline, provenance, and electrical labels
+    assert "discLabel(g.discipline)" in raw
+    assert "provLabel(g.provenance)" in raw
+    assert "g.electrical_system_ar" in raw
+    assert "g.electrical_category_ar" in raw
+    # 6. Stable expandedRowKey keyed by GROUP_ENTRIES original index, not filtered index
+    assert "const GROUP_ENTRIES = GROUPS.map((g, origIdx)" in raw
+    assert "const rk = stableKey;" in raw
+    # 7. Single-plan floor_multiplier != 1 renders building_total + (xN) consistently with KPIs
+    assert "const hasAnyMultiplier = isMulti || GROUPS.some" in raw
+    assert "const rowHasMult = Math.abs(Number(g.floor_multiplier || 1) - 1) > 1e-6;" in raw
+    # 8. Print stylesheet overrides --bar-track and --iso-stroke for white paper contrast
+    print_idx = raw.index("@media print")
+    print_block = raw[print_idx : print_idx + 1200]
+    assert "--bar-track: rgba(0, 0, 0, 0.08);" in print_block
+    assert "--iso-stroke: rgba(28, 25, 23, 0.16);" in print_block
+
+    # Multi-plan p_unit_totals also cleans U+2014 out of plan unit keys
+    res_mp = QTOResult(
+        calculation_id="CALC-REV-MP",
+        source_files=["/tmp/MP.pdf"],
+        source_sha256="c" * 64,
+        inspection_sha256="d" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CSI_MASTERFORMAT",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=0.1,
+        groups=[g1, g1],
+        ledger_rows=[r1],
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+        plan_sections=[
+            QTOPlanSection(plan_id="P1", title="Ground", tab_name="01_GF", floor_multiplier=1.0, groups=[g1], ledger_rows=[r1]),
+            QTOPlanSection(plan_id="P2", title="Typical", tab_name="02_TYP", floor_multiplier=3.0, groups=[g1], ledger_rows=[r1]),
+        ],
+    )
+    out_mp = tmp_path / "QTO_Review_MP.html"
+    render_qto_html_report(res_mp, out_mp, proofs_dir=proofs_dir)
+    raw_mp = out_mp.read_text(encoding="utf-8")
+    assert "\u2014" not in raw_mp
+    m_mp = re.search(r'<script id="openqto-data" type="application/json">(.*?)</script>', raw_mp, flags=re.DOTALL)
+    assert m_mp is not None
+    mp_payload = json.loads(m_mp.group(1))
+    assert "No. - ea" in mp_payload["plans"][1]["unit_totals"]
+    assert mp_payload["plans"][1]["unit_totals"]["No. - ea"] == 30.0

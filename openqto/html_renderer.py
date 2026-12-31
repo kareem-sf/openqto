@@ -165,22 +165,26 @@ def _resolve_proof_path(raw_path: str, proofs_dir: Path | None) -> Path | None:
     return None
 
 
+_ALLOWED_INLINE_IMAGE_MIMES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
 def _encode_png_data_uri(path: Path) -> str | None:
     """Base64-encodes a local PNG/JPG/WebP image into an inline data URI."""
     try:
         if not path.is_file():
             return None
+        mime = _ALLOWED_INLINE_IMAGE_MIMES.get(path.suffix.lower())
+        if mime is None:
+            return None
         size = path.stat().st_size
         if size <= 0 or size > _MAX_INLINE_PROOF_BYTES:
             return None
         data = path.read_bytes()
-        ext = path.suffix.lower()
-        if ext in (".jpg", ".jpeg"):
-            mime = "image/jpeg"
-        elif ext == ".webp":
-            mime = "image/webp"
-        else:
-            mime = "image/png"
         b64 = base64.b64encode(data).decode("ascii")
         return f"data:{mime};base64,{b64}"
     except Exception:
@@ -306,8 +310,8 @@ def _build_report_payload(
         floor_mult: float,
     ) -> None:
         meta = grp.metadata or {}
-        e_sys = str(meta.get("electrical_system") or "").strip()
-        e_cat = str(meta.get("electrical_category") or "").strip()
+        e_sys = _clean_text(meta.get("electrical_system") or "")
+        e_cat = _clean_text(meta.get("electrical_category") or "")
         prov = str(grp.quantity_provenance or "Measured").strip()
         if prov not in prov_counts:
             prov = "Calculated"
@@ -351,9 +355,9 @@ def _build_report_payload(
                 (e_cat, unit_str),
                 {
                     "system": e_sys,
-                    "system_ar": _localize_electrical_system(e_sys, is_rtl=True),
+                    "system_ar": _clean_text(_localize_electrical_system(e_sys, is_rtl=True), is_rtl=True),
                     "category": e_cat,
-                    "category_ar": _localize_electrical_category(e_cat, is_rtl=True),
+                    "category_ar": _clean_text(_localize_electrical_category(e_cat, is_rtl=True), is_rtl=True),
                     "unit": unit_str,
                     "groups": 0,
                     "total": 0.0,
@@ -381,13 +385,13 @@ def _build_report_payload(
                 "net_total": net_per_floor,
                 "building_total": building_total,
                 "provenance": prov,
-                "provenance_ar": _localize_quantity_provenance(prov, is_rtl=True),
+                "provenance_ar": _clean_text(_localize_quantity_provenance(prov, is_rtl=True), is_rtl=True),
                 "dimension_source": _clean_text(grp.dimension_source),
                 "decision_source": _clean_text(grp.decision_source),
                 "electrical_system": e_sys,
-                "electrical_system_ar": _localize_electrical_system(e_sys, is_rtl=True) if e_sys else "",
+                "electrical_system_ar": _clean_text(_localize_electrical_system(e_sys, is_rtl=True), is_rtl=True) if e_sys else "",
                 "electrical_category": e_cat,
-                "electrical_category_ar": _localize_electrical_category(e_cat, is_rtl=True) if e_cat else "",
+                "electrical_category_ar": _clean_text(_localize_electrical_category(e_cat, is_rtl=True), is_rtl=True) if e_cat else "",
                 "proof_ids": proof_ids,
                 "total_rows": len(g_rows),
                 "rows": _serialize_rows(g_rows),
@@ -408,9 +412,10 @@ def _build_report_payload(
                     plan_title=psec.title,
                     floor_mult=float(psec.floor_multiplier or 1.0),
                 )
-                if grp.unit:
-                    p_unit_totals[grp.unit] = round(
-                        p_unit_totals[grp.unit] + float(grp.net_total or 0.0) * float(psec.floor_multiplier or 1.0),
+                clean_u = _clean_text(grp.unit)
+                if clean_u:
+                    p_unit_totals[clean_u] = round(
+                        p_unit_totals[clean_u] + float(grp.net_total or 0.0) * float(psec.floor_multiplier or 1.0),
                         4,
                     )
             plans_payload.append(
@@ -1403,7 +1408,9 @@ html[dir="rtl"] .proof-rail-title {
   cursor: zoom-in;
 }
 .specimen-well img {
-  width: 100%;
+  width: auto;
+  height: auto;
+  max-width: 100%;
   max-height: 370px;
   object-fit: contain;
   border-radius: 12px;
@@ -1901,6 +1908,7 @@ footer {
 .lb-step-btn:hover { background-color: rgba(0, 0, 0, 0.82); }
 .lb-prev { inset-inline-start: 8px; }
 .lb-next { inset-inline-end: 8px; }
+html[dir="rtl"] .lb-step-btn svg { transform: scaleX(-1); }
 #lb-img {
   max-height: 100%;
   max-width: 100%;
@@ -1982,6 +1990,8 @@ footer {
     --thead-bg: #F3EFEA;
     --drawer-bg: #FAF8F5;
     --subtotal-bg: #F3EFEA;
+    --bar-track: rgba(0, 0, 0, 0.08);
+    --iso-stroke: rgba(28, 25, 23, 0.16);
     --oq-crescent-start: #1E293B;
     --oq-crescent-end: #0B1120;
     --oq-accent-start: #3B82F6;
@@ -2230,6 +2240,10 @@ _REPORT_JS = r"""
 
   const PROOFS = DATA.proofs || [];
   const GROUPS = DATA.groups || [];
+  const GROUP_ENTRIES = GROUPS.map((g, origIdx) => ({
+    g,
+    stableKey: g.plan_id + "::" + g.group_key + "::" + origIdx,
+  }));
   const PLANS = DATA.plans || [];
 
   function t(key, vars) {
@@ -2392,8 +2406,8 @@ _REPORT_JS = r"""
     const lr = list.getBoundingClientRect();
     const tr = activeEl.getBoundingClientRect();
     if (tr.width <= 0) return;
-    ind.style.transform = "translateX(" + Math.round(tr.left - lr.left) + "px)";
-    ind.style.width = Math.round(tr.width) + "px";
+    ind.style.transform = "translateX(" + (tr.left - lr.left - list.clientLeft).toFixed(2) + "px)";
+    ind.style.width = tr.width.toFixed(2) + "px";
   }
 
   function buildFallbackSchematicSvg() {
@@ -2740,13 +2754,26 @@ _REPORT_JS = r"""
   function renderBoq() {
     const q = state.search.trim().toLowerCase();
     const isMulti = Boolean(DATA.meta && DATA.meta.is_multi_plan);
-    const rows = GROUPS.filter(g => {
+    const hasAnyMultiplier = isMulti || GROUPS.some(g => Math.abs(Number(g.floor_multiplier || 1) - 1) > 1e-6);
+    const rows = GROUP_ENTRIES.filter(({ g }) => {
       if (state.filterDisc !== "ALL" && g.discipline !== state.filterDisc) return false;
       if (state.filterProv !== "ALL" && g.provenance !== state.filterProv) return false;
       if (state.filterPlan !== "ALL" && g.plan_id !== state.filterPlan) return false;
       if (q) {
         const hay = [
-          g.code, g.title, g.discipline, g.electrical_category, g.layer_or_class, g.plan_title, g.dimension_source,
+          g.code,
+          g.title,
+          g.discipline,
+          discLabel(g.discipline),
+          g.provenance,
+          provLabel(g.provenance),
+          g.electrical_system,
+          g.electrical_system_ar,
+          g.electrical_category,
+          g.electrical_category_ar,
+          g.layer_or_class,
+          g.plan_title,
+          g.dimension_source,
           ...(g.rows || []).map(r => r.handle + " " + r.grid_ref + " " + r.room_ref),
         ].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
@@ -2755,7 +2782,7 @@ _REPORT_JS = r"""
     });
 
     const unitTotals = new Map();
-    for (const g of rows) {
+    for (const { g } of rows) {
       if (!g.unit) continue;
       unitTotals.set(g.unit, (unitTotals.get(g.unit) || 0) + Number(g.building_total || 0));
     }
@@ -2770,7 +2797,7 @@ _REPORT_JS = r"""
       ...(isMulti ? [{ lbl: t("colPlan"), cls: "nowrap hide-xs" }] : []),
       { lbl: t("colDisc"), cls: "nowrap hide-xs" },
       { lbl: t("colProv"), cls: "nowrap" },
-      { lbl: isMulti ? t("colTotal") : t("colQty"), cls: "ta-end nowrap" },
+      { lbl: hasAnyMultiplier ? t("colTotal") : t("colQty"), cls: "ta-end nowrap" },
       { lbl: t("colProof"), cls: "ta-end nowrap no-print" },
     ];
     document.getElementById("boq-thead").innerHTML =
@@ -2783,13 +2810,14 @@ _REPORT_JS = r"""
     }
 
     const htmlOut = [];
-    rows.forEach((g, idx) => {
-      const rk = g.plan_id + "::" + g.group_key + "::" + idx;
+    rows.forEach(({ g, stableKey }) => {
+      const rk = stableKey;
       const isOpen = state.expandedRowKey === rk;
       const dotCls = g.provenance === "Measured" ? "dot-primary" : (g.provenance === "Calculated" ? "dot-pass" : "dot-warn");
       const firstProof = (g.proof_ids && g.proof_ids.length) ? g.proof_ids[0] : "";
-      const qtyDisp = fmtQty(isMulti ? g.building_total : g.net_total, g.unit);
-      const multNote = isMulti && Number(g.floor_multiplier || 1) !== 1
+      const rowHasMult = Math.abs(Number(g.floor_multiplier || 1) - 1) > 1e-6;
+      const qtyDisp = fmtQty((isMulti || rowHasMult) ? g.building_total : g.net_total, g.unit);
+      const multNote = rowHasMult
         ? ' <span style="font-size:11px;color:var(--muted)">(x' + esc(g.floor_multiplier) + ")</span>"
         : "";
 
@@ -3134,9 +3162,10 @@ _REPORT_JS = r"""
   document.addEventListener("keydown", e => {
     const modal = document.getElementById("lightbox-modal");
     if (!modal || modal.hidden) return;
+    const rtlSign = document.documentElement.dir === "rtl" ? -1 : 1;
     if (e.key === "Escape") closeLightbox();
-    else if (e.key === "ArrowRight") lbStep(1);
-    else if (e.key === "ArrowLeft") lbStep(-1);
+    else if (e.key === "ArrowRight") lbStep(rtlSign);
+    else if (e.key === "ArrowLeft") lbStep(-rtlSign);
   });
 
   (function initHeaderScroll() {
