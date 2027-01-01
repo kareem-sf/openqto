@@ -47,6 +47,31 @@ except Exception:
 
 _RAPIDOCR_ENGINE: Any = None
 _RAPIDOCR_PROBED = False
+_TESSERACT_LANGS_CACHE: set[str] | None = None
+
+
+def _get_tesseract_langs() -> set[str]:
+    global _TESSERACT_LANGS_CACHE
+    if _TESSERACT_LANGS_CACHE is not None:
+        return _TESSERACT_LANGS_CACHE
+    langs: set[str] = set()
+    try:
+        proc = subprocess.run(
+            ["tesseract", "--list-langs"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for ln in proc.stdout.splitlines()[1:]:
+                tok = ln.strip()
+                if tok:
+                    langs.add(tok)
+    except Exception:
+        pass
+    _TESSERACT_LANGS_CACHE = langs
+    return langs
 
 
 def _get_rapidocr() -> Any:
@@ -218,10 +243,12 @@ def _run_ocr_raw(rgb: np.ndarray) -> tuple[list[tuple[list[list[float]], str, fl
 
     if shutil.which("tesseract") is not None:
         try:
+            tess_langs = _get_tesseract_langs()
+            lang_args = ["-l", "eng+ara"] if ("ara" in tess_langs and "eng" in tess_langs) else (["-l", "ara"] if "ara" in tess_langs else [])
             with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as tmp:
                 Image.fromarray(rgb).save(tmp.name, format="PNG")
                 proc = subprocess.run(
-                    ["tesseract", tmp.name, "stdout", "--psm", "6", "tsv"],
+                    ["tesseract", tmp.name, "stdout", *lang_args, "--psm", "6", "tsv"],
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -349,6 +376,7 @@ def _preprocess_blueprint_image(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray
     med_rgb = np.median(rgb[::8, ::8].reshape(-1, 3), axis=0)
     is_cyanotype = bool(med_rgb[2] > med_rgb[0] + 25.0 and med_rgb.mean() < 165.0)
     had_stamp = False
+    stamp_exclude_deskew: np.ndarray | None = None
 
     work_rgb = rgb.copy()
     if is_cyanotype:
@@ -357,25 +385,54 @@ def _preprocess_blueprint_image(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray
         gray = np.clip((gray - np.percentile(gray, 2)) * (255.0 / max(1.0, np.percentile(gray, 98) - np.percentile(gray, 2))), 0, 255).astype(np.uint8)
         work_rgb = np.stack([gray, gray, gray], axis=2)
     elif HAS_OPENCV and _cv2 is not None:
-        # Suppress vivid & translucent colored review stamps (red/magenta/green) over paper while preserving dark CAD ink!
-        # Use HSV Value (val >= 145 & sat > 75) so vivid stamps like RGB(220, 60, 60) are erased to paper, NOT black walls!
+        # Suppress translucent & bold colored review stamps (red/crimson/magenta/green) over paper while preserving
+        # dark neutral CAD ink underneath the stamp AND wiping anti-aliased stamp border halos before Hough deskew.
+        # Alpha-compositing physics: over paper P, a translucent stamp S lowers min(R,G,B) much faster than max(R,G,B);
+        # over dark CAD ink K, BOTH max(R,G,B) and min(R,G,B) drop sharply below the stamp-over-paper reference.
         hsv = _cv2.cvtColor(work_rgb, _cv2.COLOR_RGB2HSV)
         sat = hsv[:, :, 1]
-        val = hsv[:, :, 2]
+        max_ch = work_rgb.max(axis=2)
         min_ch = work_rgb.min(axis=2)
-        stamp_on_paper = (sat > 75) & (val >= 145)
-        stamp_on_ink = (sat > 75) & (val < 135)
-        stamp_frac = float(stamp_on_paper.mean())
-        if 0.002 <= stamp_frac <= 0.25:
+        chroma = max_ch.astype(np.int16) - min_ch.astype(np.int16)
+        strong_stamp = (chroma >= 35) & (sat > 50)
+        stamp_frac = float(strong_stamp.mean())
+        if 0.001 <= stamp_frac <= 0.30:
             had_stamp = True
+            paper_val = float(np.median(med_rgb))
             bg_fill = np.clip(med_rgb, 200, 255).astype(np.uint8)
-            work_rgb[stamp_on_paper] = bg_fill
-            # Neutralize tinted dark ink underneath translucent stamps back to clean grayscale dark ink
-            if np.any(stamp_on_ink):
-                ink_gray = min_ch[stamp_on_ink]
-                work_rgb[stamp_on_ink, 0] = ink_gray
-                work_rgb[stamp_on_ink, 1] = ink_gray
-                work_rgb[stamp_on_ink, 2] = ink_gray
+            # Sample core high-chroma stamp interior (ignoring pale anti-aliased fringes) to recover true stamp-on-paper color
+            chroma_core_thr = float(np.percentile(chroma[strong_stamp], 55))
+            core_stamp = strong_stamp & (chroma >= chroma_core_thr)
+            ref_mask = core_stamp if int(core_stamp.sum()) >= 50 else strong_stamp
+            max_ref = float(np.median(max_ch[ref_mask]))
+            min_ref = float(np.median(min_ch[ref_mask]))
+            slope_ref = max(0.0, (paper_val - max_ref) / max(1.0, paper_val - min_ref))
+
+            # Candidate colored stamp pixels (including softer anti-aliased edges)
+            colored_cand = (chroma >= 16) & (sat > 22)
+            expected_paper_max = paper_val - slope_ref * (paper_val - min_ch.astype(np.float32))
+            ink_min_cap = min(60.0, min_ref * 0.60, max(18.0, min_ref - 16.0))
+            # Dark CAD ink underneath a translucent stamp drives min_ch <= ink_min_cap AND max_ch well below stamp-on-paper
+            ink_under_stamp = colored_cand & (
+                ((max_ch.astype(np.float32) < (max_ref - 18.0)) & (min_ch.astype(np.float32) <= ink_min_cap))
+                | ((max_ch.astype(np.float32) < (expected_paper_max - 26.0)) & (min_ch.astype(np.float32) <= ink_min_cap))
+            )
+            stamp_on_paper = colored_cand & (~ink_under_stamp)
+
+            # Expand paper-stamp mask by 2px to strip anti-aliased border halos without touching dark neutral CAD ink
+            neutral_dark_ink = (max_ch < min(145, max(95, int(max_ref) - 16))) & (chroma < 20)
+            halo_dil = _cv2.dilate(stamp_on_paper.astype(np.uint8), np.ones((5, 5), np.uint8), iterations=1) > 0
+            halo_erase = halo_dil & (~ink_under_stamp) & (~neutral_dark_ink) & ((chroma >= 6) | (max_ch >= 160))
+
+            work_rgb[stamp_on_paper | halo_erase] = bg_fill
+            # Neutralize tinted dark CAD ink underneath translucent stamps back to clean dark grayscale ink
+            if np.any(ink_under_stamp):
+                ink_gray = np.minimum(min_ch[ink_under_stamp], np.uint8(60))
+                work_rgb[ink_under_stamp, 0] = ink_gray
+                work_rgb[ink_under_stamp, 1] = ink_gray
+                work_rgb[ink_under_stamp, 2] = ink_gray
+            # Mask colored stamp footprint out of Hough deskew edge map so rotated stamp borders can never hijack skew
+            stamp_exclude_deskew = _cv2.dilate(colored_cand.astype(np.uint8), np.ones((7, 7), np.uint8), iterations=1) > 0
 
     if not HAS_OPENCV or _cv2 is None:
         gray = work_rgb.mean(axis=2).astype(np.uint8)
@@ -388,6 +445,8 @@ def _preprocess_blueprint_image(rgb: np.ndarray) -> tuple[np.ndarray, np.ndarray
 
     # Estimate fine skew angle using Hough lines weighted by segment length
     edges = _cv2.Canny(gray, 50, 150)
+    if stamp_exclude_deskew is not None:
+        edges[stamp_exclude_deskew] = 0
     lines = _cv2.HoughLinesP(edges, 1.0, math.pi / 720.0, threshold=80, minLineLength=max(40, w // 14), maxLineGap=10)
     skew_deg = 0.0
     if lines is not None and len(lines) >= 2:
@@ -679,6 +738,196 @@ def _extract_raster_dim_anchors(
     return anchors
 
 
+def _reconstruct_double_line_wall_mask(
+    binary: np.ndarray,
+    paper_w_mm: float,
+    paper_h_mm: float,
+) -> np.ndarray:
+    """Reconstructs a solid wall mask from unfilled double-line architectural walls without erasing thin 0.25-0.60mm strokes."""
+    h_px, w_px = binary.shape
+    out_mask = np.zeros_like(binary)
+    if not HAS_OPENCV or _cv2 is None:
+        return out_mask
+    mm_per_px_x = paper_w_mm / max(1, w_px)
+    mm_per_px_y = paper_h_mm / max(1, h_px)
+    px_per_mm = 1.0 / max(1e-6, (mm_per_px_x + mm_per_px_y) * 0.5)
+
+    # Thin-stroke-safe speckle & text denoising via connected components (preserves 2-4px hollow wall outlines)
+    n_cc, cc_labels, cc_stats, _ = _cv2.connectedComponentsWithStats(binary, connectivity=8)
+    thin_ink = np.zeros_like(binary)
+    min_speckle_px = max(4, round(px_per_mm * 0.6))
+    min_line_span_px = max(12, round(px_per_mm * 10.0))
+    scale_bar_y_cut = int(h_px * 0.65)
+    max_scale_bar_h_px = round(px_per_mm * 6.5)
+    for lbl in range(1, n_cc):
+        area = int(cc_stats[lbl, _cv2.CC_STAT_AREA])
+        bw = int(cc_stats[lbl, _cv2.CC_STAT_WIDTH])
+        bh = int(cc_stats[lbl, _cv2.CC_STAT_HEIGHT])
+        by = int(cc_stats[lbl, _cv2.CC_STAT_TOP])
+        if area < min_speckle_px or max(bw, bh) < min_line_span_px:
+            continue
+        # Exclude bottom-margin graphic scale bars (narrow horizontal alternating strips)
+        if by >= scale_bar_y_cut and min(bw, bh) <= max_scale_bar_h_px:
+            continue
+        thin_ink[cc_labels == lbl] = 255
+
+    if int(thin_ink.sum()) == 0:
+        return out_mask
+
+    hlines = _cv2.HoughLinesP(
+        thin_ink,
+        1.0,
+        math.pi / 360.0,
+        threshold=max(16, round(px_per_mm * 6.0)),
+        minLineLength=max(16, round(px_per_mm * 7.0)),
+        maxLineGap=max(4, round(px_per_mm * 2.2)),
+    )
+    if hlines is None:
+        return out_mask
+
+    raw_by_ang: dict[int, list[tuple[float, float, float, float, float]]] = {}
+    for ln in np.asarray(hlines).reshape(-1, 4):
+        x1 = float(ln[0]) * mm_per_px_x
+        y1 = paper_h_mm - float(ln[1]) * mm_per_px_y
+        x2 = float(ln[2]) * mm_per_px_x
+        y2 = paper_h_mm - float(ln[3]) * mm_per_px_y
+        dx, dy = x2 - x1, y2 - y1
+        slen = math.hypot(dx, dy)
+        if slen < 5.0:
+            continue
+        if abs(dy) <= slen * 0.04:
+            theta = 0.0
+            ym = 0.5 * (y1 + y2)
+            y1 = y2 = ym
+        elif abs(dx) <= slen * 0.04:
+            theta = math.pi * 0.5
+            xm = 0.5 * (x1 + x2)
+            x1 = x2 = xm
+        else:
+            theta = math.atan2(dy, dx) % math.pi
+            if abs(theta - math.pi) < 0.04:
+                theta = 0.0
+        ux, uy = math.cos(theta), math.sin(theta)
+        rho = -x1 * uy + y1 * ux
+        t1 = x1 * ux + y1 * uy
+        t2 = x2 * ux + y2 * uy
+        tmin, tmax = (t1, t2) if t1 <= t2 else (t2, t1)
+        raw_by_ang.setdefault(round(theta / 0.04), []).append((rho, tmin, tmax, ux, uy))
+
+    if not raw_by_ang:
+        return out_mask
+
+    # Merge collinear Hough fragments along each wall face (collapses 0.3-0.6mm pen-thickness double edges into 1 face)
+    by_ang: dict[int, list[tuple[float, float, float, float, float]]] = {}
+    for a_key, segs_a in raw_by_ang.items():
+        segs_a.sort(key=lambda s: s[0])
+        rho_clusters: list[list[tuple[float, float, float, float, float]]] = []
+        for s in segs_a:
+            if rho_clusters:
+                mean_r = sum(x[0] for x in rho_clusters[-1]) / len(rho_clusters[-1])
+                if abs(s[0] - mean_r) <= 0.70:
+                    rho_clusters[-1].append(s)
+                    continue
+            rho_clusters.append([s])
+        merged_a: list[tuple[float, float, float, float, float]] = []
+        for cl in rho_clusters:
+            tot_w = sum(max(1e-3, x[2] - x[1]) for x in cl)
+            rho_avg = sum(x[0] * max(1e-3, x[2] - x[1]) for x in cl) / tot_w
+            ux, uy = cl[0][3], cl[0][4]
+            ivs = sorted((x[1], x[2]) for x in cl)
+            cs, ce = ivs[0]
+            for ns, ne in ivs[1:]:
+                if ns <= ce + 2.5:
+                    ce = max(ce, ne)
+                else:
+                    if ce - cs >= 5.0:
+                        merged_a.append((rho_avg, cs, ce, ux, uy))
+                    cs, ce = ns, ne
+            if ce - cs >= 5.0:
+                merged_a.append((rho_avg, cs, ce, ux, uy))
+        if len(merged_a) >= 2:
+            by_ang[a_key] = merged_a
+
+    min_thk_mm, max_thk_mm = 0.9, 6.5
+    filled_any = False
+    for group in by_ang.values():
+        n_g = len(group)
+        if n_g < 2:
+            continue
+        cand_pairs: list[tuple[float, float, int, int]] = []
+        for i in range(n_g):
+            rho_i, s_i, e_i, _uxi, _uyi = group[i]
+            for j in range(i + 1, n_g):
+                rho_j, s_j, e_j, _uxj, _uyj = group[j]
+                dist = abs(rho_j - rho_i)
+                if not (min_thk_mm <= dist <= max_thk_mm):
+                    continue
+                ov_len = min(e_i, e_j) - max(s_i, s_j)
+                if ov_len >= max(4.0, dist * 1.2):
+                    cand_pairs.append((dist, -ov_len, i, j))
+        cand_pairs.sort()
+        # Track covered along-wall intervals per face so one outer face can pair with multiple room inner faces
+        used_intervals: dict[int, list[tuple[float, float]]] = {}
+
+        def _cov_frac(idx_f: int, a: float, b: float, _used: dict[int, list[tuple[float, float]]] = used_intervals) -> float:
+            ivs = _used.get(idx_f)
+            if not ivs:
+                return 0.0
+            ov_acc = sum(max(0.0, min(b, iv_b) - max(a, iv_a)) for iv_a, iv_b in ivs)
+            return ov_acc / max(1e-6, b - a)
+
+        for dist, _neg_ov, i, j in cand_pairs:
+            rho_i, s_i, e_i, ux, uy = group[i]
+            rho_j, s_j, e_j, _uxj, _uyj = group[j]
+            s_ov = max(s_i, s_j)
+            e_ov = min(e_i, e_j)
+            if e_ov - s_ov < 4.0:
+                continue
+            # Skip if this exact interval on BOTH faces is already covered by a closer pair
+            if _cov_frac(i, s_ov, e_ov) > 0.75 and _cov_frac(j, s_ov, e_ov) > 0.75:
+                continue
+            used_intervals.setdefault(i, []).append((s_ov, e_ov))
+            used_intervals.setdefault(j, []).append((s_ov, e_ov))
+
+            # Extend up to one wall thickness along any overhanging corner face so L/T corners seal cleanly
+            s_min = min(s_i, s_j)
+            e_max = max(e_i, e_j)
+            s_fill = max(s_min, s_ov - dist * 1.05) if (s_ov - s_min) > 0.25 * dist else (s_ov - dist * 0.25)
+            e_fill = min(e_max, e_ov + dist * 1.05) if (e_max - e_ov) > 0.25 * dist else (e_ov + dist * 0.25)
+            quad_mm = [
+                (-rho_i * uy + s_fill * ux, rho_i * ux + s_fill * uy),
+                (-rho_i * uy + e_fill * ux, rho_i * ux + e_fill * uy),
+                (-rho_j * uy + e_fill * ux, rho_j * ux + e_fill * uy),
+                (-rho_j * uy + s_fill * ux, rho_j * ux + s_fill * uy),
+            ]
+            pts_px = np.array(
+                [
+                    [
+                        max(0, min(w_px - 1, round(qx / mm_per_px_x))),
+                        max(0, min(h_px - 1, round((paper_h_mm - qy) / mm_per_px_y))),
+                    ]
+                    for qx, qy in quad_mm
+                ],
+                dtype=np.int32,
+            )
+            _cv2.fillConvexPoly(out_mask, pts_px, 255)
+            filled_any = True
+
+    if not filled_any:
+        return out_mask
+    # Keep only significant connected wall structures (suppress any tiny stray false-paired fragments)
+    n_cc2, cc_lbl2, cc_st2, _ = _cv2.connectedComponentsWithStats(out_mask, connectivity=8)
+    filtered = np.zeros_like(out_mask)
+    min_span = round(px_per_mm * 18.0)
+    min_minor = round(px_per_mm * 6.0)
+    for lbl in range(1, n_cc2):
+        bw = int(cc_st2[lbl, _cv2.CC_STAT_WIDTH])
+        bh = int(cc_st2[lbl, _cv2.CC_STAT_HEIGHT])
+        if max(bw, bh) >= min_span and min(bw, bh) >= min_minor:
+            filtered[cc_lbl2 == lbl] = 255
+    return filtered
+
+
 def _extract_raster_walls_and_rooms(
     binary: np.ndarray,
     paper_w_mm: float,
@@ -694,8 +943,7 @@ def _extract_raster_walls_and_rooms(
     mm_per_px_y = paper_h_mm / max(1, h_px)
     px_per_mm = 1.0 / max(1e-6, (mm_per_px_x + mm_per_px_y) * 0.5)
 
-    # Exclude bottom title/scale-bar margin (bottom 18% of sheet) from structural wall mask if walls reside above
-    # First isolate thick ink strokes (>= ~1.1mm paper thickness) using morphological opening so thin dim/text lines vanish!
+    # First isolate solid filled walls (>= ~1.1mm paper thickness) using morphological opening so thin dim/text lines vanish
     k_sz = max(3, round(px_per_mm * 1.05) | 1)
     kernel = np.ones((k_sz, k_sz), np.uint8)
     wall_mask = _cv2.morphologyEx(binary, _cv2.MORPH_OPEN, kernel)
@@ -710,6 +958,10 @@ def _extract_raster_walls_and_rooms(
         # Exclude narrow horizontal scale bars (height < 6mm)
         if max(bw, bh) >= min_wall_span_px and min(bw, bh) >= round(px_per_mm * 6.0):
             clean_walls[cc_labels == lbl] = 255
+
+    # Fallback for unfilled double-line architectural walls (0.25-0.60mm pen strokes erased by solid-poche opening)
+    if int(clean_walls.sum()) == 0:
+        clean_walls = _reconstruct_double_line_wall_mask(binary, paper_w_mm, paper_h_mm)
 
     if int(clean_walls.sum()) == 0:
         return [], clean_walls
