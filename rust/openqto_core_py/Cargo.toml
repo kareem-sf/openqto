@@ -1,0 +1,16 @@
+[package]
+name = "openqto_core_py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "PyO3/maturin Python bindings for openqto_core"
+
+[lib]
+name = "_openqto_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+openqto_core = { path = "../openqto_core" }
+pyo3 = { version = "0.30", features = ["abi3-py310", "extension-module"] }

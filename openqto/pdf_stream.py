@@ -28,6 +28,7 @@ from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
 
 from ._geom_compat import HAS_SHAPELY, LineString, MultiPolygon, Polygon, box
+from ._rust_core import HAS_RUST_CORE, rust_tokenize_pdf_chunk_with_parens
 from .geometry_ops import ExtractedGeomItem, assemble_compound_polygon
 
 PT_TO_MM = 25.4 / 72.0
@@ -376,6 +377,17 @@ def _tokenize_pdf_chunk_with_parens(raw_bytes: bytes, start: int, end_target: in
 def _iter_token_chunks(raw_bytes: bytes) -> Iterator[list[bytes]]:
     """Yields token lists in bounded ~32 KB chunks without splitting literal/hex strings or comments."""
     n = len(raw_bytes)
+    if HAS_RUST_CORE and rust_tokenize_pdf_chunk_with_parens is not None:
+        pos = 0
+        while pos < n:
+            end = min(n, pos + _TOKEN_CHUNK_BYTES)
+            chunk_toks, last_end = rust_tokenize_pdf_chunk_with_parens(raw_bytes, pos, end)
+            if chunk_toks:
+                yield chunk_toks
+            if last_end <= pos:
+                break
+            pos = last_end
+        return
     has_paren = b"(" in raw_bytes
     if n <= _TOKEN_CHUNK_BYTES:
         if has_paren:
