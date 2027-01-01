@@ -95,6 +95,23 @@ COVER_INDEX_RE = re.compile(
 # True NTS markers only: NEVER match standard legal boilerplate "DO NOT SCALE DRAWING" printed on scaled plans!
 NTS_RE = re.compile(r"(?:\bN\.?\s*T\.?\s*S\.?\b|\bNOT\s+TO\s+SCALE\b|\bNO\s+SCALE\b|بدون\s+مقياس|غير\s+خاضع\s+للمقياس)", re.IGNORECASE)
 IMPERIAL_STACKED_FRAC_RE = re.compile(r"(\d+'\-\d{1,2})\s*(\d)\s+(\d)\"")
+# Collapse spurious spaces around '/' inside electrical circuit/panel tags (e.g. '8Y/ NDB-L1', '1R / DB-GF-01')
+_TAG_SLASH_SPACE_RE = re.compile(
+    r"\b((?:[A-Z]{0,3}\d{1,3}\s*[RYB]?)|(?:(?:N|E|EM|L|P|S|M|C)?(?:DB|CBS|PNL|PP|LP|SMDB|MDB)[A-Z0-9\-_]*))"
+    r"\s*/\s*"
+    r"((?:(?:N|E|EM|L|P|S|M|C)?(?:DB|CBS|PNL|PP|LP|SMDB|MDB)[A-Z0-9\-_]*)|(?:[A-Z]{0,3}\d{1,3}\s*[RYB]?))\b",
+    re.IGNORECASE,
+)
+
+
+def _collapse_tag_delimiter_spaces(text: str, *, is_rotated: bool = False) -> str:
+    """Collapses spurious PDF kerning spaces around '/' in circuit/panel tags without altering normal prose hyphens."""
+    s = _TAG_SLASH_SPACE_RE.sub(r"\1/\2", text)
+    if is_rotated:
+        # Collapse one-sided kerning space right before or right after a dash/slash/colon (e.g. "EDB-GF -01", "8Y/ NDB-L1")
+        s = re.sub(r"([A-Za-z0-9])\s+([-/:])([A-Za-z0-9])", r"\1\2\3", s)
+        s = re.sub(r"([A-Za-z0-9])([-/:])\s+([A-Za-z0-9])", r"\1\2\3", s)
+    return s
 
 
 def _fix_imperial_stacked_fractions(text: str) -> str:
@@ -135,9 +152,9 @@ def _angle_diff_deg(a: float, b: float) -> float:
 
 
 def _stitch_rotated_text_spans(spans: list[PDFTextSpan]) -> list[PDFTextSpan]:
-    """Reassembles rotated (e.g. +-45 deg) PDF text fragments split across Tm/newline breaks along their baseline vector.
+    """Reassembles rotated (e.g. +-45 deg, plus 90/270 deg pypdf_pure) PDF text fragments split across Tm breaks.
 
-    Strictly leaves orthogonal (0/90/180/270 deg) spans untouched to preserve 0.000% parity on standard tables/plans.
+    Leaves horizontal (0/180 deg) and pypdfium2 orthogonal spans untouched to preserve 0.000% parity on tables/plans.
     """
     if len(spans) < 2:
         return spans
@@ -145,7 +162,10 @@ def _stitch_rotated_text_spans(spans: list[PDFTextSpan]) -> list[PDFTextSpan]:
     ortho: list[tuple[int, PDFTextSpan]] = []
     diag: list[tuple[int, PDFTextSpan]] = []
     for idx, sp in enumerate(spans):
-        if _is_diagonal_angle(sp.angle_deg) and sp.text.strip():
+        is_vert_pypdf = sp.source == "pypdf_pure" and (
+            abs(sp.angle_deg - 90.0) <= 6.0 or abs(sp.angle_deg - 270.0) <= 6.0
+        )
+        if (_is_diagonal_angle(sp.angle_deg) or is_vert_pypdf) and sp.text.strip():
             diag.append((idx, sp))
         else:
             ortho.append((idx, sp))
@@ -249,8 +269,8 @@ def _stitch_rotated_text_spans(spans: list[PDFTextSpan]) -> list[PDFTextSpan]:
     merged_diag: list[tuple[int, PDFTextSpan]] = []
     for ch in chains:
         base_sp: PDFTextSpan = ch["sp"]
-        # Collapse spurious kerning space right before a dash/slash inside panel/circuit IDs (e.g. "EDB-G -01" -> "EDB-G-01")
-        clean_raw = re.sub(r"([A-Za-z0-9])\s+([-/:])\s*([A-Za-z0-9])", r"\1\2\3", ch["raw_text"]).strip()
+        # Collapse spurious kerning spaces around dash/slash inside panel/circuit IDs (e.g. "DB-GF -01" -> "DB-GF-01", "8Y/ NDB-L1" -> "8Y/NDB-L1")
+        clean_raw = _collapse_tag_delimiter_spaces(ch["raw_text"], is_rotated=True).strip()
         clean_raw = _fix_imperial_stacked_fractions(clean_raw)
         dec = normalize_pdf_text(clean_raw)
         merged_diag.append(
@@ -390,7 +410,10 @@ def _extract_spans_pypdfium2(
                 dux, duy = math.cos(rad), math.sin(rad)
             else:
                 char_size_mm = max(0.8, (x1 - x0) if is_vert else (y1 - y0))
-                ang_out = 90.0 if is_vert else 0.0
+                if is_vert:
+                    ang_out = 270.0 if abs(non_ws[0][5] - 270.0) <= 6.0 else 90.0
+                else:
+                    ang_out = 180.0 if abs(non_ws[0][5] - 180.0) <= 6.0 else 0.0
                 dux, duy = (0.0, 1.0) if is_vert else (1.0, 0.0)
 
             # Build string preserving explicit spaces and inserting space only on true word gaps (>= 0.45 * char_size_mm)
@@ -408,11 +431,14 @@ def _extract_spans_pypdfium2(
                         ccx, ccy = (cx0 + cx1) * 0.5, (cy0 + cy1) * 0.5
                         step_d = (ccx - pcx) * dux + (ccy - pcy) * duy
                         gap = max(0.0, step_d - char_size_mm * 0.72)
+                        gap_thr = char_size_mm * (0.95 if (prev_c[0] in ("/", "-") or ch in ("/", "-")) else 0.45)
                     elif is_vert:
                         gap = max(0.0, cy0 - prev_c[4], prev_c[2] - cy1)
+                        gap_thr = char_size_mm * 0.45
                     else:
                         gap = max(0.0, cx0 - prev_c[3], prev_c[1] - cx1)
-                    if gap > char_size_mm * 0.45 and out_s and out_s[-1] != " ":
+                        gap_thr = char_size_mm * 0.45
+                    if gap > gap_thr and out_s and out_s[-1] != " ":
                         out_s.append(" ")
                 out_s.append(ch)
                 prev_c = item_c
@@ -420,6 +446,7 @@ def _extract_spans_pypdfium2(
             raw_s = "".join(out_s).strip()
             raw_s = re.sub(r"\s{2,}", " ", raw_s)
             if raw_s:
+                raw_s = _collapse_tag_delimiter_spaces(raw_s, is_rotated=is_diag)
                 raw_s = _fix_imperial_stacked_fractions(raw_s)
                 dec = normalize_pdf_text(raw_s)
                 first_c = non_ws[0]
@@ -600,19 +627,15 @@ def _extract_compact_text_stream_bytes(page: Any) -> bytes:
     for chunk in _iter_content_streams(page.get("/Contents")):
         has_bt = b"BT" in chunk
         has_cm = b"cm" in chunk
-        if not in_bt:
-            if not has_bt and not has_cm and (b"q" not in chunk and b"Q" not in chunk):
-                prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
-                continue
-            # Safe fast-skip when NO BT and NO cm exist in this chunk and CTM/stack are clean
-            if not has_bt and not has_cm and not stack and ctm == ident and chunk.count(b"q") == chunk.count(b"Q"):
-                prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
-                continue
+        has_qq = (b"q" in chunk) or (b"Q" in chunk)
+        if not in_bt and not has_bt and not has_cm and not has_qq:
+            prev_tail = chunk[-160:] if len(chunk) >= 160 else (prev_tail + b" " + chunk)[-160:]
+            continue
 
-        # When this chunk has NO cm and CTM/stack are identity, scan lexically ONLY for BT/ET (skips 100k+ path q/Q!)
+        # Only use BT-only lexical scanner when no cm and no q/Q bytes exist (prevents literal '(Qty)' from breaking q/Q balance!)
         lex_re = (
             _PDF_BT_ONLY_LEX_RE
-            if (not has_cm and not stack and ctm == ident and chunk.count(b"q") == chunk.count(b"Q"))
+            if (not has_cm and not has_qq and not stack and ctm == ident)
             else _PDF_LEX_TOKEN_RE
         )
         pos = 0
@@ -699,6 +722,15 @@ def _extract_spans_pypdf_fallback(
     mat, _, _ = build_page_to_upright_mm_matrix(crop_box_pt, user_unit=user_unit, rotate_deg=rotate_deg)
     spans: list[PDFTextSpan] = []
     op_queue: deque[tuple[float, float, list[float], list[float], int]] = deque()
+    cur_tf_size: list[float] = [10.0]
+    tf_stack: list[float] = []
+
+    def _piece_non_ws_len(piece: Any) -> int:
+        if isinstance(piece, bytes):
+            return sum(1 for b in piece if b not in (32, 9, 10, 13, 0))
+        if isinstance(piece, str):
+            return sum(1 for ch in piece if not ch.isspace() and ch != "\x00")
+        return 0
 
     def _op_non_ws_len(op: bytes, operands: Any) -> int:
         pieces: list[Any] = []
@@ -708,15 +740,77 @@ def _extract_spans_pypdf_fallback(
             pieces = [operands[2]]
         elif op == b"TJ" and operands and isinstance(operands[0], (list, tuple)):
             pieces = [el for el in operands[0] if isinstance(el, (str, bytes))]
-        total_non_ws = 0
-        for p in pieces:
-            if isinstance(p, bytes):
-                total_non_ws += sum(1 for b in p if b not in (32, 9, 10, 13, 0))
-            elif isinstance(p, str):
-                total_non_ws += sum(1 for ch in p if not ch.isspace() and ch != "\x00")
-        return total_non_ws
+        return sum(_piece_non_ws_len(p) for p in pieces)
 
     def _visitor_before(op: Any, operands: Any, cm: list[float], tm: list[float]) -> None:
+        if op == b"q":
+            tf_stack.append(cur_tf_size[0])
+            return
+        if op == b"Q":
+            if tf_stack:
+                cur_tf_size[0] = tf_stack.pop()
+            return
+        if op == b"Tf" and len(operands) >= 2:
+            try:
+                fs_v = abs(float(operands[1]))
+                if math.isfinite(fs_v) and fs_v > 0.0:
+                    cur_tf_size[0] = fs_v
+            except (TypeError, ValueError):
+                pass
+            return
+        if op == b"TJ" and operands and isinstance(operands[0], (list, tuple)):
+            # Split TJ arrays on large kerning column jumps (abs(num) >= 1500 thousandths of em = >= 1.5 em)
+            arr = operands[0]
+            has_big_kern = False
+            for el in arr:
+                if not isinstance(el, (str, bytes)):
+                    try:
+                        if abs(float(el)) >= 1500.0:
+                            has_big_kern = True
+                            break
+                    except (TypeError, ValueError):
+                        pass
+            if has_big_kern:
+                cm_f = [float(v) for v in cm]
+                tm_f = [float(v) for v in tm]
+                tf_pt = cur_tf_size[0]
+                adv_em = 0.0
+                seg_start_em = 0.0
+                seg_nlen = 0
+
+                def _push_tj_seg() -> None:
+                    nonlocal seg_nlen
+                    if seg_nlen <= 0:
+                        return
+                    du = seg_start_em * tf_pt
+                    t_x = tm_f[4] + du * tm_f[0]
+                    t_y = tm_f[5] + du * tm_f[1]
+                    stx = t_x * cm_f[0] + t_y * cm_f[2] + cm_f[4]
+                    sty = t_x * cm_f[1] + t_y * cm_f[3] + cm_f[5]
+                    op_queue.append((stx, sty, cm_f, tm_f, seg_nlen))
+                    seg_nlen = 0
+
+                for el in arr:
+                    if isinstance(el, (str, bytes)):
+                        n_el = _piece_non_ws_len(el)
+                        if seg_nlen == 0 and n_el > 0:
+                            seg_start_em = adv_em
+                        seg_nlen += n_el
+                        adv_em += len(el) * 0.52
+                    else:
+                        try:
+                            kern = float(el)
+                        except (TypeError, ValueError):
+                            continue
+                        if not math.isfinite(kern):
+                            continue
+                        if abs(kern) >= 1500.0 and seg_nlen > 0:
+                            _push_tj_seg()
+                        adv_em += -kern / 1000.0
+                        if seg_nlen == 0:
+                            seg_start_em = adv_em
+                _push_tj_seg()
+                return
         if op in (b"Tj", b"TJ", b"'", b'"'):
             nlen = _op_non_ws_len(op, operands)
             if nlen > 0:
@@ -743,19 +837,17 @@ def _extract_spans_pypdf_fallback(
         vy = mat[1] * ta + mat[3] * tb
         hx = mat[0] * tc + mat[2] * td
         hy = mat[1] * tc + mat[3] * td
+        if not all(math.isfinite(v) for v in (ox, oy, vx, vy, hx, hy)):
+            return
         vlen = math.hypot(vx, vy)
         hlen = math.hypot(hx, hy)
         ang_deg = math.degrees(math.atan2(vy, vx)) % 360.0 if vlen > 1e-6 else 0.0
         fs_raw = abs(float(font_size or 8.0))
-        if vlen > 1e-6 and (
-            _is_diagonal_angle(ang_deg)
-            or abs(ta) < abs(tb)
-            or (abs(ang_deg - 90.0) <= 6.0)
-            or (abs(ang_deg - 270.0) <= 6.0)
-            or rotate_deg != 0
-        ):
+        if vlen > 1e-6:
+            # Always transform all 4 glyph-box corners through the full affine text matrix (handles 0, +-45, 90, 180, 270, & Y-mirrored CTM!)
             h_mm = max(0.8, (hlen if hlen > 1e-6 else vlen) * fs_raw)
-            adv_mm = max(h_mm * 0.48, len(s_clean) * h_mm * 0.56)
+            w_unit_mm = max(0.8, vlen * fs_raw)
+            adv_mm = max(w_unit_mm * 0.48, len(s_clean) * w_unit_mm * 0.52)
             ux = vx / vlen
             uy = vy / vlen
             nx, ny = (hx / hlen, hy / hlen) if hlen > 1e-6 else (-uy, ux)
@@ -775,7 +867,8 @@ def _extract_spans_pypdf_fallback(
             ux0, uy0, ux1, uy1 = _transform_bbox_with_matrix(tx, ty, tx + w_pt, ty + fs_pt, mat)
             h_mm = max(0.8, fs_pt * user_unit * PT_TO_MM)
             adv_mm = max(0.5, ux1 - ux0)
-        s_fixed = _fix_imperial_stacked_fractions(s_clean)
+        s_fixed = _collapse_tag_delimiter_spaces(s_clean, is_rotated=_is_diagonal_angle(ang_deg))
+        s_fixed = _fix_imperial_stacked_fractions(s_fixed)
         dec = normalize_pdf_text(s_fixed)
         spans.append(
             PDFTextSpan(
@@ -1241,7 +1334,7 @@ def reconstruct_pdf_schedules(
         return sub_tokens >= max(1, math.ceil(len(non_empty) * 0.75))
 
     grid_bubble_re = re.compile(r"^(?:[A-Z]{1,2}|\d{1,2})$")
-    bordered_candidates: list[tuple[float, Polygon, ExtractedSchedule]] = []
+    bordered_candidates: list[tuple[float, Polygon, ExtractedSchedule, int]] = []
 
     for entries in span_groups.values():
         if len(entries) < 3:
@@ -1305,7 +1398,7 @@ def reconstruct_pdf_schedules(
 
         # Collect cell texts (preserving top-to-bottom, left-to-right reading order; split multi-word spans straddling column lines!)
         cell_spans: dict[tuple[int, int], list[tuple[float, float, str]]] = defaultdict(list)
-        titles_above: list[tuple[float, str]] = []
+        titles_above: list[tuple[float, float, str]] = []
         footer_titles: list[tuple[float, str]] = []
         for sp in spans:
             if not sp.is_readable:
@@ -1314,7 +1407,7 @@ def reconstruct_pdf_schedules(
             if not txt_s:
                 continue
             if xs[0] - 5 <= sp.cx_mm <= xs[-1] + 5 and ymax < sp.cy_mm <= ymax + max(25.0, h * 0.30):
-                titles_above.append((sp.cy_mm, txt_s))
+                titles_above.append((sp.cy_mm, sp.x0_mm, txt_s))
                 continue
             if xs[0] - 5 <= sp.cx_mm <= xs[-1] + 5 and ymin - 35.0 <= sp.cy_mm < ymin:
                 footer_titles.append((sp.cy_mm, txt_s))
@@ -1399,8 +1492,21 @@ def reconstruct_pdf_schedules(
             data_start_r += 1
 
         headers = _disambig_grid_headers(hdr_cells)
-        # Construct title from table banner rows + above-table title lines (preferring panel/schedule banners!)
-        titles_above_sorted = [t for _, t in sorted(titles_above, key=lambda p: p[0])]
+        # Construct title from table banner rows + co-linear above-table title lines (sorted left-to-right on each baseline!)
+        above_line_groups: list[tuple[float, list[tuple[float, str]]]] = []
+        for cy_t, x0_t, txt_t in sorted(titles_above, key=lambda p: (p[0], p[1])):
+            placed_t = False
+            for ly_t, l_items_t in above_line_groups:
+                if abs(cy_t - ly_t) <= 3.5:
+                    l_items_t.append((x0_t, txt_t))
+                    placed_t = True
+                    break
+            if not placed_t:
+                above_line_groups.append((cy_t, [(x0_t, txt_t)]))
+        titles_above_sorted = [
+            " ".join(t for _, t in sorted(l_items_t, key=lambda p: p[0])).strip()
+            for _ly_t, l_items_t in sorted(above_line_groups, key=lambda g: g[0])
+        ]
         title_parts: list[str] = []
         if banner_parts:
             title_parts.append(banner_parts[0])
@@ -1409,10 +1515,10 @@ def reconstruct_pdf_schedules(
         if titles_above_sorted and not title_parts:
             title_parts.append(titles_above_sorted[0])
         elif titles_above_sorted:
-            # Append above-table title if it carries a panel ID not already in banner_parts
+            # Append above-table title line if it carries a panel ID not already in banner_parts
             joined_bp = " ".join(title_parts)
             for ta in titles_above_sorted:
-                if re.search(r"\b(?:S?MDB|MSB|EMDB|EDB|NDB|CBS|LDB|DB)[\-_][A-Z0-9]", ta, re.I) and ta not in joined_bp:
+                if re.search(r"\b(?:S?MDB|MSB|EM[\-_]?DB|EDB|NDB|CBS|LDB|DB)[\-_][A-Z0-9]|\bEM[\-_]DB\b", ta, re.I) and ta not in joined_bp:
                     title_parts.insert(0, ta)
                     break
         if not title_parts and footer_titles:
@@ -1447,13 +1553,20 @@ def reconstruct_pdf_schedules(
             bbox=[round(xs[0] + x_offset_mm, 3), round(ys[-1], 3), round(xs[-1] + x_offset_mm, 3), round(ys[0], 3)],
             source_kind="PDF_VECTOR_GRID",
         )
-        bordered_candidates.append((grid_area, tb, cand_sched))
+        hdr_only_kw_hits = _row_kw_hits(hdr_non_empty)
+        bordered_candidates.append((grid_area, tb, cand_sched, hdr_only_kw_hits))
 
-    # Prefer well-classified/wider inner schedule tables over partial sub-grids that only cover 3 columns of a wider table!
-    # Keep smaller inner tables when outer box is an unpopulated sheet frame, EXCEPT prefer a valid ELECTRICAL_DB / richer
-    # table over a narrower partial fragment (e.g. isolated LOAD R/Y/B sub-columns inside a TPN DB schedule).
-    bordered_candidates.sort(key=lambda t: (0 if t[2].schedule_type == "ELECTRICAL_DB" else 1, -len(t[2].headers), t[0]))
-    for _area, tb, cand_sched in bordered_candidates:
+    # Prefer well-classified/wider tables with real engineering headers over headerless inner sub-grids!
+    bordered_candidates.sort(
+        key=lambda t: (
+            0 if t[2].schedule_type == "ELECTRICAL_DB" else 1,
+            0 if t[3] >= 2 else 1,
+            -len(t[2].headers),
+            -t[3],
+            t[0],
+        )
+    )
+    for _area, tb, cand_sched, _hk in bordered_candidates:
         encloses_or_dups = False
         for ub in used_bboxes:
             if tb.intersects(ub):

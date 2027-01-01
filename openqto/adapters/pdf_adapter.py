@@ -72,6 +72,50 @@ PDF_ANNOTATION_LAYER_RE = re.compile(
 )
 
 
+_NEUTRAL_STYLE_PREFIXES = ("STYLE_GRAY_", "STYLE_DARKGRAY_", "STYLE_BLACK_", "STYLE_WHITE_")
+
+_UNAMBIGUOUS_ELEC_TEXT_RE = re.compile(
+    r"(?:\b(?:E?N?L?DB|SMDB|MDB|CBS|EM[-_]?DB)[-_][A-Z0-9]+|\bEM[-_]DB\b|"
+    r"\b\d{1,2}\s*[RYB]\s*/\s*(?:(?:N|E|EM|L|P|S|M|C)?(?:DB|CBS|PNL|PP|LP|SMDB|MDB))|"
+    r"\b(?:LIGHTING|LUMINAIRE|ELECTRICAL|POWER\s+PLAN|SMALL\s+POWER|SWITCHBOARD|PANELBOARD|"
+    r"DISTRIBUTION\s+BOARD|CABLE\s+TRAY|SOCKET|RECEPTACLE|CONDUIT\s+UP|FIRE\s+ALARM)\b|"
+    r"إنارة|لوحة\s+توزيع|كهرباء|قوى|مخارج)",
+    re.IGNORECASE,
+)
+_THREE_PHASE_CKT_TAG_RE = re.compile(r"^\d{1,2}\s*[RYB]$", re.IGNORECASE)
+_NON_ELEC_PLAN_TITLE_RE = re.compile(
+    r"\b(?:STRUCTURAL|FRAMING|FOUNDATION|FOOTING|REBAR|ARCHITECTURAL|PLUMBING|SANITARY|DRAINAGE|HVAC|MECHANICAL|FIRE\s+FIGHTING)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_unambiguous_electrical_pdf_evidence(
+    texts: Sequence[DecodedTextEntity],
+    schedules: Sequence[ExtractedSchedule] | None,
+    explicit_ckt_db_re: re.Pattern[str],
+) -> bool:
+    """Confirms genuine electrical cues so Structural/Architectural plans (C1-C3, B1-B3, F1-F3, D1-D3) never trip Phase 2B."""
+    if any(getattr(s, "schedule_type", "") == "ELECTRICAL_DB" for s in (schedules or [])):
+        return True
+    three_phase_hits = 0
+    has_non_elec_title = False
+    for t in texts:
+        if not t.is_readable:
+            continue
+        txt = (t.text or "").strip()
+        if not txt or len(txt) > 120:
+            continue
+        if _UNAMBIGUOUS_ELEC_TEXT_RE.search(txt):
+            return True
+        if len(txt) <= 40 and explicit_ckt_db_re.match(txt):
+            return True
+        if _THREE_PHASE_CKT_TAG_RE.match(txt):
+            three_phase_hits += 1
+        elif _NON_ELEC_PLAN_TITLE_RE.search(txt):
+            has_non_elec_title = True
+    return three_phase_hits >= 2 and not has_non_elec_title
+
+
 def _classify_pdf_layer_role(
     name: str,
     source_kind: str,
@@ -87,8 +131,12 @@ def _classify_pdf_layer_role(
         if PDF_ANNOTATION_LAYER_RE.search(name):
             return "CANDIDATE_ANNOTATION"
         return classify_layer_role_hint(name, False, entity_types, geom_count)
-    # Flattened PDF style cluster: dashed thin gray lines are usually grid/annotation; solid dark/colored strokes/fills are takeoff candidates
-    if "DASHED" in name and ("GRAY" in name or "LW0.10mm" in name or "LW0.15mm" in name):
+    # Flattened PDF style cluster: only neutral (gray/black/white) thin dashed lines are grid/annotation candidates;
+    # chromatic dashed/dash-dot lines (cyan/blue/red/green/orange/brown/magenta) remain CANDIDATE_TAKEOFF!
+    is_neutral_style = name.startswith(_NEUTRAL_STYLE_PREFIXES)
+    if is_neutral_style and ("DASHED" in name or "DASH_DOT" in name) and (
+        "GRAY" in name or "LW0.10mm" in name or "LW0.15mm" in name
+    ):
         return "CANDIDATE_ANNOTATION"
     if geom_count > 0:
         return "AMBIGUOUS" if name.startswith("STYLE_") and "GRAY" in name and "FILLED" not in name else "CANDIDATE_TAKEOFF"
@@ -299,7 +347,12 @@ class PDFAdapter(BaseQTOAdapter):
                                 f"Page {global_page_idx} ({src_path.name}) exceeded the per-page vector budget and "
                                 f"truncated {vd.truncated_count} primitive(s); quantities on this page may be incomplete."
                             ),
-                            metrics={"page_index": global_page_idx, "truncated_count": vd.truncated_count},
+                            metrics={
+                                "page_index": global_page_idx,
+                                "truncated_count": vd.truncated_count,
+                                "foreground_truncated_count": vd.foreground_truncated_count,
+                                "background_truncated_count": vd.background_truncated_count,
+                            },
                         )
                     )
                 if len(vec_spans) == 0 and vd.micro_glyph_stroke_count >= 12 and rast.page_mode in ("TRUE_VECTOR", "HYBRID_VECTOR_RASTER"):
@@ -855,8 +908,8 @@ class PDFAdapter(BaseQTOAdapter):
                     vtype = "UNKNOWN"
                     sheet_role = "QUARANTINED_SCAN"
 
-                # Flag PDF_UNVERIFIED_SCALE for drawing pages or quarantined scans lacking verified scale
-                if sheet_role in ("PLAN", "DETAIL_OR_NTS", "QUARANTINED_SCAN") and (
+                # Flag PDF_UNVERIFIED_SCALE for drawing pages (including elevations/sections) or quarantined scans lacking verified scale
+                if sheet_role in ("PLAN", "ELEVATION_OR_SECTION", "DETAIL_OR_NTS", "QUARANTINED_SCAN") and (
                     cal.verification_method in ("UNVERIFIED", "NTS") or rast.low_dpi_unmeasurable or rast.occluded_region
                 ):
                     all_defects.append(
@@ -1193,14 +1246,13 @@ class PDFAdapter(BaseQTOAdapter):
         }
 
         from ..electrical import enrich_electrical_schedules
-        from ..electrical_pdf import analyze_flattened_electrical_pdf, has_flattened_electrical_cues
+        from ..electrical_pdf import EXPLICIT_CKT_DB_RE, analyze_flattened_electrical_pdf, has_flattened_electrical_cues
 
         defects.extend(enrich_electrical_schedules(self._page_schedules))
 
         # Phase 2B Flattened-PDF Electrical Symbol Discovery & Drawn Circuit Graph Tracing
-        # Auto-activates strictly on flattened (0-OCG) vector electrical plans; clean OCG-layered plans keep
-        # Phase 2A explicit OCG layer precision (and can still opt in via flattened_pdf_electrical.enabled=true).
-        # Fast O(N_text) gate skips non-electrical architectural/structural PDFs with 0.000% overhead or delta.
+        # Auto-activates strictly on flattened (0-OCG) vector electrical plans carrying unambiguous electrical cues;
+        # clean OCG-layered plans keep Phase 2A precision and pure Structural/Architectural PDFs never trigger Phase 2B.
         elec_pdf_summary: dict[str, Any] = {}
         has_flattened_vector_plan = any(
             str(pr.get("page_mode") or "") != "SCANNED_RASTER"
@@ -1208,7 +1260,12 @@ class PDFAdapter(BaseQTOAdapter):
             and str(pr.get("sheet_role") or "") in ("PLAN", "DETAIL_OR_NTS", "UNKNOWN")
             for pr in self._page_records
         )
-        if has_flattened_vector_plan and has_flattened_electrical_cues(items, texts, self._page_schedules):
+        is_flattened_elec_plan = (
+            has_flattened_vector_plan
+            and _has_unambiguous_electrical_pdf_evidence(texts, self._page_schedules, EXPLICIT_CKT_DB_RE)
+            and has_flattened_electrical_cues(items, texts, self._page_schedules)
+        )
+        if is_flattened_elec_plan:
             disc = analyze_flattened_electrical_pdf(
                 items=items,
                 texts=texts,
@@ -1219,6 +1276,35 @@ class PDFAdapter(BaseQTOAdapter):
             if disc.active:
                 self._electrical_pdf_discovery = disc
                 elec_pdf_summary = disc.to_summary_dict()
+
+        # Report significant non-electrical background-tier truncation transparently (prevents silent 25k+ gray-stroke drop
+        # on architectural/multi-discipline sheets while keeping electrical low-contrast architectural xrefs quiet when fg=0 trunc).
+        already_flagged_trunc_pages = {
+            int(d.metrics.get("page_index", -1)) for d in defects if d.code == "PDF_VECTOR_TRUNCATED" and isinstance(d.metrics, dict)
+        }
+        if not is_flattened_elec_plan:
+            for pr in self._page_records:
+                p_idx_t = int(pr.get("global_page_index", 0))
+                bg_trunc = int(pr.get("background_truncated_count", 0))
+                fg_trunc = int(pr.get("foreground_truncated_count", 0))
+                if bg_trunc > 0 and fg_trunc == 0 and p_idx_t not in already_flagged_trunc_pages:
+                    defects.append(
+                        DefectItem(
+                            code="PDF_VECTOR_TRUNCATED",
+                            severity="HIGH",
+                            category="GEOMETRY",
+                            message=(
+                                f"Page {p_idx_t} ({pr.get('source_name', '')}) exceeded the per-page vector budget and "
+                                f"truncated {bg_trunc} low-contrast/background primitive(s); quantities on this page may be incomplete."
+                            ),
+                            metrics={
+                                "page_index": p_idx_t,
+                                "truncated_count": bg_trunc,
+                                "foreground_truncated_count": fg_trunc,
+                                "background_truncated_count": bg_trunc,
+                            },
+                        )
+                    )
 
         intel = DrawingIntelligence(
             spot_levels=spot_levels[:60],

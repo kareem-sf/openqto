@@ -275,7 +275,9 @@ def eval_real_world_independent_qto_audit() -> list[dict[str, Any]]:
     ad17 = create_adapter([dwg17])
     insp17 = ad17.inspect()
     doc17, _ = ad17.load_document()
-    indep_solids = sum(1 for e in doc17.modelspace() if e.dxftype() == "3DSOLID")
+    indep_solids_dxf = sum(1 for e in doc17.modelspace() if e.dxftype() == "3DSOLID")
+    pre_solids = int((insp17.conversion_info.get("pre_entity_types") or {}).get("3DSOLID", 0))
+    indep_solids = max(indep_solids_dxf, pre_solids)
     has_solid_defect = any(d.code == "UNSUPPORTED_ACIS_3DSOLID" for d in insp17.defects)
     audits.append({
         "file": dwg17.name,

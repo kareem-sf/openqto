@@ -22,6 +22,9 @@ from __future__ import annotations
 import base64
 import html
 import json
+import math
+import os
+import re
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -32,12 +35,15 @@ from .excel_renderer import (
     _clean_display_text,
     _format_audit_note_clean,
     _format_handle_ref,
+    _infer_ar_electrical_discipline,
+    _infer_ar_location_fallback,
     _localize_electrical_category,
     _localize_electrical_system,
     _localize_qa_flag_detail,
     _localize_qa_flag_label,
     _localize_quantity_provenance,
     _unit_label_from_scale,
+    _unresolved_display_field,
 )
 from .licensing import (
     AUTHOR_DOMAIN,
@@ -127,17 +133,42 @@ def _favicon_data_uri() -> str:
 
 _MAX_INLINE_PROOF_BYTES = 12 * 1024 * 1024  # 12 MB safety ceiling per single proof image
 _MAX_LEDGER_ROWS_PER_GROUP = 120
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
 
 
 def _clean_text(value: Any, *, is_rtl: bool = False) -> str:
-    """Normalizes display text and guarantees zero em dashes or Unicode line separators."""
+    """Normalizes display text and guarantees zero em dashes, bidi overrides, or Unicode line separators."""
     s = _clean_display_text(str(value or ""), is_rtl=is_rtl)
+    s = _BIDI_OVERRIDE_RE.sub("", s)
     return s.replace("\u2014", " - ").replace("\u2028", " ").replace("\u2029", " ")
 
 
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Converts value to a finite float, replacing NaN/Inf/invalid values with ``default``."""
+    try:
+        num = float(value if value is not None else default)
+        return num if math.isfinite(num) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_json_numbers(obj: Any) -> Any:
+    """Recursively replaces any non-finite float (NaN/Inf) so strict JSON serialization never fails."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_numbers(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json_numbers(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_json_numbers(v) for v in obj]
+    return obj
+
+
 def _safe_json_for_script(obj: Any) -> str:
-    """Serializes JSON safely for embedding inside an HTML <script> tag (XSS & line-separator safe)."""
-    raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    """Serializes JSON safely for embedding inside an HTML <script> tag (XSS, NaN & line-separator safe)."""
+    clean_obj = _sanitize_json_numbers(obj)
+    raw = json.dumps(clean_obj, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
     return (
         raw.replace("&", "\\u0026")
         .replace("<", "\\u003c")
@@ -147,21 +178,77 @@ def _safe_json_for_script(obj: Any) -> str:
     )
 
 
+def _path_has_symlink_component(candidate: Path, stop_at: Path | None = None) -> bool:
+    """Returns True if ``candidate`` or any parent down to ``stop_at`` is a symlink."""
+    cur = candidate
+    stop_res = stop_at.resolve() if stop_at is not None else None
+    while True:
+        try:
+            if cur.is_symlink():
+                return True
+        except OSError:
+            return True
+        if stop_res is not None:
+            try:
+                if cur.resolve() == stop_res:
+                    return False
+            except OSError:
+                return True
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+
+
 def _resolve_proof_path(raw_path: str, proofs_dir: Path | None) -> Path | None:
-    """Resolves a proof image path safely against disk or proofs_dir."""
+    """Resolves a proof image path strictly confined inside ``proofs_dir`` with symlink rejection."""
     txt = str(raw_path or "").strip()
     if not txt:
         return None
     p = Path(txt)
-    if p.is_file():
-        return p.resolve()
+
     if proofs_dir is not None:
-        cand = proofs_dir / txt
-        if cand.is_file():
-            return cand.resolve()
-        cand_name = proofs_dir / p.name
-        if cand_name.is_file():
-            return cand_name.resolve()
+        try:
+            if proofs_dir.is_symlink() or not proofs_dir.exists():
+                return None
+            proofs_abs = proofs_dir.resolve()
+        except OSError:
+            return None
+
+        candidates: list[Path] = []
+        if p.is_absolute():
+            candidates.append(p)
+        else:
+            candidates.append(proofs_dir / p)
+        if p.name and p.name not in (".", ".."):
+            candidates.append(proofs_dir / p.name)
+
+        for cand in candidates:
+            try:
+                if cand.is_symlink():
+                    continue
+                resolved = cand.resolve()
+                if not resolved.is_relative_to(proofs_abs):
+                    continue
+                if _path_has_symlink_component(cand, stop_at=proofs_abs):
+                    continue
+                if resolved.is_file():
+                    return resolved
+            except OSError:
+                continue
+        return None
+
+    # No proofs_dir provided: still block symlinks, traversal segments, and non-image extensions
+    if ".." in p.parts:
+        return None
+    try:
+        if p.is_symlink():
+            return None
+        resolved = p.resolve()
+        if resolved.is_file() and resolved.suffix.lower() in _ALLOWED_INLINE_IMAGE_MIMES:
+            return resolved
+    except OSError:
+        return None
     return None
 
 
@@ -171,6 +258,102 @@ _ALLOWED_INLINE_IMAGE_MIMES: dict[str, str] = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
 }
+
+
+_MAX_INLINE_FONT_BYTES = 256 * 1024  # 256 KB cap per embedded offline WOFF2 weight
+_THMANYAH_FONT_SPECS: tuple[tuple[str, int, str], ...] = (
+    ("Thmanyah Sans", 300, "thmanyahsans-Light.woff2"),
+    ("Thmanyah Sans", 400, "thmanyahsans-Regular.woff2"),
+    ("Thmanyah Sans", 500, "thmanyahsans-Medium.woff2"),
+    ("Thmanyah Sans", 700, "thmanyahsans-Bold.woff2"),
+    ("Thmanyah Serif Display", 400, "thmanyahserifdisplay-Regular.woff2"),
+    ("Thmanyah Serif Display", 500, "thmanyahserifdisplay-Medium.woff2"),
+    ("Thmanyah Serif Display", 700, "thmanyahserifdisplay-Bold.woff2"),
+)
+_OFFLINE_FONT_CSS_CACHE: dict[tuple[Any, ...], str] = {}
+
+
+def _build_offline_arabic_font_css(sheet_spec: dict[str, Any] | None = None) -> str:
+    """Optionally embeds local offline Thmanyah WOFF2 @font-face rules when available.
+
+    Resolution order:
+    1. ``sheet_spec["arabic_font_dir"]`` (explicit caller path)
+    2. ``OPENQTO_ARABIC_FONT_DIR`` environment variable
+    3. Standard user-local font directories (``~/.local/share/fonts/thmanyah``,
+       ``~/Library/Fonts/thmanyah``, ``~/.fonts/thmanyah``)
+
+    Strictly enforces allowlisted filenames, symlink rejection, directory confinement,
+    ``wOF2`` magic header validation, and a 256 KB per-weight size cap. Returns ``""``
+    when no local Thmanyah WOFF2 files are installed (preserving zero-network portability).
+    """
+    candidates: list[Path] = []
+    if isinstance(sheet_spec, dict) and str(sheet_spec.get("arabic_font_dir") or "").strip():
+        candidates.append(Path(str(sheet_spec["arabic_font_dir"]).strip()))
+    env_dir = os.environ.get("OPENQTO_ARABIC_FONT_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    home = Path.home()
+    candidates.extend(
+        [
+            home / ".local" / "share" / "fonts" / "thmanyah",
+            home / "Library" / "Fonts" / "thmanyah",
+            home / ".fonts" / "thmanyah",
+        ]
+    )
+
+    for raw_dir in candidates:
+        try:
+            base_dir = raw_dir.expanduser().resolve()
+            if not base_dir.is_dir():
+                continue
+        except Exception:
+            continue
+
+        sig_parts: list[tuple[str, int, int]] = []
+        valid_files: list[tuple[str, int, Path]] = []
+        for fam, weight, fname in _THMANYAH_FONT_SPECS:
+            fpath = base_dir / fname
+            try:
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                resolved = fpath.resolve()
+                if not resolved.is_relative_to(base_dir):
+                    continue
+                st = resolved.stat()
+                if st.st_size <= 4 or st.st_size > _MAX_INLINE_FONT_BYTES:
+                    continue
+                sig_parts.append((fname, st.st_mtime_ns, st.st_size))
+                valid_files.append((fam, weight, resolved))
+            except Exception:
+                continue
+
+        if not valid_files:
+            continue
+
+        cache_key = (str(base_dir), tuple(sig_parts))
+        cached = _OFFLINE_FONT_CSS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        rules: list[str] = []
+        for fam, weight, resolved in valid_files:
+            try:
+                raw = resolved.read_bytes()
+                if raw[:4] != b"wOF2":
+                    continue
+                b64 = base64.b64encode(raw).decode("ascii")
+                rules.append(
+                    f'@font-face{{font-family:"{fam}";font-style:normal;font-weight:{weight};'
+                    f'font-display:swap;src:url("data:font/woff2;base64,{b64}") format("woff2");}}'
+                )
+            except Exception:
+                continue
+
+        if rules:
+            css = "\n" + "\n".join(rules) + "\n"
+            _OFFLINE_FONT_CSS_CACHE[cache_key] = css
+            return css
+    return ""
 
 
 def _encode_png_data_uri(path: Path) -> str | None:
@@ -231,6 +414,12 @@ def _build_report_payload(
 
     active_plans = [p for p in (result.plan_sections or []) if p.groups]
     is_multi = len(active_plans) >= 2
+    has_single_plan_mult = (
+        len(active_plans) == 1
+        and abs(_safe_float(active_plans[0].floor_multiplier, 1.0) - 1.0) > 1e-6
+    )
+    ar_elec_disc = _infer_ar_electrical_discipline(result.groups)
+    ar_loc_fallback = _infer_ar_location_fallback(result.groups)
 
     # Deduplicated base64 proof image bank
     proof_by_abs: dict[str, str] = {}
@@ -244,6 +433,9 @@ def _build_report_payload(
         kind: str = "quantity",
         metric: str = "",
         caption: str = "",
+        label_ar: str = "",
+        metric_ar: str = "",
+        caption_ar: str = "",
     ) -> str:
         resolved = _resolve_proof_path(raw_path, proofs_dir)
         if resolved is None:
@@ -256,14 +448,20 @@ def _build_report_payload(
             return ""
         pid = f"P{len(proof_bank) + 1:03d}"
         proof_by_abs[abs_key] = pid
+        lbl_en = _clean_text(label or resolved.stem)
+        met_en = _clean_text(metric or group_code or pid)
+        cap_en = _clean_text(caption or resolved.name)
         proof_bank[pid] = {
             "id": pid,
             "filename": _clean_text(resolved.name),
-            "label": _clean_text(label or resolved.stem),
+            "label": lbl_en,
+            "label_ar": _clean_text(label_ar, is_rtl=True) if label_ar else lbl_en,
             "code": _clean_text(group_code),
             "kind": kind,
-            "metric": _clean_text(metric or group_code or pid),
-            "caption": _clean_text(caption or resolved.name),
+            "metric": met_en,
+            "metric_ar": _clean_text(metric_ar, is_rtl=True) if metric_ar else met_en,
+            "caption": cap_en,
+            "caption_ar": _clean_text(caption_ar, is_rtl=True) if caption_ar else cap_en,
             "data_uri": uri,
         }
         return pid
@@ -278,13 +476,13 @@ def _build_report_payload(
                     "entity_type": _clean_text(row.entity_type),
                     "grid_ref": _clean_text(row.grid_ref),
                     "room_ref": _clean_text(row.room_ref),
-                    "count": round(float(row.count or 0.0), 4),
-                    "length_m": round(float(row.length_m or 0.0), 4),
-                    "width_or_thk_m": round(float(row.width_or_thk_m or 0.0), 4),
-                    "height_m": round(float(row.height_m or 0.0), 4),
-                    "gross_qty": round(float(row.gross_qty or 0.0), 4),
-                    "deduction_qty": round(float(row.deduction_qty or 0.0), 4),
-                    "net_qty": round(float(row.net_qty or 0.0), 4),
+                    "count": round(_safe_float(row.count), 4),
+                    "length_m": round(_safe_float(row.length_m), 4),
+                    "width_or_thk_m": round(_safe_float(row.width_or_thk_m), 4),
+                    "height_m": round(_safe_float(row.height_m), 4),
+                    "gross_qty": round(_safe_float(row.gross_qty), 4),
+                    "deduction_qty": round(_safe_float(row.deduction_qty), 4),
+                    "net_qty": round(_safe_float(row.net_qty), 4),
                     "unit": _clean_text(row.unit),
                     "provenance": str(row.quantity_provenance or "Measured"),
                     "dimension_source": _clean_text(row.dimension_source),
@@ -316,24 +514,78 @@ def _build_report_payload(
         if prov not in prov_counts:
             prov = "Calculated"
 
-        net_per_floor = round(float(grp.net_total or 0.0), 4)
-        building_total = round(net_per_floor * float(floor_mult), 4)
+        net_per_floor = round(_safe_float(grp.net_total), 4)
+        safe_mult = _safe_float(floor_mult, 1.0)
+        building_total = round(net_per_floor * safe_mult, 4)
         unit_str = _clean_text(grp.unit)
         disc_str = _clean_text(grp.discipline or "General")
+        title_en = _clean_text(grp.title)
+        title_ar = _clean_text(
+            _unresolved_display_field(
+                grp,
+                "title",
+                grp.title,
+                is_rtl=True,
+                fallback_ar_elec_disc=ar_elec_disc,
+                fallback_ar_loc=plan_title or ar_loc_fallback,
+            ),
+            is_rtl=True,
+        )
+        loc_en = _clean_text(grp.location_storey or plan_title)
+        loc_ar = _clean_text(
+            _unresolved_display_field(
+                grp,
+                "location_storey",
+                grp.location_storey or plan_title,
+                is_rtl=True,
+                fallback_ar_elec_disc=ar_elec_disc,
+                fallback_ar_loc=plan_title or ar_loc_fallback,
+            ),
+            is_rtl=True,
+        )
+        dim_src_en = _clean_text(grp.dimension_source)
+        dim_src_ar = _clean_text(
+            _unresolved_display_field(
+                grp,
+                "dimension_source",
+                grp.dimension_source,
+                is_rtl=True,
+                fallback_ar_elec_disc=ar_elec_disc,
+                fallback_ar_loc=plan_title or ar_loc_fallback,
+            ),
+            is_rtl=True,
+        )
+        dec_src_en = _clean_text(grp.decision_source)
+        dec_src_ar = _clean_text(
+            _unresolved_display_field(
+                grp,
+                "decision_source",
+                grp.decision_source,
+                is_rtl=True,
+                fallback_ar_elec_disc=ar_elec_disc,
+                fallback_ar_loc=plan_title or ar_loc_fallback,
+            ),
+            is_rtl=True,
+        )
 
         metric_lbl = _format_metric_short(building_total, unit_str)
         cap_parts = [p for p in [grp.layer_or_class, grp.dimension_source] if str(p or "").strip()]
         cap_txt = " · ".join(_clean_text(x) for x in cap_parts[:2])
+        cap_parts_ar = [p for p in [grp.layer_or_class, dim_src_ar] if str(p or "").strip()]
+        cap_txt_ar = " · ".join(_clean_text(x, is_rtl=True) for x in cap_parts_ar[:2])
 
         proof_ids: list[str] = []
         for p_img in grp.proof_images or []:
             pid = _register_proof(
                 p_img,
-                grp.title,
+                title_en,
                 grp.code,
                 kind="qa" if prov == "Unresolved" else "quantity",
                 metric=metric_lbl,
                 caption=cap_txt,
+                label_ar=title_ar,
+                metric_ar=metric_lbl,
+                caption_ar=cap_txt_ar,
             )
             if pid and pid not in proof_ids:
                 proof_ids.append(pid)
@@ -348,7 +600,7 @@ def _build_report_payload(
             {"discipline": disc_str, "unit": unit_str or "-", "groups": 0, "total": 0.0},
         )
         d_bucket["groups"] += 1
-        d_bucket["total"] = round(float(d_bucket["total"]) + building_total, 4)
+        d_bucket["total"] = round(_safe_float(d_bucket["total"]) + building_total, 4)
 
         if e_sys and e_cat:
             bucket = elec_sys_totals[e_sys].setdefault(
@@ -364,30 +616,34 @@ def _build_report_payload(
                 },
             )
             bucket["groups"] += 1
-            bucket["total"] = round(float(bucket["total"]) + building_total, 4)
+            bucket["total"] = round(_safe_float(bucket["total"]) + building_total, 4)
 
         groups_payload.append(
             {
                 "group_key": _clean_text(grp.group_key),
                 "plan_id": _clean_text(plan_id),
                 "plan_title": _clean_text(plan_title),
-                "floor_multiplier": round(float(floor_mult), 4),
+                "floor_multiplier": round(safe_mult, 4),
                 "code": _clean_text(grp.code),
-                "title": _clean_text(grp.title),
+                "title": title_en,
+                "title_ar": title_ar,
                 "discipline": disc_str,
-                "location_storey": _clean_text(grp.location_storey or plan_title),
+                "location_storey": loc_en,
+                "location_storey_ar": loc_ar,
                 "layer_or_class": _clean_text(grp.layer_or_class),
                 "measurement_mode": _clean_text(grp.measurement_mode),
                 "unit": unit_str,
                 "item_count": int(grp.item_count or 0),
-                "gross_total": round(float(grp.gross_total or 0.0), 4),
-                "deduction_total": round(float(grp.deduction_total or 0.0), 4),
+                "gross_total": round(_safe_float(grp.gross_total), 4),
+                "deduction_total": round(_safe_float(grp.deduction_total), 4),
                 "net_total": net_per_floor,
                 "building_total": building_total,
                 "provenance": prov,
                 "provenance_ar": _clean_text(_localize_quantity_provenance(prov, is_rtl=True), is_rtl=True),
-                "dimension_source": _clean_text(grp.dimension_source),
-                "decision_source": _clean_text(grp.decision_source),
+                "dimension_source": dim_src_en,
+                "dimension_source_ar": dim_src_ar,
+                "decision_source": dec_src_en,
+                "decision_source_ar": dec_src_ar,
                 "electrical_system": e_sys,
                 "electrical_system_ar": _clean_text(_localize_electrical_system(e_sys, is_rtl=True), is_rtl=True) if e_sys else "",
                 "electrical_category": e_cat,
@@ -430,31 +686,34 @@ def _build_report_payload(
                 }
             )
     else:
+        single_psec = active_plans[0] if active_plans else None
+        src_groups = single_psec.groups if (single_psec is not None and single_psec.groups) else result.groups
+        src_rows = single_psec.ledger_rows if (single_psec is not None and single_psec.ledger_rows) else result.ledger_rows
         rows_by_gk = defaultdict(list)
-        for row in result.ledger_rows:
+        for row in src_rows:
             rows_by_gk[row.group_key].append(row)
         default_plan_title = (
-            active_plans[0].title
-            if active_plans
-            else (result.groups[0].location_storey if result.groups else "Main Level")
+            single_psec.title
+            if single_psec is not None
+            else (src_groups[0].location_storey if src_groups else "Main Level")
         )
-        default_mult = float(active_plans[0].floor_multiplier or 1.0) if active_plans else 1.0
-        for grp in result.groups:
+        default_mult = _safe_float(single_psec.floor_multiplier, 1.0) if single_psec is not None else 1.0
+        for grp in src_groups:
             _add_group_entry(
                 grp,
                 rows_by_gk.get(grp.group_key, []),
-                plan_id=active_plans[0].plan_id if active_plans else "MAIN",
+                plan_id=single_psec.plan_id if single_psec is not None else "MAIN",
                 plan_title=default_plan_title or "Main Level",
                 floor_mult=default_mult,
             )
         plans_payload.append(
             {
-                "plan_id": active_plans[0].plan_id if active_plans else "MAIN",
+                "plan_id": _clean_text(single_psec.plan_id if single_psec is not None else "MAIN"),
                 "title": _clean_text(default_plan_title or "Main Level"),
-                "tab_name": _clean_text(active_plans[0].tab_name if active_plans else "QTO_Sheet"),
+                "tab_name": _clean_text(single_psec.tab_name if single_psec is not None else "QTO_Sheet"),
                 "floor_multiplier": round(default_mult, 4),
-                "groups_count": len(result.groups),
-                "rows_count": len(result.ledger_rows),
+                "groups_count": len(src_groups),
+                "rows_count": len(src_rows),
                 "unit_totals": dict(unit_totals),
             }
         )
@@ -474,6 +733,9 @@ def _build_report_payload(
             kind="qa",
             metric="QA Overview",
             caption="Cross-check overview against DB load schedules and circuits",
+            label_ar="نظرة عامة على تدقيق الكهرباء",
+            metric_ar="نظرة عامة للتدقيق",
+            caption_ar="مراجعة مطابقة المخطط مع جداول الأحمال والدوائر",
         )
     fallback_gate_pid = qa_overview_pid or next(iter(proof_bank.keys()), "")
 
@@ -489,6 +751,9 @@ def _build_report_payload(
             kind="qa",
             metric="PASS" if def_cnt == 0 else f"{def_cnt} flags",
             caption=str(chk.get("granularity_note") or ""),
+            label_ar=str(chk.get("name_ar") or chk.get("name_en") or f"فحص #{idx}"),
+            metric_ar="ناجح" if def_cnt == 0 else f"{def_cnt} تنبيهات",
+            caption_ar=str(chk.get("granularity_note_ar") or chk.get("granularity_note") or ""),
         )
         pdv_checks_out.append(
             {
@@ -503,56 +768,81 @@ def _build_report_payload(
             }
         )
 
-    qa_flags_raw: list[dict[str, Any]] = []
+    qa_flags_raw: list[tuple[str, dict[str, Any]]] = []
+    by_plan_qa = audit_meta.get("electrical_qa_audit_by_plan") or {}
+    if isinstance(by_plan_qa, dict):
+        for plan_k, p_qa in by_plan_qa.items():
+            if isinstance(p_qa, dict) and isinstance(p_qa.get("flags"), list):
+                for f in p_qa["flags"]:
+                    if isinstance(f, dict):
+                        qa_flags_raw.append((_clean_text(f.get("plan_id") or plan_k or ""), f))
     if isinstance(qa_audit.get("flags"), list):
-        qa_flags_raw.extend(f for f in qa_audit["flags"] if isinstance(f, dict))
-    for p_qa in (audit_meta.get("electrical_qa_audit_by_plan") or {}).values():
-        if isinstance(p_qa, dict) and isinstance(p_qa.get("flags"), list):
-            qa_flags_raw.extend(f for f in p_qa["flags"] if isinstance(f, dict))
+        for f in qa_audit["flags"]:
+            if isinstance(f, dict):
+                qa_flags_raw.append((_clean_text(f.get("plan_id") or ""), f))
 
-    seen_fids: set[str] = set()
+    seen_plan_flag_keys: set[tuple[str, str, str, str, str, str, str, str]] = set()
+    seen_content_keys: set[tuple[str, str, str, str, str, str, str]] = set()
     qa_flags_out: list[dict[str, Any]] = []
-    for f_idx, fl in enumerate(qa_flags_raw, start=1):
+    for f_idx, (fl_plan_id, fl) in enumerate(qa_flags_raw, start=1):
         fid = _clean_text(fl.get("flag_id") or f"QA_{f_idx:03d}")
-        if fid in seen_fids:
-            continue
-        seen_fids.add(fid)
         code = str(fl.get("code") or "")
         sub = str(fl.get("sub_code") or "")
+        panel_id = _clean_text(fl.get("panel_id") or "")
+        ckt_no = _clean_text(fl.get("circuit_no") or "")
+        layer_s = _clean_text(fl.get("layer_or_class") or "")
+        msg_s = _clean_text(fl.get("message") or "")
+        content_sig = (fid, code, sub, panel_id, ckt_no, layer_s, msg_s)
+        plan_sig = (fl_plan_id, *content_sig)
+        if plan_sig in seen_plan_flag_keys:
+            continue
+        # Avoid duplicating top-level aggregated copy of a flag already captured under electrical_qa_audit_by_plan
+        if not fl_plan_id and content_sig in seen_content_keys:
+            continue
+        seen_plan_flag_keys.add(plan_sig)
+        seen_content_keys.add(content_sig)
+
+        lbl_en = _localize_qa_flag_label(code, sub, is_rtl=False)
+        lbl_ar = _localize_qa_flag_label(code, sub, is_rtl=True)
+        det_en = _localize_qa_flag_detail(fl, is_rtl=False)
+        det_ar = _localize_qa_flag_detail(fl, is_rtl=True)
         p_id = _register_proof(
             str(fl.get("proof_image") or qa_audit.get("overview_proof_image") or ""),
-            _localize_qa_flag_label(code, sub, is_rtl=False),
+            lbl_en,
             fid,
             kind="qa",
             metric="QA Flag",
-            caption=_localize_qa_flag_detail(fl, is_rtl=False),
+            caption=det_en,
+            label_ar=lbl_ar,
+            metric_ar="تنبيه تدقيق",
+            caption_ar=det_ar,
         )
-        panel_id = _clean_text(fl.get("panel_id") or "")
-        ckt_no = _clean_text(fl.get("circuit_no") or "")
         ref_lbl = (
             f"{panel_id}/{ckt_no}"
             if (panel_id and ckt_no)
-            else (ckt_no or panel_id or _clean_text(fl.get("layer_or_class") or "-"))
+            else (ckt_no or panel_id or layer_s or "-")
         )
         qa_flags_out.append(
             {
+                "plan_id": fl_plan_id,
                 "flag_id": fid,
-                "label_en": _clean_text(_localize_qa_flag_label(code, sub, is_rtl=False)),
-                "label_ar": _clean_text(_localize_qa_flag_label(code, sub, is_rtl=True), is_rtl=True),
+                "label_en": _clean_text(lbl_en),
+                "label_ar": _clean_text(lbl_ar, is_rtl=True),
                 "ref": ref_lbl,
                 "system_en": _clean_text(str(fl.get("electrical_system") or "-")),
                 "system_ar": _clean_text(
                     _localize_electrical_system(str(fl.get("electrical_system") or ""), is_rtl=True) or "-",
                     is_rtl=True,
                 ),
-                "detail_en": _clean_text(_localize_qa_flag_detail(fl, is_rtl=False)),
-                "detail_ar": _clean_text(_localize_qa_flag_detail(fl, is_rtl=True), is_rtl=True),
+                "detail_en": _clean_text(det_en),
+                "detail_ar": _clean_text(det_ar, is_rtl=True),
                 "proof_id": p_id,
             }
         )
 
     if qa_overview_pid and qa_overview_pid in proof_bank:
         proof_bank[qa_overview_pid]["metric"] = f"{len(qa_flags_out)} Flags" if qa_flags_out else "6/6 PASS"
+        proof_bank[qa_overview_pid]["metric_ar"] = f"{len(qa_flags_out)} تنبيهات" if qa_flags_out else "6/6 ناجح"
 
     defects_out: list[dict[str, Any]] = []
     seen_defect_keys: set[tuple[str, str]] = set()
@@ -576,22 +866,14 @@ def _build_report_payload(
     high_sev_defects = sum(1 for d in defects_out if d["severity"] in ("BLOCKER", "HIGH"))
     groups_with_proof = sum(1 for g in groups_payload if g["proof_ids"])
     first_proof_id = next(iter(proof_bank.keys()), "")
-    if pdv_active:
-        failed_cnt = int(pdv_raw.get("failed_checks", sum(1 for c in pdv_checks_out if c["defect_count"] > 0)))
-        passed_cnt = int(pdv_raw.get("passed_checks", sum(1 for c in pdv_checks_out if c["defect_count"] == 0)))
-        total_cnt = int(pdv_raw.get("total_checks", len(pdv_checks_out) or 6))
-        gate_status = "PASS" if failed_cnt == 0 else "ACTION_REQUIRED"
-    else:
-        total_cnt = 0
-        passed_cnt = 0
-        failed_cnt = high_sev_defects
-        gate_status = "PASS" if failed_cnt == 0 else "REVIEW"
+    sha_short_clean = str(result.source_sha256 or "").strip()[:12]
+    unit_scale_clean = _safe_float(result.unit_scale_to_m, 1.0)
 
     integrity_checks_out = [
         {
             "check_no": 1,
-            "name_en": f"Calibrated Scale Verification ({_unit_label_from_scale(float(result.unit_scale_to_m or 1.0), is_rtl=False)})",
-            "name_ar": f"التحقق من معايرة المقياس ({_unit_label_from_scale(float(result.unit_scale_to_m or 1.0), is_rtl=True)})",
+            "name_en": f"Calibrated Scale Verification ({_unit_label_from_scale(unit_scale_clean, is_rtl=False)})",
+            "name_ar": f"التحقق من معايرة المقياس ({_unit_label_from_scale(unit_scale_clean, is_rtl=True)})",
             "status": "PASS",
             "defect_count": 0,
             "proof_id": first_proof_id,
@@ -630,24 +912,45 @@ def _build_report_payload(
         },
         {
             "check_no": 6,
-            "name_en": f"Source SHA-256 Digest Lock ({str(result.source_sha256 or '')[:12] or 'verified'})",
-            "name_ar": f"قفل بصمة المصدر SHA-256 ({str(result.source_sha256 or '')[:12] or 'محقق'})",
-            "status": "PASS" if bool(result.source_sha256) else "REVIEW",
-            "defect_count": 0 if bool(result.source_sha256) else 1,
+            "name_en": f"Source SHA-256 Digest Lock ({sha_short_clean or 'missing'})",
+            "name_ar": f"قفل بصمة المصدر SHA-256 ({sha_short_clean or 'مفقود'})",
+            "status": "PASS" if bool(sha_short_clean) else "REVIEW",
+            "defect_count": 0 if bool(sha_short_clean) else 1,
             "proof_id": first_proof_id,
         },
     ]
 
+    if pdv_active:
+        failed_cnt = int(pdv_raw.get("failed_checks", sum(1 for c in pdv_checks_out if c["defect_count"] > 0)))
+        passed_cnt = int(pdv_raw.get("passed_checks", sum(1 for c in pdv_checks_out if c["defect_count"] == 0)))
+        total_cnt = int(pdv_raw.get("total_checks", len(pdv_checks_out) or 6))
+        gate_status = "PASS" if failed_cnt == 0 else "ACTION_REQUIRED"
+    else:
+        total_cnt = len(integrity_checks_out)
+        passed_cnt = sum(
+            1 for c in integrity_checks_out if c["status"] == "PASS" and int(c.get("defect_count", 0) or 0) == 0
+        )
+        failed_cnt = total_cnt - passed_cnt
+        if failed_cnt == 0:
+            gate_status = "PASS"
+        elif any(c["status"] == "ACTION_REQUIRED" for c in integrity_checks_out):
+            gate_status = "ACTION_REQUIRED"
+        else:
+            gate_status = "REVIEW"
+
     unit_rank = {"No.": 0, "m": 1, "m2": 2, "m²": 2, "m3": 3, "m³": 3, "kg": 4}
     sorted_unit_totals = [
-        {"unit": u, "total": round(val, 2)}
-        for u, val in sorted(unit_totals.items(), key=lambda kv: (unit_rank.get(kv[0], 9), -abs(kv[1]), kv[0]))
+        {"unit": u, "total": round(_safe_float(val), 2)}
+        for u, val in sorted(unit_totals.items(), key=lambda kv: (unit_rank.get(kv[0], 9), -abs(_safe_float(kv[1])), kv[0]))
     ]
 
     elec_sys_list: list[dict[str, Any]] = []
-    for sys_key in ("Normal", "Emergency", "CBS", "Uncategorized"):
-        if sys_key in elec_sys_totals:
-            elec_sys_list.extend(sorted(elec_sys_totals[sys_key].values(), key=lambda x: (x["category"], x["unit"])))
+    canonical_sys = ("Normal", "Emergency", "CBS", "Uncategorized")
+    ordered_elec_sys = [s for s in canonical_sys if s in elec_sys_totals] + sorted(
+        s for s in elec_sys_totals if s not in canonical_sys
+    )
+    for sys_key in ordered_elec_sys:
+        elec_sys_list.extend(sorted(elec_sys_totals[sys_key].values(), key=lambda x: (x["category"], x["unit"])))
 
     disc_summary_list = sorted(
         disc_unit_totals.values(),
@@ -667,10 +970,11 @@ def _build_report_payload(
             "mom_standard": _clean_text(result.mom_standard),
             "coding_system": _clean_text(result.coding_system),
             "approval_mode": _clean_text(result.approval_mode),
-            "unit_scale_to_m": float(result.unit_scale_to_m or 1.0),
-            "unit_label_en": _unit_label_from_scale(float(result.unit_scale_to_m or 1.0), is_rtl=False),
-            "unit_label_ar": _unit_label_from_scale(float(result.unit_scale_to_m or 1.0), is_rtl=True),
+            "unit_scale_to_m": unit_scale_clean,
+            "unit_label_en": _unit_label_from_scale(unit_scale_clean, is_rtl=False),
+            "unit_label_ar": _unit_label_from_scale(unit_scale_clean, is_rtl=True),
             "is_multi_plan": is_multi,
+            "has_floor_multiplier": is_multi or has_single_plan_mult,
             "electrical_disclosure": bool(audit_meta.get("electrical_drawn_runs_disclosure", False)),
             "generated_utc": gen_utc,
             "author_name": AUTHOR_NAME,
@@ -2005,17 +2309,29 @@ html[dir="rtl"] .lb-step-btn svg { transform: scaleX(-1); }
   }
   #site-header, .no-print, #zoom-loupe, #lightbox-modal, .launch-cobalt-glow { display: none !important; }
   main { padding: 0 !important; }
+  .container { gap: 18px !important; }
+  .hero-section { gap: 10px !important; }
+  .report-title { font-size: 24px !important; line-height: 1.25 !important; }
+  .kpi-strip { padding-block: 10px !important; }
   .stage-bezel { padding: 0 !important; background: transparent !important; box-shadow: none !important; }
   .stage-inner, .table-shell {
     background: #FFFFFF !important;
     border-color: #E7E2DA !important;
     box-shadow: none !important;
   }
-  .stage-2d-grid { grid-template-columns: 1fr !important; padding: 12px !important; }
+  .stage-2d-grid { grid-template-columns: 1fr !important; padding: 10px !important; }
   .specimen-col { grid-column: auto !important; }
-  .specimen-well { min-height: 220px !important; }
+  .specimen-well { min-height: 160px !important; }
+  .specimen-img { max-height: 270px !important; }
   .table-shell { overflow: visible !important; }
-  tr, section { break-inside: avoid; }
+  .drawer-ledger-wrap { max-height: none !important; overflow: visible !important; }
+  table { width: 100% !important; table-layout: auto !important; }
+  th, td { padding: 5px 8px !important; font-size: 11px !important; }
+  th { white-space: normal !important; }
+  .split-section { gap: 14px !important; }
+  .notes-section { gap: 10px !important; }
+  footer { padding: 10px 0 !important; }
+  tr, .kpi-strip, .note-col { break-inside: avoid; }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2412,13 +2728,22 @@ _REPORT_JS = r"""
 
   function buildFallbackSchematicSvg() {
     const top = GROUPS.slice(0, 6);
+    const maxVal = Math.max(1e-6, ...top.map(g => Math.abs(Number(g.building_total || 0))));
+    const barMaxW = 380;
     const bars = top.map((g, idx) => {
-      const y = 78 + idx * 46;
-      const w = 150 + ((idx * 61) % 210);
+      const y = 78 + idx * 44;
+      const rawVal = Math.abs(Number(g.building_total || 0));
+      const w = Math.max(18, Math.round((rawVal / maxVal) * barMaxW));
+      const gTitle = state.lang === "ar" && g.title_ar ? g.title_ar : g.title;
+      const fullLbl = (g.code ? g.code + " · " : "") + gTitle;
+      const shortLbl = fullLbl.length > 36 ? fullLbl.slice(0, 35) + "..." : fullLbl;
+      const clipId = "oq-fb-clip-" + idx;
       return (
-        '<rect x="44" y="' + y + '" width="' + w + '" height="30" rx="6" fill="rgba(37,99,235,0.16)" stroke="#4F8BF9" stroke-width="1.2"/>' +
-        '<text x="58" y="' + (y + 19) + '" fill="currentColor" font-size="11.5" font-weight="500">' + esc((g.code ? g.code + " · " : "") + g.title.slice(0, 34)) + "</text>" +
-        '<text x="' + (w + 56) + '" y="' + (y + 19) + '" fill="#4F8BF9" font-family="monospace" font-size="11.5" font-weight="600">' + esc(fmtQty(g.building_total, g.unit)) + "</text>"
+        '<clipPath id="' + clipId + '"><rect x="44" y="' + y + '" width="376" height="30" rx="6"/></clipPath>' +
+        '<rect x="44" y="' + y + '" width="' + barMaxW + '" height="30" rx="6" fill="rgba(37,99,235,0.06)" stroke="var(--iso-stroke)" stroke-width="1"/>' +
+        '<rect x="44" y="' + y + '" width="' + w + '" height="30" rx="6" fill="rgba(37,99,235,0.22)" stroke="#4F8BF9" stroke-width="1.2"/>' +
+        '<text x="56" y="' + (y + 19) + '" clip-path="url(#' + clipId + ')" fill="currentColor" font-size="11.5" font-weight="500">' + esc(shortLbl) + "</text>" +
+        '<text x="606" y="' + (y + 19) + '" text-anchor="end" fill="#4F8BF9" font-family="monospace" font-size="11.5" font-weight="600">' + esc(fmtQty(g.building_total, g.unit)) + "</text>"
       );
     }).join("");
     return (
@@ -2548,9 +2873,23 @@ _REPORT_JS = r"""
     );
   }
 
+  function proofLabel(p) {
+    return state.lang === "ar" && p.label_ar ? p.label_ar : (p.label || "");
+  }
+
+  function proofMetric(p) {
+    return state.lang === "ar" && p.metric_ar ? p.metric_ar : (p.metric || p.code || p.id || "");
+  }
+
+  function proofCaption(p) {
+    return state.lang === "ar" && p.caption_ar ? p.caption_ar : (p.caption || p.filename || "");
+  }
+
   function renderVisualStage() {
     document.getElementById("tab-2d-label").textContent = t("mode2d");
     document.getElementById("tab-3d-label").textContent = t("mode3d");
+    document.getElementById("cutaway-title").textContent = t("cutawayTitle");
+    document.getElementById("cutaway-desc").textContent = t("cutawayDesc");
     const t2d = document.getElementById("tab-2d");
     const t3d = document.getElementById("tab-3d");
     t2d.setAttribute("aria-selected", String(state.stageMode === "2d"));
@@ -2569,8 +2908,6 @@ _REPORT_JS = r"""
     document.getElementById("expand-label").textContent = t("expandBtn");
 
     if (state.stageMode === "3d") {
-      document.getElementById("cutaway-title").textContent = t("cutawayTitle");
-      document.getElementById("cutaway-desc").textContent = t("cutawayDesc");
       const well = document.getElementById("cutaway-well");
       well.innerHTML = buildIsometricCutawaySvg();
       well.querySelectorAll(".iso-prism").forEach(el => {
@@ -2627,8 +2964,8 @@ _REPORT_JS = r"""
       '<button type="button" class="proof-rail-btn' + (idx === state.activeProofIdx ? " active" : "") + '" data-proof-idx="' + idx + '">' +
         '<img src="' + p.data_uri + '" alt="" class="proof-rail-thumb">' +
         '<div class="proof-rail-meta">' +
-          '<div class="proof-rail-title" dir="auto">' + esc(p.label) + "</div>" +
-          '<div class="proof-rail-metric"><bdi dir="ltr">' + esc(p.metric || p.code || p.id) + "</bdi></div>" +
+          '<div class="proof-rail-title" dir="auto">' + esc(proofLabel(p)) + "</div>" +
+          '<div class="proof-rail-metric"><bdi dir="ltr">' + esc(proofMetric(p)) + "</bdi></div>" +
         "</div>" +
       "</button>"
     )).join("");
@@ -2641,12 +2978,13 @@ _REPORT_JS = r"""
     });
 
     const cur = PROOFS[state.activeProofIdx];
+    const curLbl = proofLabel(cur);
     well.innerHTML =
-      '<img id="active-proof-img" src="' + cur.data_uri + '" alt="' + esc(cur.label) + '">' +
+      '<img id="active-proof-img" src="' + cur.data_uri + '" alt="' + esc(curLbl) + '">' +
       '<div id="zoom-loupe" aria-hidden="true"></div>';
-    titleEl.textContent = cur.label;
-    capEl.textContent = cur.caption || cur.filename;
-    metricEl.textContent = cur.metric || cur.filename;
+    titleEl.textContent = curLbl;
+    capEl.textContent = proofCaption(cur);
+    metricEl.textContent = proofMetric(cur);
 
     bindZoomLoupe(well, document.getElementById("active-proof-img"), document.getElementById("zoom-loupe"), cur.data_uri);
     requestAnimationFrame(updateStageIndicator);
@@ -2763,6 +3101,7 @@ _REPORT_JS = r"""
         const hay = [
           g.code,
           g.title,
+          g.title_ar,
           g.discipline,
           discLabel(g.discipline),
           g.provenance,
@@ -2774,6 +3113,7 @@ _REPORT_JS = r"""
           g.layer_or_class,
           g.plan_title,
           g.dimension_source,
+          g.dimension_source_ar,
           ...(g.rows || []).map(r => r.handle + " " + r.grid_ref + " " + r.room_ref),
         ].join(" ").toLowerCase();
         if (!hay.includes(q)) return false;
@@ -2821,10 +3161,11 @@ _REPORT_JS = r"""
         ? ' <span style="font-size:11px;color:var(--muted)">(x' + esc(g.floor_multiplier) + ")</span>"
         : "";
 
+      const dispTitle = state.lang === "ar" && g.title_ar ? g.title_ar : g.title;
       htmlOut.push(
         '<tr class="boq-row" data-rk="' + esc(rk) + '">' +
           '<td class="mono nowrap" style="font-size:12px;color:var(--muted)"><bdi dir="ltr">' + esc(g.code || "-") + "</bdi></td>" +
-          '<td style="color:var(--ink)">' + esc(g.title) + "</td>" +
+          '<td style="color:var(--ink)">' + esc(dispTitle) + "</td>" +
           (isMulti ? '<td class="nowrap hide-xs" style="font-size:12px;color:var(--muted)">' + esc(g.plan_title) + "</td>" : "") +
           '<td class="nowrap hide-xs" style="font-size:12px;color:var(--muted)">' + esc(discLabel(g.discipline)) + "</td>" +
           '<td class="nowrap"><span class="prov-inline"><span class="status-dot-sm ' + dotCls + '"></span><span>' + esc(provLabel(g.provenance)) + "</span></span></td>" +
@@ -2839,9 +3180,11 @@ _REPORT_JS = r"""
 
       if (isOpen) {
         const sampleHandles = (g.rows || []).slice(0, 6).map(r => r.handle || r.row_id).filter(Boolean).join(", ");
+        const dispLoc = state.lang === "ar" && g.location_storey_ar ? g.location_storey_ar : (g.location_storey || g.plan_title || "-");
+        const dispBasis = state.lang === "ar" && g.dimension_source_ar ? g.dimension_source_ar : (g.dimension_source || g.measurement_mode || "-");
         const dedInfo = Number(g.deduction_total || 0) > 0
           ? t("grossLbl") + " " + fmtQty(g.gross_total, g.unit) + " - " + t("dedLbl") + " " + fmtQty(g.deduction_total, g.unit)
-          : (g.location_storey || g.plan_title || "-");
+          : dispLoc;
 
         let ledgerHtml = "";
         if (g.rows && g.rows.length) {
@@ -2881,7 +3224,7 @@ _REPORT_JS = r"""
               "</div>" +
               "<div>" +
                 '<div class="drawer-lbl">' + esc(t("drawerBasis")) + "</div>" +
-                '<div style="color:var(--ink)">' + esc(g.dimension_source || g.measurement_mode || "-") + "</div>" +
+                '<div style="color:var(--ink)">' + esc(dispBasis) + "</div>" +
               "</div>" +
             "</div>" +
             ledgerHtml +
@@ -3065,15 +3408,17 @@ _REPORT_JS = r"""
     state.lbScale = 1;
     const img = document.getElementById("lb-img");
     img.src = cur.data_uri;
-    img.alt = cur.label;
+    img.alt = proofLabel(cur);
     img.style.transform = "scale(1)";
-    document.getElementById("lb-title").textContent = cur.label;
-    document.getElementById("lb-caption").textContent = cur.caption || cur.filename;
+    document.getElementById("lb-title").textContent = proofLabel(cur);
+    document.getElementById("lb-caption").textContent = proofCaption(cur);
     document.getElementById("lb-counter").textContent = (state.activeProofIdx + 1) + " / " + PROOFS.length;
     document.getElementById("lightbox-modal").hidden = false;
   }
 
   function closeLightbox() {
+    const img = document.getElementById("lb-img");
+    if (img) img.removeAttribute("src");
     document.getElementById("lightbox-modal").hidden = true;
   }
 
@@ -3212,6 +3557,7 @@ def render_qto_html_report(
     favicon_uri = _favicon_data_uri()
     hdr_logo = _inline_brand_svg("hdr", "nav-logo-mark")
     ftr_logo = _inline_brand_svg("ftr", "footer-logo-mark")
+    offline_font_css = _build_offline_arabic_font_css(sheet_spec)
 
     doc_html = (
         "<!DOCTYPE html>\n"
@@ -3221,7 +3567,7 @@ def render_qto_html_report(
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
         f"  <title>{safe_title} - OpenQTO</title>\n"
         f'  <link rel="icon" type="image/svg+xml" href="{favicon_uri}">\n'
-        f"  <style>{_REPORT_CSS}</style>\n"
+        f"  <style>{offline_font_css}{_REPORT_CSS}</style>\n"
         "</head>\n"
         "<body>\n"
         '  <div class="page-shell">\n'
@@ -3294,7 +3640,7 @@ def render_qto_html_report(
         '                <div id="cutaway-well" class="cutaway-well" dir="ltr"></div>\n'
         '                <div class="cutaway-side">\n'
         '                  <h2 id="cutaway-title" class="cutaway-heading">Interactive 3D Quantity Massing</h2>\n'
-        '                  <p id="cutaway-desc" class="cutaway-desc"></p>\n'
+        '                  <p id="cutaway-desc" class="cutaway-desc no-print"></p>\n'
         '                  <div id="cutaway-list" class="cutaway-list"></div>\n'
         "                </div>\n"
         "              </div>\n"
@@ -3305,7 +3651,7 @@ def render_qto_html_report(
         '          <div class="boq-head-row">\n'
         "            <div>\n"
         '              <h2 id="boq-title" class="section-h2">Bill of Quantities &amp; Entity Audit</h2>\n'
-        '              <p id="boq-subtitle" class="section-sub"></p>\n'
+        '              <p id="boq-subtitle" class="section-sub no-print"></p>\n'
         "            </div>\n"
         '            <div class="search-box no-print">\n'
         '              <svg class="ico-sm search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>\n'
@@ -3371,7 +3717,7 @@ def render_qto_html_report(
         "    </div>\n"
         '    <div class="lb-stage">\n'
         '      <button type="button" id="lb-prev" class="lb-step-btn lb-prev" aria-label="Previous proof"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>\n'
-        '      <img id="lb-img" src="" alt="Proof preview">\n'
+        '      <img id="lb-img" alt="Proof preview">\n'
         '      <button type="button" id="lb-next" class="lb-step-btn lb-next" aria-label="Next proof"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></button>\n'
         "    </div>\n"
         '    <div id="lb-counter" dir="ltr"></div>\n'

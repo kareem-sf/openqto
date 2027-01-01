@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import struct
+import tempfile
 import uuid
 import zlib
 from array import array
@@ -41,10 +43,25 @@ _PDF_TOKEN_RE = re.compile(
     rb"|\((?:\\.|[^\\()])*\)"
     rb"|%[^\r\n]*"
 )
+# Balanced-paren tokenizer variant used whenever '(' is present in a stream chunk (ISO 32000-1 Sec. 7.3.4.2)
+_PDF_TOKEN_PAREN_RE = re.compile(
+    rb"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+    rb"|[A-Za-z*'\"]+"
+    rb"|/[^\s\[\]<>(){}/%]+"
+    rb"|\[|\]"
+    rb"|<<|>>"
+    rb"|<[0-9A-Fa-f\s]*>"
+    rb"|\("
+    rb"|%[^\r\n]*"
+)
 
 _TOKEN_CHUNK_BYTES = 32_768
 _PDF_STREAM_CACHE_SCHEMA = "pdf_stream_v2"
+_PDF_STREAM_PARSER_REV = "rev3"
 _PDF_CACHE_MAGIC = b"OQPV2\x00"
+_MAX_CACHE_DECOMPRESSED_BYTES = 128 * 1024 * 1024
+_MAX_FORM_XOBJECT_INVOCATIONS = 2000
+_MAX_FORM_XOBJECT_DECODED_BYTES = 64 * 1024 * 1024
 _PDF_VECTOR_CACHE_MAX_ENTRIES = 4
 _PDF_VECTOR_CACHE_MAX_SINGLE_PAGE_ITEMS = 2_000
 _PDF_VECTOR_CACHE_MAX_TOTAL_ITEMS = 8_000
@@ -69,6 +86,16 @@ def _is_low_contrast_bg_rgb(rgb: tuple[float, float, float]) -> bool:
     sat = (mx - mn) / mx if mx > 1e-4 else 0.0
     lum = 0.299 * r + 0.587 * g + 0.114 * b
     return lum >= 0.45 and sat < 0.18
+
+
+def _is_chromatic_rgb(rgb: tuple[float, float, float]) -> bool:
+    """Returns True for non-neutral chromatic strokes/fills (sat >= 0.18 and value >= 0.22)."""
+    r, g, b = rgb
+    mx = max(r, g, b)
+    if mx < 0.22:
+        return False
+    mn = min(r, g, b)
+    return ((mx - mn) / mx) >= 0.18
 
 
 @dataclass(slots=True)
@@ -304,16 +331,62 @@ def clear_pdf_stream_cache() -> None:
     _PDF_VECTOR_CACHE_TOTAL_ITEMS = 0
 
 
-def _iter_token_chunks(raw_bytes: bytes) -> Iterator[list[bytes]]:
-    """Yields token lists in bounded ~64 KB chunks without splitting literal/hex strings or comments."""
+def _skip_pdf_literal_string(data: bytes, start: int) -> int:
+    """Advances past an ISO 32000-1 PDF literal string `(...)` starting at `(`, handling escapes and balanced nesting."""
+    n = len(data)
+    pos = start + 1
+    depth = 1
+    while pos < n and depth > 0:
+        b = data[pos]
+        if b == 92:  # '\\'
+            pos += 2
+            continue
+        if b == 40:  # '('
+            depth += 1
+        elif b == 41:  # ')'
+            depth -= 1
+        pos += 1
+    return pos
+
+
+def _tokenize_pdf_chunk_with_parens(raw_bytes: bytes, start: int, end_target: int) -> tuple[list[bytes], int]:
+    """Tokenizes raw_bytes from start up to at least end_target, preserving balanced nested `(...)` literal strings."""
+    toks: list[bytes] = []
+    search = _PDF_TOKEN_PAREN_RE.search
+    pos = start
     n = len(raw_bytes)
+    while pos < n:
+        m = search(raw_bytes, pos)
+        if m is None:
+            pos = n
+            break
+        tok = m.group(0)
+        if tok == b"(":
+            new_pos = _skip_pdf_literal_string(raw_bytes, m.start())
+            toks.append(raw_bytes[m.start() : new_pos])
+            pos = new_pos
+        else:
+            toks.append(tok)
+            pos = m.end()
+        if pos >= end_target:
+            break
+    return toks, pos
+
+
+def _iter_token_chunks(raw_bytes: bytes) -> Iterator[list[bytes]]:
+    """Yields token lists in bounded ~32 KB chunks without splitting literal/hex strings or comments."""
+    n = len(raw_bytes)
+    has_paren = b"(" in raw_bytes
     if n <= _TOKEN_CHUNK_BYTES:
-        yield _PDF_TOKEN_RE.findall(raw_bytes)
+        if has_paren:
+            toks, _ = _tokenize_pdf_chunk_with_parens(raw_bytes, 0, n)
+            yield toks
+        else:
+            yield _PDF_TOKEN_RE.findall(raw_bytes)
         return
-    has_str_delim = (b"(" in raw_bytes) or (b"<" in raw_bytes)
+    has_str_delim = has_paren or (b"<" in raw_bytes)
     pos = 0
     findall = _PDF_TOKEN_RE.findall
-    finditer = _PDF_TOKEN_RE.finditer
     while pos < n:
         end = min(n, pos + _TOKEN_CHUNK_BYTES)
         if end < n:
@@ -326,21 +399,19 @@ def _iter_token_chunks(raw_bytes: bytes) -> Iterator[list[bytes]]:
                 yield findall(raw_bytes, pos, split_end)
                 pos = split_end
                 continue
-            # Chunk contains '(' or '<' (or has no nearby newline): step cleanly via finditer to a full token end
-            chunk_toks: list[bytes] = []
-            last_end = pos
-            for m in finditer(raw_bytes, pos):
-                chunk_toks.append(m.group(0))
-                last_end = m.end()
-                if last_end >= end:
-                    break
+            chunk_toks, last_end = _tokenize_pdf_chunk_with_parens(raw_bytes, pos, end)
             if chunk_toks:
                 yield chunk_toks
             if last_end <= pos:
                 break
             pos = last_end
         else:
-            yield findall(raw_bytes, pos, n)
+            if has_paren and raw_bytes.find(b"(", pos, n) != -1:
+                chunk_toks, _ = _tokenize_pdf_chunk_with_parens(raw_bytes, pos, n)
+                if chunk_toks:
+                    yield chunk_toks
+            else:
+                yield findall(raw_bytes, pos, n)
             break
 
 
@@ -454,10 +525,50 @@ def _clone_page_vector_data(src: PDFPageVectorData) -> PDFPageVectorData:
     )
 
 
+def _ensure_private_cache_dir(cache_dir: Path) -> Path | None:
+    """Returns a verified user-owned cache directory, scoping directly-passed system temp dirs to UID 0o700."""
+    try:
+        tmp_root = Path(tempfile.gettempdir()).resolve()
+        target = cache_dir
+        if target.exists() and target.is_symlink():
+            return None
+        resolved = target.resolve()
+        if resolved == tmp_root:
+            uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "user"
+            target = resolved / f"openqto_pdf_cache_{uid_tag}"
+        if target.exists() and target.is_symlink():
+            return None
+        created = not target.exists()
+        target.mkdir(parents=True, exist_ok=True)
+        in_tmp = False
+        try:
+            in_tmp = target.resolve().is_relative_to(tmp_root)
+        except Exception:
+            in_tmp = False
+        if created or in_tmp:
+            try:
+                os.chmod(target, 0o700)
+            except OSError:
+                pass
+        if hasattr(os, "getuid"):
+            st = target.stat()
+            if st.st_uid != os.getuid():
+                return None
+        return target
+    except Exception:
+        return None
+
+
 def _save_page_vector_json(cache_path: Path, data: PDFPageVectorData) -> None:
     """Writes zero-pickle page cache: compact JSON (pdf_stream_v1) for <=15k items, or zlib columnar bin (pdf_stream_v2) for dense >15k sheets."""
     try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        safe_parent = _ensure_private_cache_dir(cache_path.parent)
+        if safe_parent is None:
+            return
+        cache_path = safe_parent / cache_path.name
+        json_path = cache_path.with_suffix(".json")
+        if cache_path.is_symlink() or json_path.is_symlink():
+            return
         use_compact_bin = len(data.items) > 15_000
         meta: dict[str, Any] = {
             "schema": _PDF_STREAM_CACHE_SCHEMA if use_compact_bin else "pdf_stream_v1",
@@ -519,11 +630,12 @@ def _save_page_vector_json(cache_path: Path, data: PDFPageVectorData) -> None:
                 }
                 for it in data.items
             ]
-            json_path = cache_path.with_suffix(".json")
             tmp_path = json_path.with_name(f"{json_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
             try:
                 tmp_path.write_text(json.dumps(meta, separators=(",", ":")), encoding="utf-8")
                 tmp_path.replace(json_path)
+                # Remove any stale sibling .bin cache so it can never shadow the newer .json cache
+                cache_path.unlink(missing_ok=True)
             except Exception:
                 try:
                     tmp_path.unlink(missing_ok=True)
@@ -542,6 +654,8 @@ def _save_page_vector_json(cache_path: Path, data: PDFPageVectorData) -> None:
                 fh.write(comp.compress(batch.to_bytes()))
                 fh.write(comp.flush())
             tmp_path.replace(cache_path)
+            # Remove any stale sibling .json cache
+            json_path.unlink(missing_ok=True)
         except Exception:
             try:
                 tmp_path.unlink(missing_ok=True)
@@ -552,23 +666,62 @@ def _save_page_vector_json(cache_path: Path, data: PDFPageVectorData) -> None:
         pass
 
 
+def _decompress_bounded_zlib(payload: bytes, max_bytes: int = _MAX_CACHE_DECOMPRESSED_BYTES) -> bytes | None:
+    """Decompresses a zlib stream strictly capped at max_bytes, rejecting bombs and truncated streams."""
+    try:
+        decomp = zlib.decompressobj()
+        out = decomp.decompress(payload, max_bytes)
+        if decomp.unconsumed_tail:
+            return None
+        rem = max_bytes - len(out)
+        if rem > 0:
+            tail = decomp.flush(rem)
+            if tail:
+                out += tail
+        if not decomp.eof or len(out) > max_bytes:
+            return None
+        return out
+    except Exception:
+        return None
+
+
 def _load_page_vector_json(cache_path: Path) -> PDFPageVectorData | None:
     try:
         raw: Any = None
         items: list[ExtractedGeomItem] = []
-        if cache_path.is_file():
+        json_path = cache_path.with_suffix(".json")
+        has_bin = cache_path.is_file() and not cache_path.is_symlink()
+        has_json = json_path.is_file() and not json_path.is_symlink()
+        if not has_bin and not has_json:
+            return None
+        if hasattr(os, "getuid"):
+            uid = os.getuid()
+            if has_bin and cache_path.stat().st_uid != uid:
+                has_bin = False
+            if has_json and json_path.stat().st_uid != uid:
+                has_json = False
+            if not has_bin and not has_json:
+                return None
+        # If both sibling cache files somehow coexist, read strictly the newer one
+        prefer_bin = has_bin and (not has_json or cache_path.stat().st_mtime_ns >= json_path.stat().st_mtime_ns)
+        if prefer_bin:
+            if cache_path.stat().st_size > _MAX_CACHE_DECOMPRESSED_BYTES:
+                return None
             blob = cache_path.read_bytes()
             if not blob.startswith(_PDF_CACHE_MAGIC):
                 return None
-            raw_blob = zlib.decompress(blob[len(_PDF_CACHE_MAGIC) :])
+            raw_blob = _decompress_bounded_zlib(blob[len(_PDF_CACHE_MAGIC) :], _MAX_CACHE_DECOMPRESSED_BYTES)
+            if raw_blob is None or len(raw_blob) < 4:
+                return None
             (meta_len,) = struct.unpack_from("<I", raw_blob, 0)
+            if 4 + meta_len > len(raw_blob):
+                return None
             raw = json.loads(raw_blob[4 : 4 + meta_len].decode("utf-8"))
             if not isinstance(raw, dict) or raw.get("schema") != _PDF_STREAM_CACHE_SCHEMA:
                 return None
             items = ColumnarVectorBatch.from_bytes(raw_blob[4 + meta_len :]).to_items()
         else:
-            json_path = cache_path.with_suffix(".json")
-            if not json_path.is_file():
+            if json_path.stat().st_size > _MAX_CACHE_DECOMPRESSED_BYTES:
                 return None
             raw = json.loads(json_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict) or raw.get("schema") != "pdf_stream_v1":
@@ -702,7 +855,7 @@ class _GState:
     fill_alpha: float = 1.0
     stroke_alpha: float = 1.0
     clip_box_mm: tuple[float, float, float, float] = (0.0, 0.0, 1e9, 1e9)
-    clip_poly_mm: Polygon | None = None
+    clip_poly_mm: Any = None
     clip_poly_is_rect: bool = False
     clip_empty: bool = False
 
@@ -854,32 +1007,55 @@ def _quantize_color_name(rgb: tuple[float, float, float]) -> str:
     r, g, b = (max(0.0, min(1.0, float(v))) for v in rgb)
     mx = max(r, g, b)
     mn = min(r, g, b)
-    sat = (mx - mn) / mx if mx > 1e-4 else 0.0
+    delta = mx - mn
+    sat = delta / mx if mx > 1e-4 else 0.0
     if mx < 0.22:
         return "BLACK"
     if mn > 0.88:
         return "WHITE"
     if sat < 0.18:
         return "DARKGRAY" if mx < 0.55 else "GRAY"
-    if r >= g and r >= b:
-        if g > 0.55 and b < 0.35:
-            return "AMBER"
-        if b > 0.50:
-            return "MAGENTA"
+    if delta <= 1e-6:
+        return "DARKGRAY" if mx < 0.55 else "GRAY"
+    if mx == r:
+        hue = (60.0 * ((g - b) / delta)) % 360.0
+    elif mx == g:
+        hue = (60.0 * ((b - r) / delta) + 120.0) % 360.0
+    else:
+        hue = (60.0 * ((r - g) / delta) + 240.0) % 360.0
+    if hue < 15.0 or hue >= 340.0:
         return "RED"
-    if g >= r and g >= b:
-        if b > 0.50:
-            return "CYAN"
+    if hue < 45.0:
+        return "BROWN" if mx <= 0.68 else "ORANGE"
+    if hue < 72.0:
+        return "BROWN" if mx <= 0.55 else "YELLOW"
+    if hue < 165.0:
         return "GREEN"
-    if r > 0.40:
+    if hue < 200.0:
+        return "CYAN"
+    if hue < 260.0:
+        return "BLUE"
+    if hue < 295.0:
         return "PURPLE"
-    return "BLUE"
+    return "MAGENTA"
 
 
 def _quantize_lw_mm(lw_mm: float) -> str:
     bins = (0.10, 0.15, 0.20, 0.25, 0.35, 0.50, 0.70, 1.00)
     best = min(bins, key=lambda b: abs(lw_mm - b))
     return f"{best:.2f}mm"
+
+
+def _classify_dash_tag(dash: tuple[int, ...]) -> str:
+    if not dash:
+        return "SOLID"
+    if len(dash) >= 4:
+        on_dashes = dash[0::2]
+        min_on = min(on_dashes)
+        max_on = max(on_dashes)
+        if min_on > 0 and max_on >= min_on * 1.8:
+            return "DASH_DOT"
+    return "DASHED"
 
 
 def _make_style_layer_name(
@@ -896,7 +1072,7 @@ def _make_style_layer_name(
         return name, sig
     cname = _quantize_color_name(stroke_rgb)
     lw_tag = _quantize_lw_mm(lw_mm)
-    dash_tag = "DASHED" if dash else "SOLID"
+    dash_tag = _classify_dash_tag(dash)
     name = f"STYLE_{cname}_LW{lw_tag}_{dash_tag}"
     sig = f"stroke={cname},lw={lw_tag},dash={dash_tag}"
     return name, sig
@@ -1023,7 +1199,8 @@ def _get_stream_bytes(contents_obj: Any) -> bytes:
 
 def _parse_float(tok: bytes) -> float | None:
     try:
-        return float(tok)
+        v = float(tok)
+        return v if math.isfinite(v) else None
     except ValueError:
         return None
 
@@ -1049,26 +1226,38 @@ def parse_pdf_page_vectors(
     disk_cache_path: Path | None = None
     if cache_key:
         cb_sig = tuple(round(x, 4) for x in cb)
-        mem_key = (cache_key, page_index_1based, cb_sig, round(user_unit, 6), rotate_deg, round(x_offset_mm, 4), max_items_per_page, HAS_SHAPELY)
+        mem_key = (
+            _PDF_STREAM_PARSER_REV,
+            cache_key,
+            page_index_1based,
+            cb_sig,
+            round(user_unit, 6),
+            rotate_deg,
+            round(x_offset_mm, 4),
+            max_items_per_page,
+            HAS_SHAPELY,
+        )
         cached_mem = _PDF_VECTOR_CACHE.get(mem_key)
         if cached_mem is not None:
             _PDF_VECTOR_CACHE.move_to_end(mem_key)
             return _clone_page_vector_data(cached_mem)
         if cache_dir is not None:
-            kh = hashlib.sha256(repr(mem_key).encode("utf-8")).hexdigest()[:24]
-            disk_cache_path = cache_dir / f"{_PDF_STREAM_CACHE_SCHEMA}_{kh}.bin"
-            cached_disk = _load_page_vector_json(disk_cache_path)
-            if cached_disk is not None:
-                if len(cached_disk.items) <= _PDF_VECTOR_CACHE_MAX_SINGLE_PAGE_ITEMS:
-                    while _PDF_VECTOR_CACHE and (
-                        len(_PDF_VECTOR_CACHE) >= _PDF_VECTOR_CACHE_MAX_ENTRIES
-                        or _PDF_VECTOR_CACHE_TOTAL_ITEMS + len(cached_disk.items) > _PDF_VECTOR_CACHE_MAX_TOTAL_ITEMS
-                    ):
-                        _, evicted = _PDF_VECTOR_CACHE.popitem(last=False)
-                        _PDF_VECTOR_CACHE_TOTAL_ITEMS = max(0, _PDF_VECTOR_CACHE_TOTAL_ITEMS - len(evicted.items))
-                    _PDF_VECTOR_CACHE[mem_key] = cached_disk
-                    _PDF_VECTOR_CACHE_TOTAL_ITEMS += len(cached_disk.items)
-                return _clone_page_vector_data(cached_disk)
+            safe_cache_dir = _ensure_private_cache_dir(cache_dir)
+            if safe_cache_dir is not None:
+                kh = hashlib.sha256(repr(mem_key).encode("utf-8")).hexdigest()[:24]
+                disk_cache_path = safe_cache_dir / f"{_PDF_STREAM_CACHE_SCHEMA}_{kh}.bin"
+                cached_disk = _load_page_vector_json(disk_cache_path)
+                if cached_disk is not None:
+                    if len(cached_disk.items) <= _PDF_VECTOR_CACHE_MAX_SINGLE_PAGE_ITEMS:
+                        while _PDF_VECTOR_CACHE and (
+                            len(_PDF_VECTOR_CACHE) >= _PDF_VECTOR_CACHE_MAX_ENTRIES
+                            or _PDF_VECTOR_CACHE_TOTAL_ITEMS + len(cached_disk.items) > _PDF_VECTOR_CACHE_MAX_TOTAL_ITEMS
+                        ):
+                            _, evicted = _PDF_VECTOR_CACHE.popitem(last=False)
+                            _PDF_VECTOR_CACHE_TOTAL_ITEMS = max(0, _PDF_VECTOR_CACHE_TOTAL_ITEMS - len(evicted.items))
+                        _PDF_VECTOR_CACHE[mem_key] = cached_disk
+                        _PDF_VECTOR_CACHE_TOTAL_ITEMS += len(cached_disk.items)
+                    return _clone_page_vector_data(cached_disk)
 
     page_to_mm, paper_w_mm, paper_h_mm = build_page_to_upright_mm_matrix(
         (cb[0], cb[1], cb[2], cb[3]),
@@ -1095,14 +1284,22 @@ def parse_pdf_page_vectors(
     clip_vp_map: dict[tuple[int, int, int, int], PDFClipViewport] = {}
     handle_seq = 0
     visited_forms: set[int] = set()
+    form_xobject_invocations = [0]
+    form_xobject_bytes = [0]
+    form_xobject_capped = [False]
     # Heavy CAD streams (>2MB raw) drop sub-0.18mm micro-ticks/glyph strokes during streaming for <=10s latency
     heavy_mode = False
     # Foreground-priority item pools: keep 100% of dark/chromatic electrical foreground on dense flattened sheets
     # without letting light-gray architectural xref background starve foreground strokes!
-    # When len(fg) + len(bg) <= max_items_per_page, both pools merge in exact original emission order (0.000% parity).
+    # Also reserve a dedicated chromatic overflow slot so 120k+ dark-achromatic cross-hatch strokes can NEVER starve
+    # chromatic RGB takeoff lines (fire/water/MEP/electrical).
     max_fg_items = max(max_items_per_page, 120_000) if max_items_per_page >= 85_000 else max_items_per_page
     max_bg_items = max_items_per_page
+    chromatic_reserve = min(24_000, max(1, max_fg_items // 5))
     fg_entries: list[tuple[int, ExtractedGeomItem]] = []
+    fg_is_chromatic: list[bool] = []
+    achromatic_fg_count = 0
+    chromatic_overflow: list[tuple[int, ExtractedGeomItem, bool | None]] = []
     bg_entries: list[tuple[int, ExtractedGeomItem]] = []
     emit_seq = 0
     fg_trunc_overflow = 0
@@ -1111,7 +1308,7 @@ def parse_pdf_page_vectors(
     # Hot-path caches for CTM scale and style-cluster layer names (eliminates hundreds of thousands of redundant quantizations)
     last_scale_ctm: tuple[float, float, float, float, float, float] | None = None
     last_scale_val = 1.0
-    style_cache: dict[tuple[bool, tuple[float, float, float], float, tuple[int, ...]], tuple[str, str]] = {}
+    style_cache: dict[tuple[bool, tuple[float, float, float], float, str], tuple[str, str]] = {}
     has_x_offset = abs(x_offset_mm) > 1e-6
 
     def _next_handle(prefix: str = "P") -> str:
@@ -1127,8 +1324,19 @@ def parse_pdf_page_vectors(
         # skipping its Shapely allocation saves ~35 MB peak RSS with identical output.
         return len(fg_entries) >= 500 and (len(fg_entries) + len(bg_entries)) >= max_items_per_page
 
-    def _append_item(item: ExtractedGeomItem, *, is_bg: bool, glyph_non_conv: bool | None = None) -> bool:
-        nonlocal emit_seq, fg_trunc_overflow, bg_trunc_overflow
+    def _fg_budget_full(is_chromatic: bool) -> bool:
+        if len(fg_entries) < max_fg_items:
+            return False
+        return not (is_chromatic and len(chromatic_overflow) < min(chromatic_reserve, achromatic_fg_count))
+
+    def _append_item(
+        item: ExtractedGeomItem,
+        *,
+        is_bg: bool,
+        is_chromatic: bool = False,
+        glyph_non_conv: bool | None = None,
+    ) -> bool:
+        nonlocal emit_seq, fg_trunc_overflow, bg_trunc_overflow, achromatic_fg_count
         if is_bg:
             if _bg_budget_full():
                 bg_trunc_overflow += 1
@@ -1139,10 +1347,17 @@ def parse_pdf_page_vectors(
                 glyph_cand_refs.append((True, len(bg_entries) - 1, glyph_non_conv))
             return True
         if len(fg_entries) >= max_fg_items:
+            if is_chromatic and len(chromatic_overflow) < min(chromatic_reserve, achromatic_fg_count):
+                emit_seq += 1
+                chromatic_overflow.append((emit_seq, item, glyph_non_conv))
+                return True
             fg_trunc_overflow += 1
             return False
         emit_seq += 1
         fg_entries.append((emit_seq, item))
+        fg_is_chromatic.append(is_chromatic)
+        if not is_chromatic:
+            achromatic_fg_count += 1
         if glyph_non_conv is not None:
             glyph_cand_refs.append((False, len(fg_entries) - 1, glyph_non_conv))
         # Eagerly trim guaranteed-dropped tail of bg_entries in 4096-item chunks as foreground grows,
@@ -1158,7 +1373,7 @@ def parse_pdf_page_vectors(
     def _resolve_style_layer(is_fill_only: bool, gs: _GState, lw_mm: float) -> str:
         rgb = gs.fill_rgb if is_fill_only else gs.stroke_rgb
         lw_key = 0.0 if is_fill_only else round(lw_mm, 3)
-        dash_key = () if is_fill_only else (1,) if gs.dash else ()
+        dash_key = "" if is_fill_only else _classify_dash_tag(gs.dash)
         ckey = (is_fill_only, rgb, lw_key, dash_key)
         cached = style_cache.get(ckey)
         if cached is not None:
@@ -1185,7 +1400,8 @@ def parse_pdf_page_vectors(
             return
         is_stroke = op in (b"S", b"s", b"B", b"B*", b"b", b"b*")
         is_fill = op in (b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*")
-        force_close = op in (b"s", b"b", b"b*", b"f", b"F", b"f*", b"B", b"B*")
+        # Per ISO 32000-1 Table 60, 's' (= h S) closes ONLY the current subpath (handled on push), NOT earlier open subpaths.
+        force_close = op in (b"b", b"b*", b"f", b"F", b"f*", b"B", b"B*")
 
         # Skip invisible white fills covering whole page background
         if is_fill and not is_stroke:
@@ -1272,8 +1488,10 @@ def parse_pdf_page_vectors(
                             continue
                 if len(raw_rings) >= 2:
                     is_fill_only_c = is_fill and not is_stroke
-                    is_bg_c = _is_low_contrast_bg_rgb(gs.fill_rgb if is_fill_only_c else gs.stroke_rgb)
-                    if (is_bg_c and len(bg_entries) >= max_bg_items) or (not is_bg_c and len(fg_entries) >= max_fg_items):
+                    active_rgb_c = gs.fill_rgb if is_fill_only_c else gs.stroke_rgb
+                    is_bg_c = _is_low_contrast_bg_rgb(active_rgb_c)
+                    is_chrom_c = (not is_bg_c) and _is_chromatic_rgb(active_rgb_c)
+                    if (is_bg_c and len(bg_entries) >= max_bg_items) or (not is_bg_c and _fg_budget_full(is_chrom_c)):
                         if is_bg_c:
                             bg_trunc_overflow += len(raw_rings)
                         else:
@@ -1283,7 +1501,7 @@ def parse_pdf_page_vectors(
                     layer_name_c = active_ocg if (has_active_ocg and active_ocg) else _resolve_style_layer(is_fill_only_c, gs, lw_mm)
                     clip_g_c = gs.clip_poly_mm if gs.clip_poly_mm is not None else box(*cbox)
                     for ap in assembled:
-                        if (is_bg_c and len(bg_entries) >= max_bg_items) or (not is_bg_c and len(fg_entries) >= max_fg_items):
+                        if (is_bg_c and len(bg_entries) >= max_bg_items) or (not is_bg_c and _fg_budget_full(is_chrom_c)):
                             if is_bg_c:
                                 bg_trunc_overflow += 1
                             else:
@@ -1329,6 +1547,7 @@ def parse_pdf_page_vectors(
                                 is_closed=True,
                             ),
                             is_bg=is_bg_c,
+                            is_chromatic=is_chrom_c,
                         )
                     return
 
@@ -1337,12 +1556,13 @@ def parse_pdf_page_vectors(
         cached_layer_name: str | None = active_ocg if (has_active_ocg and active_ocg) else None
         active_rgb = gs.fill_rgb if is_fill_only else gs.stroke_rgb
         is_bg_sub = _is_low_contrast_bg_rgb(active_rgb)
+        is_chrom_sub = (not is_bg_sub) and _is_chromatic_rgb(active_rgb)
         mx_c = max(active_rgb)
         mn_c = min(active_rgb)
         is_neutral_ink = (mx_c < 0.25) or ((mx_c - mn_c) / max(mx_c, 1e-4) < 0.18)
 
         for raw_pts, closed_flag in subpaths:
-            if (is_bg_sub and len(bg_entries) >= max_bg_items) or (not is_bg_sub and len(fg_entries) >= max_fg_items):
+            if (is_bg_sub and len(bg_entries) >= max_bg_items) or (not is_bg_sub and _fg_budget_full(is_chrom_sub)):
                 if is_bg_sub:
                     bg_trunc_overflow += 1
                 else:
@@ -1492,6 +1712,7 @@ def parse_pdf_page_vectors(
                                     is_closed=True,
                                 ),
                                 is_bg=is_bg_sub,
+                                is_chromatic=is_chrom_sub,
                                 glyph_non_conv=g_nc,
                             )
                             continue
@@ -1528,6 +1749,7 @@ def parse_pdf_page_vectors(
                                 open_gap_raw=0.0,
                             ),
                             is_bg=is_bg_sub,
+                            is_chromatic=is_chrom_sub,
                             glyph_non_conv=True if is_outlined_glyph else None,
                         )
                         continue
@@ -1556,6 +1778,7 @@ def parse_pdf_page_vectors(
                             open_gap_raw=gap,
                         ),
                         is_bg=is_bg_sub,
+                        is_chromatic=is_chrom_sub,
                         glyph_non_conv=True if is_outlined_glyph else None,
                     )
                     continue
@@ -1588,7 +1811,7 @@ def parse_pdf_page_vectors(
                     clipped_runs.append(cur_run)
 
                 for run in clipped_runs:
-                    if (is_bg_sub and len(bg_entries) >= max_bg_items) or (not is_bg_sub and len(fg_entries) >= max_fg_items):
+                    if (is_bg_sub and len(bg_entries) >= max_bg_items) or (not is_bg_sub and _fg_budget_full(is_chrom_sub)):
                         if is_bg_sub:
                             bg_trunc_overflow += 1
                         else:
@@ -1619,6 +1842,7 @@ def parse_pdf_page_vectors(
                                 open_gap_raw=gap,
                             ),
                             is_bg=is_bg_sub,
+                            is_chromatic=is_chrom_sub,
                             glyph_non_conv=True if is_outlined_glyph else None,
                         )
                         continue
@@ -1634,7 +1858,7 @@ def parse_pdf_page_vectors(
                     elif run_ls.geom_type in ("MultiLineString", "GeometryCollection"):
                         ls_parts = [sub for sub in run_ls.geoms if sub.geom_type == "LineString"]
                     for lp_part in ls_parts:
-                        if (is_bg_sub and len(bg_entries) >= max_bg_items) or (not is_bg_sub and len(fg_entries) >= max_fg_items):
+                        if (is_bg_sub and len(bg_entries) >= max_bg_items) or (not is_bg_sub and _fg_budget_full(is_chrom_sub)):
                             if is_bg_sub:
                                 bg_trunc_overflow += 1
                             else:
@@ -1666,6 +1890,7 @@ def parse_pdf_page_vectors(
                                 open_gap_raw=gap,
                             ),
                             is_bg=is_bg_sub,
+                            is_chromatic=is_chrom_sub,
                             glyph_non_conv=True if is_outlined_glyph else None,
                         )
 
@@ -1712,13 +1937,156 @@ def parse_pdf_page_vectors(
         subpaths: list[tuple[list[tuple[float, float]], bool]] = []
         cur_sub: list[tuple[float, float]] = []
         cur_pt: tuple[float, float] = (0.0, 0.0)
-        pending_clip = False
+        pending_clip_op: bytes | None = None
+        in_text_object = False
         active_ocg = next((x for x in reversed(ocg_stack) if x), None)
         path_paint_ops = _PATH_PAINT_OPS
         clip_ops = _CLIP_OPS
         hypot = math.hypot
         _float = float
+        _isfinite = math.isfinite
         raw_path_ops = 0
+
+        _TEXT_ALLOWED_OPS = frozenset(
+            {
+                b"BDC",
+                b"BMC",
+                b"EMC",
+                b"RG",
+                b"rg",
+                b"G",
+                b"g",
+                b"K",
+                b"k",
+                b"SC",
+                b"SCN",
+                b"sc",
+                b"scn",
+                b"gs",
+                b"w",
+                b"d",
+            }
+        )
+
+        def _extract_poly_geom(geom_in: Any) -> Any:
+            if geom_in is None or geom_in.is_empty:
+                return Polygon()
+            if geom_in.geom_type in ("Polygon", "MultiPolygon"):
+                return geom_in
+            if geom_in.geom_type == "GeometryCollection":
+                pparts: list[Polygon] = []
+                for sub_g in geom_in.geoms:
+                    if sub_g.geom_type == "Polygon" and sub_g.area > 1e-4:
+                        pparts.append(sub_g)
+                    elif sub_g.geom_type == "MultiPolygon":
+                        for mp_sub in sub_g.geoms:
+                            if mp_sub.area > 1e-4:
+                                pparts.append(mp_sub)
+                if not pparts:
+                    return Polygon()
+                return pparts[0] if len(pparts) == 1 else MultiPolygon(pparts)
+            return Polygon()
+
+        def _apply_clip_path(clip_subpaths: list[tuple[list[tuple[float, float]], bool]], clip_op: bytes) -> None:
+            nonlocal cminx, cminy, cmaxx, cmaxy
+            if not clip_subpaths or gs.clip_empty:
+                return
+            all_xs = [p[0] for sp, _ in clip_subpaths for p in sp]
+            all_ys = [p[1] for sp, _ in clip_subpaths for p in sp]
+            if not all_xs or not all_ys:
+                return
+            if not (all(_isfinite(v) for v in all_xs) and all(_isfinite(v) for v in all_ys)):
+                return
+            sp_minx, sp_maxx = min(all_xs), max(all_xs)
+            sp_miny, sp_maxy = min(all_ys), max(all_ys)
+            nx0 = max(cminx, sp_minx)
+            ny0 = max(cminy, sp_miny)
+            nx1 = min(cmaxx, sp_maxx)
+            ny1 = min(cmaxy, sp_maxy)
+            if not (nx1 > nx0 and ny1 > ny0):
+                gs.clip_empty = True
+                return
+            clip_rings: list[Polygon] = []
+            for sp_pts, _cf in clip_subpaths:
+                if len(sp_pts) < 3:
+                    continue
+                rg = list(sp_pts)
+                if hypot(rg[-1][0] - rg[0][0], rg[-1][1] - rg[0][1]) > 1e-5:
+                    rg.append(rg[0])
+                if len(rg) >= 4:
+                    try:
+                        rp: Any = Polygon(rg)
+                        if not rp.is_valid:
+                            rp = rp.buffer(0)
+                        if rp.geom_type == "Polygon" and rp.area > 1e-6:
+                            clip_rings.append(rp)
+                        elif rp.geom_type == "MultiPolygon":
+                            for sub_p in rp.geoms:
+                                if sub_p.area > 1e-6:
+                                    clip_rings.append(sub_p)
+                    except Exception:
+                        continue
+            if not clip_rings:
+                gs.clip_empty = True
+                return
+            if len(clip_rings) == 1:
+                cpoly: Any = clip_rings[0]
+            else:
+                assembled_c = assemble_compound_polygon(clip_rings, even_odd=(clip_op == b"W*"))
+                valid_c = [p for p in assembled_c if not p.is_empty and p.area > 1e-6]
+                if not valid_c:
+                    gs.clip_empty = True
+                    return
+                if len(valid_c) == 1:
+                    cpoly = valid_c[0]
+                else:
+                    acc_c: Any = valid_c[0]
+                    for nxt_c in valid_c[1:]:
+                        acc_c = acc_c.union(nxt_c)
+                    cpoly = _extract_poly_geom(acc_c)
+                    if cpoly.is_empty or cpoly.area <= 1e-6:
+                        gs.clip_empty = True
+                        return
+            gs.clip_box_mm = (nx0, ny0, nx1, ny1)
+            cminx, cminy, cmaxx, cmaxy = nx0, ny0, nx1, ny1
+            c_area = (nx1 - nx0) * (ny1 - ny0)
+            ratio = c_area / page_area_mm2
+            if 0.04 <= ratio <= 0.88:
+                vkey = (round(nx0), round(ny0), round(nx1), round(ny1))
+                if vkey not in clip_vp_map:
+                    clip_vp_map[vkey] = PDFClipViewport(
+                        bbox_mm=(round(nx0, 3), round(ny0, 3), round(nx1, 3), round(ny1, 3)),
+                        area_ratio=round(ratio, 4),
+                    )
+            sp_aabb_area = max(1e-9, (sp_maxx - sp_minx) * (sp_maxy - sp_miny))
+            is_non_rect = (
+                cpoly.geom_type != "Polygon"
+                or len(cpoly.interiors) > 0
+                or abs(cpoly.area - sp_aabb_area) > 1e-3 * max(sp_aabb_area, 1.0)
+            )
+            if is_non_rect or gs.clip_poly_mm is not None:
+                try:
+                    prior = gs.clip_poly_mm if gs.clip_poly_mm is not None else box(nx0, ny0, nx1, ny1)
+                    inter_cp = _extract_poly_geom(prior.intersection(cpoly))
+                    if inter_cp.is_empty or inter_cp.area <= 1e-4:
+                        gs.clip_empty = True
+                    elif inter_cp.geom_type in ("Polygon", "MultiPolygon"):
+                        gs.clip_poly_mm = inter_cp
+                        ib = inter_cp.bounds
+                        if all(_isfinite(v) for v in ib) and ib[2] > ib[0] and ib[3] > ib[1]:
+                            gs.clip_box_mm = (max(nx0, ib[0]), max(ny0, ib[1]), min(nx1, ib[2]), min(ny1, ib[3]))
+                            cminx, cminy, cmaxx, cmaxy = gs.clip_box_mm
+                        gs.clip_poly_is_rect = (
+                            inter_cp.geom_type == "Polygon"
+                            and len(inter_cp.interiors) == 0
+                            and abs(inter_cp.area - (ib[2] - ib[0]) * (ib[3] - ib[1])) <= 1e-6 * max(c_area, 1.0)
+                            and abs(ib[0] - cminx) <= 1e-5
+                            and abs(ib[1] - cminy) <= 1e-5
+                            and abs(ib[2] - cmaxx) <= 1e-5
+                            and abs(ib[3] - cmaxy) <= 1e-5
+                        )
+                except Exception:
+                    pass
 
         def _iter_all_token_chunks() -> Iterator[list[bytes]]:
             nonlocal heavy_mode
@@ -1769,6 +2137,21 @@ def parse_pdf_page_vectors(
 
                 # Operator!
                 op = tok
+                if in_text_object:
+                    if op == b"ET":
+                        in_text_object = False
+                        if operands:
+                            op_clear()
+                        continue
+                    if op in (b"Tj", b"TJ", b"'", b'"'):
+                        data.raw_text_op_count += 1
+                        if operands:
+                            op_clear()
+                        continue
+                    if op not in _TEXT_ALLOWED_OPS:
+                        if operands:
+                            op_clear()
+                        continue
                 if op == b"l":
                     raw_path_ops += 1
                     if len(operands) >= 2:
@@ -1777,16 +2160,17 @@ def parse_pdf_page_vectors(
                             y = _float(operands[-1])
                             px = m0 * x + m2 * y + m4
                             py = m1 * x + m3 * y + m5
-                            pt = (px, py)
-                            if not cur_sub:
-                                cur_sub = [pt]
-                            else:
-                                lp = cur_sub[-1]
-                                dx = px - lp[0]
-                                dy = py - lp[1]
-                                if dx * dx + dy * dy > 1e-12:
-                                    cur_sub.append(pt)
-                            cur_pt = pt
+                            if _isfinite(px) and _isfinite(py):
+                                pt = (px, py)
+                                if not cur_sub:
+                                    cur_sub = [pt]
+                                else:
+                                    lp = cur_sub[-1]
+                                    dx = px - lp[0]
+                                    dy = py - lp[1]
+                                    if dx * dx + dy * dy > 1e-12:
+                                        cur_sub.append(pt)
+                                cur_pt = pt
                         except ValueError:
                             pass
                     op_clear()
@@ -1796,11 +2180,14 @@ def parse_pdf_page_vectors(
                         try:
                             x = _float(operands[-2])
                             y = _float(operands[-1])
-                            if len(cur_sub) >= 2:
-                                subpaths.append((cur_sub, False))
-                            pt = (m0 * x + m2 * y + m4, m1 * x + m3 * y + m5)
-                            cur_sub = [pt]
-                            cur_pt = pt
+                            px = m0 * x + m2 * y + m4
+                            py = m1 * x + m3 * y + m5
+                            if _isfinite(px) and _isfinite(py):
+                                if len(cur_sub) >= 2:
+                                    subpaths.append((cur_sub, False))
+                                pt = (px, py)
+                                cur_sub = [pt]
+                                cur_pt = pt
                         except ValueError:
                             pass
                     op_clear()
@@ -1811,7 +2198,7 @@ def parse_pdf_page_vectors(
                     cur_sub = []
                     if operands:
                         op_clear()
-                elif op == b"S" and not pending_clip and not subpaths and len(cur_sub) == 2 and (gs.clip_poly_mm is None or gs.clip_poly_is_rect):
+                elif op == b"S" and pending_clip_op is None and not subpaths and len(cur_sub) == 2 and (gs.clip_poly_mm is None or gs.clip_poly_is_rect):
                     # Ultra-fast inline path for 2-point CAD strokes (m x0 y0 l x1 y1 S)
                     p0, p1 = cur_sub[0], cur_sub[1]
                     cur_sub = []
@@ -1850,7 +2237,8 @@ def parse_pdf_page_vectors(
                         if d2 <= 0.0025:
                             continue
                         is_bg_s = _is_low_contrast_bg_rgb(gs.stroke_rgb)
-                        if (is_bg_s and _bg_budget_full()) or (not is_bg_s and len(fg_entries) >= max_fg_items):
+                        is_chrom_s = (not is_bg_s) and _is_chromatic_rgb(gs.stroke_rgb)
+                        if (is_bg_s and _bg_budget_full()) or (not is_bg_s and _fg_budget_full(is_chrom_s)):
                             if is_bg_s:
                                 bg_trunc_overflow += 1
                             else:
@@ -1879,6 +2267,7 @@ def parse_pdf_page_vectors(
                                 open_gap_raw=0.0,
                             ),
                             is_bg=is_bg_s,
+                            is_chromatic=is_chrom_s,
                         )
                     else:
                         _emit_subpaths([([p0, p1], False)], op, gs, active_ocg)
@@ -1886,56 +2275,12 @@ def parse_pdf_page_vectors(
                     if len(cur_sub) >= 2:
                         subpaths.append((cur_sub, op in (b"s", b"b", b"b*")))
                     cur_sub = []
-                    if pending_clip and subpaths:
-                        all_xs = [p[0] for sp, _ in subpaths for p in sp]
-                        all_ys = [p[1] for sp, _ in subpaths for p in sp]
-                        if all_xs and all_ys:
-                            nx0 = max(cminx, min(all_xs))
-                            ny0 = max(cminy, min(all_ys))
-                            nx1 = min(cmaxx, max(all_xs))
-                            ny1 = min(cmaxy, max(all_ys))
-                            if nx1 > nx0 and ny1 > ny0:
-                                gs.clip_box_mm = (nx0, ny0, nx1, ny1)
-                                cminx, cminy, cmaxx, cmaxy = nx0, ny0, nx1, ny1
-                                c_area = (nx1 - nx0) * (ny1 - ny0)
-                                ratio = c_area / page_area_mm2
-                                if 0.04 <= ratio <= 0.88:
-                                    vkey = (round(nx0), round(ny0), round(nx1), round(ny1))
-                                    if vkey not in clip_vp_map:
-                                        clip_vp_map[vkey] = PDFClipViewport(
-                                            bbox_mm=(round(nx0, 3), round(ny0, 3), round(nx1, 3), round(ny1, 3)),
-                                            area_ratio=round(ratio, 4),
-                                        )
-                                if len(subpaths) == 1 and len(subpaths[0][0]) >= 4:
-                                    try:
-                                        cpoly: Any = Polygon(subpaths[0][0])
-                                        if not cpoly.is_valid:
-                                            cpoly = cpoly.buffer(0)
-                                        is_non_rect = len(subpaths[0][0]) >= 5 or abs(cpoly.area - c_area) > 0.05 * max(c_area, 1.0)
-                                        if is_non_rect or gs.clip_poly_mm is not None:
-                                            prior = gs.clip_poly_mm if gs.clip_poly_mm is not None else box(*gs.clip_box_mm)
-                                            inter_cp = prior.intersection(cpoly)
-                                            if inter_cp.is_empty or inter_cp.area <= 0.5:
-                                                gs.clip_empty = True
-                                            elif inter_cp.geom_type == "Polygon":
-                                                gs.clip_poly_mm = inter_cp
-                                                ib = inter_cp.bounds
-                                                gs.clip_poly_is_rect = (
-                                                    abs(inter_cp.area - (ib[2] - ib[0]) * (ib[3] - ib[1])) <= 1e-6 * max(c_area, 1.0)
-                                                    and abs(ib[0] - nx0) <= 1e-5
-                                                    and abs(ib[1] - ny0) <= 1e-5
-                                                    and abs(ib[2] - nx1) <= 1e-5
-                                                    and abs(ib[3] - ny1) <= 1e-5
-                                                )
-                                    except Exception:
-                                        pass
-                            else:
-                                gs.clip_empty = True
-                        pending_clip = False
+                    # Per ISO 32000-1 Sec. 8.5.4, paint the path FIRST under the current clip, THEN apply pending W/W* clip!
                     if op != b"n" and subpaths:
                         # Ultra-fast inline rejection for tiny <0.18mm 2-3pt hatch specks in heavy CAD streams
                         # (n_pts < 4 guarantees micro_glyph_stroke_count is unaffected -> 100% lossless!)
-                        if heavy_mode and len(subpaths) == 1 and len(subpaths[0][0]) <= 3 and not gs.clip_empty:
+                        skip_tiny_heavy = False
+                        if heavy_mode and pending_clip_op is None and len(subpaths) == 1 and len(subpaths[0][0]) <= 3 and not gs.clip_empty:
                             pts_h = subpaths[0][0]
                             hx0 = hx1 = pts_h[0][0]
                             hy0 = hy1 = pts_h[0][1]
@@ -1958,11 +2303,13 @@ def parse_pdf_page_vectors(
                                         vp_key = (round(cminx), round(cminy), round(cmaxx), round(cmaxy))
                                         if vp_key in clip_vp_map:
                                             clip_vp_map[vp_key].primitive_count += 1
-                                subpaths = []
-                                if operands:
-                                    op_clear()
-                                continue
-                        _emit_subpaths(subpaths, op, gs, active_ocg)
+                                skip_tiny_heavy = True
+                        if not skip_tiny_heavy:
+                            _emit_subpaths(subpaths, op, gs, active_ocg)
+                    if pending_clip_op is not None:
+                        if subpaths:
+                            _apply_clip_path(subpaths, pending_clip_op)
+                        pending_clip_op = None
                     subpaths = []
                     if operands:
                         op_clear()
@@ -2011,20 +2358,28 @@ def parse_pdf_page_vectors(
                             ry = _float(operands[-3])
                             rw = _float(operands[-2])
                             rh = _float(operands[-1])
-                            if len(cur_sub) >= 2:
-                                subpaths.append((cur_sub, False))
-                            rx_w = rx + rw
-                            ry_h = ry + rh
-                            p0 = (m0 * rx + m2 * ry + m4, m1 * rx + m3 * ry + m5)
-                            r_pts = [
-                                p0,
-                                (m0 * rx_w + m2 * ry + m4, m1 * rx_w + m3 * ry + m5),
-                                (m0 * rx_w + m2 * ry_h + m4, m1 * rx_w + m3 * ry_h + m5),
-                                (m0 * rx + m2 * ry_h + m4, m1 * rx + m3 * ry_h + m5),
-                            ]
-                            subpaths.append((r_pts, True))
-                            cur_sub = []
-                            cur_pt = p0
+                            if _isfinite(rx) and _isfinite(ry) and _isfinite(rw) and _isfinite(rh):
+                                rx_w = rx + rw
+                                ry_h = ry + rh
+                                p0 = (m0 * rx + m2 * ry + m4, m1 * rx + m3 * ry + m5)
+                                p1 = (m0 * rx_w + m2 * ry + m4, m1 * rx_w + m3 * ry + m5)
+                                p2 = (m0 * rx_w + m2 * ry_h + m4, m1 * rx_w + m3 * ry_h + m5)
+                                p3 = (m0 * rx + m2 * ry_h + m4, m1 * rx + m3 * ry_h + m5)
+                                if (
+                                    _isfinite(p0[0])
+                                    and _isfinite(p0[1])
+                                    and _isfinite(p1[0])
+                                    and _isfinite(p1[1])
+                                    and _isfinite(p2[0])
+                                    and _isfinite(p2[1])
+                                    and _isfinite(p3[0])
+                                    and _isfinite(p3[1])
+                                ):
+                                    if len(cur_sub) >= 2:
+                                        subpaths.append((cur_sub, False))
+                                    subpaths.append(([p0, p1, p2, p3], True))
+                                    cur_sub = []
+                                    cur_pt = p0
                         except ValueError:
                             pass
                     operands.clear()
@@ -2041,11 +2396,21 @@ def parse_pdf_page_vectors(
                             p1 = (m0 * x1 + m2 * y1 + m4, m1 * x1 + m3 * y1 + m5)
                             p2 = (m0 * x2 + m2 * y2 + m4, m1 * x2 + m3 * y2 + m5)
                             p3 = (m0 * x3 + m2 * y3 + m4, m1 * x3 + m3 * y3 + m5)
-                            pts = _flatten_cubic_bezier(cur_pt, p1, p2, p3, max_sagitta_mm=0.08 if heavy_mode else 0.03)
-                            if not cur_sub:
-                                cur_sub = [cur_pt]
-                            cur_sub.extend(pts)
-                            cur_pt = p3
+                            if (
+                                _isfinite(cur_pt[0])
+                                and _isfinite(cur_pt[1])
+                                and _isfinite(p1[0])
+                                and _isfinite(p1[1])
+                                and _isfinite(p2[0])
+                                and _isfinite(p2[1])
+                                and _isfinite(p3[0])
+                                and _isfinite(p3[1])
+                            ):
+                                pts = _flatten_cubic_bezier(cur_pt, p1, p2, p3, max_sagitta_mm=0.08 if heavy_mode else 0.03)
+                                if not cur_sub:
+                                    cur_sub = [cur_pt]
+                                cur_sub.extend(pts)
+                                cur_pt = p3
                         except ValueError:
                             pass
                     elif op in (b"v", b"y") and len(operands) >= 4:
@@ -2056,17 +2421,25 @@ def parse_pdf_page_vectors(
                             yb = _float(operands[-1])
                             qa = (m0 * xa + m2 * ya + m4, m1 * xa + m3 * ya + m5)
                             qb = (m0 * xb + m2 * yb + m4, m1 * xb + m3 * yb + m5)
-                            p1, p2, p3 = (cur_pt, qa, qb) if op == b"v" else (qa, qb, qb)
-                            pts = _flatten_cubic_bezier(cur_pt, p1, p2, p3, max_sagitta_mm=0.08 if heavy_mode else 0.03)
-                            if not cur_sub:
-                                cur_sub = [cur_pt]
-                            cur_sub.extend(pts)
-                            cur_pt = p3
+                            if (
+                                _isfinite(cur_pt[0])
+                                and _isfinite(cur_pt[1])
+                                and _isfinite(qa[0])
+                                and _isfinite(qa[1])
+                                and _isfinite(qb[0])
+                                and _isfinite(qb[1])
+                            ):
+                                p1, p2, p3 = (cur_pt, qa, qb) if op == b"v" else (qa, qb, qb)
+                                pts = _flatten_cubic_bezier(cur_pt, p1, p2, p3, max_sagitta_mm=0.08 if heavy_mode else 0.03)
+                                if not cur_sub:
+                                    cur_sub = [cur_pt]
+                                cur_sub.extend(pts)
+                                cur_pt = p3
                         except ValueError:
                             pass
                     operands.clear()
                 elif op in clip_ops:
-                    pending_clip = True
+                    pending_clip_op = op
                     operands.clear()
                 elif op == b"cm":
                     if len(operands) >= 6:
@@ -2077,15 +2450,30 @@ def parse_pdf_page_vectors(
                             d1 = _float(operands[-3])
                             e1 = _float(operands[-2])
                             f1 = _float(operands[-1])
-                            gs.ctm = (
-                                a1 * m0 + b1 * m2,
-                                a1 * m1 + b1 * m3,
-                                c1 * m0 + d1 * m2,
-                                c1 * m1 + d1 * m3,
-                                e1 * m0 + f1 * m2 + m4,
-                                e1 * m1 + f1 * m3 + m5,
-                            )
-                            m0, m1, m2, m3, m4, m5 = gs.ctm
+                            if (
+                                _isfinite(a1)
+                                and _isfinite(b1)
+                                and _isfinite(c1)
+                                and _isfinite(d1)
+                                and _isfinite(e1)
+                                and _isfinite(f1)
+                            ):
+                                nm0 = a1 * m0 + b1 * m2
+                                nm1 = a1 * m1 + b1 * m3
+                                nm2 = c1 * m0 + d1 * m2
+                                nm3 = c1 * m1 + d1 * m3
+                                nm4 = e1 * m0 + f1 * m2 + m4
+                                nm5 = e1 * m1 + f1 * m3 + m5
+                                if (
+                                    _isfinite(nm0)
+                                    and _isfinite(nm1)
+                                    and _isfinite(nm2)
+                                    and _isfinite(nm3)
+                                    and _isfinite(nm4)
+                                    and _isfinite(nm5)
+                                ):
+                                    gs.ctm = (nm0, nm1, nm2, nm3, nm4, nm5)
+                                    m0, m1, m2, m3, m4, m5 = gs.ctm
                         except ValueError:
                             pass
                     operands.clear()
@@ -2093,7 +2481,7 @@ def parse_pdf_page_vectors(
                     if operands:
                         try:
                             lw = _float(operands[-1])
-                            if lw >= 0.0:
+                            if _isfinite(lw) and lw >= 0.0:
                                 gs.line_width = lw
                         except ValueError:
                             pass
@@ -2109,31 +2497,37 @@ def parse_pdf_page_vectors(
                                 fv = _parse_float(part)
                                 if fv is not None and fv > 0:
                                     nums.append(round(fv * 10))
-                            gs.dash = tuple(nums[:4])
+                            gs.dash = tuple(nums[:6])
                     operands.clear()
                 elif op == b"RG" and len(operands) >= 3:
                     try:
-                        gs.stroke_rgb = (_float(operands[-3]), _float(operands[-2]), _float(operands[-1]))
+                        r_v, g_v, b_v = _float(operands[-3]), _float(operands[-2]), _float(operands[-1])
+                        if _isfinite(r_v) and _isfinite(g_v) and _isfinite(b_v):
+                            gs.stroke_rgb = (r_v, g_v, b_v)
                     except ValueError:
                         pass
                     operands.clear()
                 elif op == b"rg" and len(operands) >= 3:
                     try:
-                        gs.fill_rgb = (_float(operands[-3]), _float(operands[-2]), _float(operands[-1]))
+                        r_v, g_v, b_v = _float(operands[-3]), _float(operands[-2]), _float(operands[-1])
+                        if _isfinite(r_v) and _isfinite(g_v) and _isfinite(b_v):
+                            gs.fill_rgb = (r_v, g_v, b_v)
                     except ValueError:
                         pass
                     operands.clear()
                 elif op == b"G" and operands:
                     try:
                         gv = _float(operands[-1])
-                        gs.stroke_rgb = (gv, gv, gv)
+                        if _isfinite(gv):
+                            gs.stroke_rgb = (gv, gv, gv)
                     except ValueError:
                         pass
                     operands.clear()
                 elif op == b"g" and operands:
                     try:
                         gv = _float(operands[-1])
-                        gs.fill_rgb = (gv, gv, gv)
+                        if _isfinite(gv):
+                            gs.fill_rgb = (gv, gv, gv)
                     except ValueError:
                         pass
                     operands.clear()
@@ -2143,7 +2537,8 @@ def parse_pdf_page_vectors(
                         m_v = _float(operands[-3])
                         y_v = _float(operands[-2])
                         k_v = _float(operands[-1])
-                        gs.stroke_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
+                        if _isfinite(c_v) and _isfinite(m_v) and _isfinite(y_v) and _isfinite(k_v):
+                            gs.stroke_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
                     except ValueError:
                         pass
                     operands.clear()
@@ -2153,7 +2548,8 @@ def parse_pdf_page_vectors(
                         m_v = _float(operands[-3])
                         y_v = _float(operands[-2])
                         k_v = _float(operands[-1])
-                        gs.fill_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
+                        if _isfinite(c_v) and _isfinite(m_v) and _isfinite(y_v) and _isfinite(k_v):
+                            gs.fill_rgb = ((1 - c_v) * (1 - k_v), (1 - m_v) * (1 - k_v), (1 - y_v) * (1 - k_v))
                     except ValueError:
                         pass
                     operands.clear()
@@ -2184,11 +2580,34 @@ def parse_pdf_page_vectors(
                         if ge is not None:
                             gobj = ge.get_object()
                             if "/LW" in gobj:
-                                gs.line_width = float(gobj["/LW"])
+                                lw_gs = float(gobj["/LW"])
+                                if _isfinite(lw_gs) and lw_gs >= 0.0:
+                                    gs.line_width = lw_gs
                             if "/ca" in gobj:
-                                gs.fill_alpha = float(gobj["/ca"])
+                                fa_gs = float(gobj["/ca"])
+                                if _isfinite(fa_gs):
+                                    gs.fill_alpha = fa_gs
                             if "/CA" in gobj:
-                                gs.stroke_alpha = float(gobj["/CA"])
+                                sa_gs = float(gobj["/CA"])
+                                if _isfinite(sa_gs):
+                                    gs.stroke_alpha = sa_gs
+                            if "/D" in gobj:
+                                d_val = gobj["/D"]
+                                if isinstance(d_val, IndirectObject):
+                                    d_val = d_val.get_object()
+                                if isinstance(d_val, (ArrayObject, list, tuple)) and len(d_val) >= 1:
+                                    d_arr = d_val[0]
+                                    if isinstance(d_arr, IndirectObject):
+                                        d_arr = d_arr.get_object()
+                                    if isinstance(d_arr, (ArrayObject, list, tuple)):
+                                        nums_d: list[int] = []
+                                        for dv in d_arr:
+                                            if isinstance(dv, IndirectObject):
+                                                dv = dv.get_object()
+                                            fv_d = float(dv)
+                                            if _isfinite(fv_d) and fv_d > 0.0:
+                                                nums_d.append(round(fv_d * 10))
+                                        gs.dash = tuple(nums_d[:6])
                     except Exception:
                         pass
                     operands.clear()
@@ -2212,6 +2631,9 @@ def parse_pdf_page_vectors(
                         ocg_stack.pop()
                     active_ocg = next((x for x in reversed(ocg_stack) if x), None)
                     operands.clear()
+                elif op == b"BT":
+                    in_text_object = True
+                    operands.clear()
                 elif op in (b"Tj", b"TJ", b"'", b'"'):
                     data.raw_text_op_count += 1
                     operands.clear()
@@ -2229,67 +2651,125 @@ def parse_pdf_page_vectors(
                                     (m0 + m2 + m4, m1 + m3 + m5),
                                     (m2 + m4, m3 + m5),
                                 ]
-                                ix0 = min(p[0] for p in corners)
-                                iy0 = min(p[1] for p in corners)
-                                ix1 = max(p[0] for p in corners)
-                                iy1 = max(p[1] for p in corners)
-                                iw_mm = max(1e-3, ix1 - ix0)
-                                ih_mm = max(1e-3, iy1 - iy0)
-                                vec_x_mm = max(1e-3, hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]))
-                                vec_y_mm = max(1e-3, hypot(corners[3][0] - corners[0][0], corners[3][1] - corners[0][1]))
-                                px_w = int(xobj.get("/Width", 0) or 0)
-                                px_h = int(xobj.get("/Height", 0) or 0)
-                                dpi_x = (px_w / (vec_x_mm / 25.4)) if px_w > 0 else 0.0
-                                dpi_y = (px_h / (vec_y_mm / 25.4)) if px_h > 0 else 0.0
-                                area_ratio = min(1.0, (iw_mm * ih_mm) / page_area_mm2)
-                                data.images.append(
-                                    PDFImagePlacement(
-                                        name=xname,
-                                        page_index=page_index_1based,
-                                        bbox_mm=(round(ix0, 3), round(iy0, 3), round(ix1, 3), round(iy1, 3)),
-                                        pixel_width=px_w,
-                                        pixel_height=px_h,
-                                        dpi_x=round(dpi_x, 1),
-                                        dpi_y=round(dpi_y, 1),
-                                        area_ratio=round(area_ratio, 4),
+                                if all(_isfinite(p[0]) and _isfinite(p[1]) for p in corners):
+                                    ix0 = min(p[0] for p in corners)
+                                    iy0 = min(p[1] for p in corners)
+                                    ix1 = max(p[0] for p in corners)
+                                    iy1 = max(p[1] for p in corners)
+                                    iw_mm = max(1e-3, ix1 - ix0)
+                                    ih_mm = max(1e-3, iy1 - iy0)
+                                    vec_x_mm = max(1e-3, hypot(corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]))
+                                    vec_y_mm = max(1e-3, hypot(corners[3][0] - corners[0][0], corners[3][1] - corners[0][1]))
+                                    px_w = int(xobj.get("/Width", 0) or 0)
+                                    px_h = int(xobj.get("/Height", 0) or 0)
+                                    dpi_x = (px_w / (vec_x_mm / 25.4)) if px_w > 0 else 0.0
+                                    dpi_y = (px_h / (vec_y_mm / 25.4)) if px_h > 0 else 0.0
+                                    area_ratio = min(1.0, (iw_mm * ih_mm) / page_area_mm2)
+                                    data.images.append(
+                                        PDFImagePlacement(
+                                            name=xname,
+                                            page_index=page_index_1based,
+                                            bbox_mm=(round(ix0, 3), round(iy0, 3), round(ix1, 3), round(iy1, 3)),
+                                            pixel_width=px_w,
+                                            pixel_height=px_h,
+                                            dpi_x=round(dpi_x, 1),
+                                            dpi_y=round(dpi_y, 1),
+                                            area_ratio=round(area_ratio, 4),
+                                        )
                                     )
-                                )
                             elif subtype == "/Form":
                                 fid = id(xobj)
-                                if fid not in visited_forms:
+                                if form_xobject_invocations[0] >= _MAX_FORM_XOBJECT_INVOCATIONS:
+                                    if not form_xobject_capped[0]:
+                                        form_xobject_capped[0] = True
+                                        logging.getLogger(__name__).warning(
+                                            "Page %d exceeded max Form XObject invocation cap (%d); halting further Form XObject expansion.",
+                                            page_index_1based,
+                                            _MAX_FORM_XOBJECT_INVOCATIONS,
+                                        )
+                                    fg_trunc_overflow += 1
+                                elif fid not in visited_forms:
                                     visited_forms.add(fid)
-                                    data.form_xobject_count += 1
+                                    form_xobject_invocations[0] += 1
+                                    data.form_xobject_count = form_xobject_invocations[0]
                                     form_gs = gs.copy()
                                     fmat = xobj.get("/Matrix")
                                     if fmat is not None:
                                         fm = [float(v) for v in fmat.get_object()]
-                                        if len(fm) == 6:
-                                            form_gs.ctm = _mul_ctm((fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]), form_gs.ctm)
+                                        if len(fm) == 6 and all(_isfinite(v) for v in fm):
+                                            new_fctm = _mul_ctm((fm[0], fm[1], fm[2], fm[3], fm[4], fm[5]), form_gs.ctm)
+                                            if all(_isfinite(v) for v in new_fctm):
+                                                form_gs.ctm = new_fctm
                                     fbbox = xobj.get("/BBox")
                                     if fbbox is not None:
                                         fb = [float(v) for v in fbbox.get_object()]
-                                        if len(fb) == 4:
+                                        if len(fb) == 4 and all(_isfinite(v) for v in fb):
                                             fc = [
                                                 _apply_ctm(form_gs.ctm, fb[0], fb[1]),
                                                 _apply_ctm(form_gs.ctm, fb[2], fb[1]),
                                                 _apply_ctm(form_gs.ctm, fb[2], fb[3]),
                                                 _apply_ctm(form_gs.ctm, fb[0], fb[3]),
                                             ]
-                                            fx0 = max(form_gs.clip_box_mm[0], min(p[0] for p in fc))
-                                            fy0 = max(form_gs.clip_box_mm[1], min(p[1] for p in fc))
-                                            fx1 = min(form_gs.clip_box_mm[2], max(p[0] for p in fc))
-                                            fy1 = min(form_gs.clip_box_mm[3], max(p[1] for p in fc))
-                                            if fx1 > fx0 and fy1 > fy0:
-                                                form_gs.clip_box_mm = (fx0, fy0, fx1, fy1)
-                                            else:
-                                                form_gs.clip_empty = True
+                                            if all(_isfinite(p[0]) and _isfinite(p[1]) for p in fc):
+                                                fc_minx = min(p[0] for p in fc)
+                                                fc_miny = min(p[1] for p in fc)
+                                                fc_maxx = max(p[0] for p in fc)
+                                                fc_maxy = max(p[1] for p in fc)
+                                                fx0 = max(form_gs.clip_box_mm[0], fc_minx)
+                                                fy0 = max(form_gs.clip_box_mm[1], fc_miny)
+                                                fx1 = min(form_gs.clip_box_mm[2], fc_maxx)
+                                                fy1 = min(form_gs.clip_box_mm[3], fc_maxy)
+                                                if fx1 > fx0 and fy1 > fy0:
+                                                    prior_box_f = form_gs.clip_box_mm
+                                                    form_gs.clip_box_mm = (fx0, fy0, fx1, fy1)
+                                                    fc_aabb_area = max(1e-9, (fc_maxx - fc_minx) * (fc_maxy - fc_miny))
+                                                    try:
+                                                        fpoly: Any = Polygon(fc)
+                                                        if not fpoly.is_valid:
+                                                            fpoly = fpoly.buffer(0)
+                                                        is_rot_form = abs(fpoly.area - fc_aabb_area) > 1e-3 * max(fc_aabb_area, 1.0)
+                                                        if is_rot_form or form_gs.clip_poly_mm is not None:
+                                                            prior_f = (
+                                                                form_gs.clip_poly_mm
+                                                                if form_gs.clip_poly_mm is not None
+                                                                else box(*prior_box_f)
+                                                            )
+                                                            inter_fp = _extract_poly_geom(prior_f.intersection(fpoly))
+                                                            if inter_fp.is_empty or inter_fp.area <= 1e-4:
+                                                                form_gs.clip_empty = True
+                                                            elif inter_fp.geom_type in ("Polygon", "MultiPolygon"):
+                                                                form_gs.clip_poly_mm = inter_fp
+                                                                ib_f = inter_fp.bounds
+                                                                if all(_isfinite(v) for v in ib_f) and ib_f[2] > ib_f[0] and ib_f[3] > ib_f[1]:
+                                                                    form_gs.clip_box_mm = (
+                                                                        max(fx0, ib_f[0]),
+                                                                        max(fy0, ib_f[1]),
+                                                                        min(fx1, ib_f[2]),
+                                                                        min(fy1, ib_f[3]),
+                                                                    )
+                                                                form_gs.clip_poly_is_rect = False
+                                                    except Exception:
+                                                        pass
+                                                else:
+                                                    form_gs.clip_empty = True
                                     if not form_gs.clip_empty:
                                         form_res = xobj.get("/Resources") or resources
                                         try:
                                             form_bytes = xobj.get_data()
                                         except Exception:
                                             form_bytes = b""
-                                        _run_stream(form_bytes, form_res, form_gs, list(ocg_stack), depth=depth + 1)
+                                        if form_xobject_bytes[0] + len(form_bytes) > _MAX_FORM_XOBJECT_DECODED_BYTES:
+                                            if not form_xobject_capped[0]:
+                                                form_xobject_capped[0] = True
+                                                logging.getLogger(__name__).warning(
+                                                    "Page %d exceeded max cumulative Form XObject stream budget (%d bytes).",
+                                                    page_index_1based,
+                                                    _MAX_FORM_XOBJECT_DECODED_BYTES,
+                                                )
+                                            fg_trunc_overflow += 1
+                                        else:
+                                            form_xobject_bytes[0] += len(form_bytes)
+                                            _run_stream(form_bytes, form_res, form_gs, list(ocg_stack), depth=depth + 1)
                                     visited_forms.discard(fid)
                     operands.clear()
                 else:
@@ -2304,6 +2784,39 @@ def parse_pdf_page_vectors(
     contents_ref = page.get("/Contents")
     est_bytes = _estimate_contents_size(contents_ref)
     _run_stream(_iter_content_streams(contents_ref), page.get("/Resources"), init_gs, [], est_total_bytes=est_bytes)
+
+    # Displace redundant tail achromatic strokes with any reserved chromatic foreground overflow items so dense
+    # dark cross-hatching can never starve chromatic MEP/fire/electrical takeoff lines while respecting max_fg_items.
+    if chromatic_overflow:
+        evict_need = len(chromatic_overflow)
+        evict_indices: set[int] = set()
+        for idx_f in range(len(fg_entries) - 1, -1, -1):
+            if not fg_is_chromatic[idx_f]:
+                evict_indices.add(idx_f)
+                if len(evict_indices) >= evict_need:
+                    break
+        if evict_indices:
+            new_fg: list[tuple[int, ExtractedGeomItem]] = []
+            old_to_new_fg: dict[int, int] = {}
+            for idx_f, entry in enumerate(fg_entries):
+                if idx_f not in evict_indices:
+                    old_to_new_fg[idx_f] = len(new_fg)
+                    new_fg.append(entry)
+            remapped_glyphs: list[tuple[bool, int, bool]] = []
+            for is_b_g, p_idx_g, nc_g in glyph_cand_refs:
+                if is_b_g:
+                    remapped_glyphs.append((True, p_idx_g, nc_g))
+                elif p_idx_g in old_to_new_fg:
+                    remapped_glyphs.append((False, old_to_new_fg[p_idx_g], nc_g))
+            glyph_cand_refs = remapped_glyphs
+            fg_entries = new_fg
+            fg_trunc_overflow += len(evict_indices)
+            for seq_c, item_c, nc_c in chromatic_overflow[: len(evict_indices)]:
+                fg_entries.append((seq_c, item_c))
+                if nc_c is not None:
+                    glyph_cand_refs.append((False, len(fg_entries) - 1, nc_c))
+        chromatic_overflow.clear()
+    fg_is_chromatic.clear()
 
     # Foreground-Priority Merge:
     # - Whenever len(fg) + len(bg) <= max_items_per_page (100% of normal drawings), preserve EVERY item in exact

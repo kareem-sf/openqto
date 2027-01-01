@@ -435,14 +435,17 @@ class QTOResult:
 
 
 def compute_inspection_hash(inspection_dict: dict[str, Any]) -> str:
-    """Computes a canonical SHA-256 digest of an inspection JSON payload."""
+    """Computes a canonical SHA-256 digest of an inspection JSON payload covering layers, views, defects, and intelligence."""
     payload: dict[str, Any] = {
         "inspection_id": inspection_dict.get("inspection_id"),
         "source_sha256": inspection_dict.get("source_sha256"),
-        "layers": [layer.get("name") for layer in inspection_dict.get("layers_or_classes", [])],
+        "layers": [layer.get("name") for layer in inspection_dict.get("layers_or_classes", []) if isinstance(layer, dict)],
+        "views": inspection_dict.get("views") or [],
+        "defects": inspection_dict.get("defects") or [],
+        "intelligence": inspection_dict.get("intelligence") or {},
     }
     ref_files = inspection_dict.get("reference_files") or []
     if ref_files:
         payload["reference_sha256s"] = [str(rf.get("sha256", "")) for rf in ref_files if isinstance(rf, dict)]
-    canonical = json.dumps(payload, sort_keys=True)
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

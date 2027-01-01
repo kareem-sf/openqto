@@ -16,9 +16,27 @@ class MOMProfile:
     deduct_columns_in_walls: bool
     measure_pipes_over_fittings: bool
     rounding_decimals: int
+    exclusive_void_threshold: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def should_deduct_void(
+    area_m2: float,
+    threshold_m2: float,
+    *,
+    exclusive: bool = False,
+    tol: float = 1e-9,
+) -> bool:
+    """Evaluates whether an opening/void area qualifies for deduction under MOM threshold semantics."""
+    if area_m2 <= tol:
+        return False
+    if threshold_m2 <= 0.0:
+        return True
+    if exclusive:
+        return area_m2 > threshold_m2 + tol
+    return area_m2 >= threshold_m2 - tol
 
 
 MOM_PROFILES: dict[str, MOMProfile] = {
@@ -51,6 +69,7 @@ MOM_PROFILES: dict[str, MOMProfile] = {
         deduct_columns_in_walls=True,
         measure_pipes_over_fittings=True,
         rounding_decimals=2,
+        exclusive_void_threshold=True,
     ),
     "CSI": MOMProfile(
         code="CSI",

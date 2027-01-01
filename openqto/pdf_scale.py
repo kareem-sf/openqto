@@ -26,9 +26,9 @@ METRIC_SCALE_RE = re.compile(
 )
 BARE_METRIC_SCALE_RE = re.compile(r"(?<![0-9.])1\s*:\s*(10|20|25|50|75|100|125|150|200|250|300|400|500|1000|2000)\b")
 
-# Imperial architectural scale: 1/4" = 1'-0", 3/16"=1', 1" = 1'-0"
+# Imperial architectural scale: 1-1/2" = 1'-0", 1 1/2" = 1'-0", 1/4" = 1'-0", 3/16"=1', 1" = 1'-0"
 IMPERIAL_ARCH_SCALE_RE = re.compile(
-    r"(\d+)\s*/\s*(\d+)\s*(?:\"|in\.?)\s*=\s*1\s*(?:'|ft\.?)(?:\s*-\s*0\s*\"?)?|"
+    r"(?:(\d+)\s*[-\s]\s*)?(\d+)\s*/\s*(\d+)\s*(?:\"|in\.?)\s*=\s*1\s*(?:'|ft\.?)(?:\s*-\s*0\s*\"?)?|"
     r"(\d+(?:\.\d+)?)\s*(?:\"|in\.?)\s*=\s*1\s*(?:'|ft\.?)(?:\s*-\s*0\s*\"?)?",
     re.IGNORECASE,
 )
@@ -43,9 +43,10 @@ DIM_IMPERIAL_RE = re.compile(
     r"^\s*(\d{1,4})\s*'\s*-?\s*(\d{1,2})(?:\s+(\d{1,2})\s*/\s*(\d{1,2})|(?:\.(\d+)))?\s*\"\s*$",
 )
 DIM_METRIC_UNIT_RE = re.compile(
-    r"^\s*(\d+(?:[.,]\d{1,3})?)\s*(mm|cm|m|مم|سم|م)\s*$",
+    r"^\s*(\d{1,3}(?:,\d{3})+(?:\.\d{1,3})?|\d+(?:[.,]\d{1,3})?)\s*(mm|cm|m|مم|سم|م)\s*$",
     re.IGNORECASE,
 )
+THOUSANDS_COMMA_RE = re.compile(r"^\d{1,3}(?:,\d{3})+(?:\.\d{1,3})?$")
 DIM_BARE_NUM_RE = re.compile(r"^\s*(\d+(?:\.\d{1,3})?)\s*$")
 DIM_PROSE_REJECT_RE = re.compile(
     r"(?:\b(?:scale|ffl|tos|ssl|bos|sfl|toc|boc|el\.?|elev|level|page|sheet|paper|papier|druck|inv|fig|table|no\.?|nr\.?)\b|"
@@ -134,19 +135,20 @@ def parse_scale_expression(text: str) -> tuple[str, float | None, bool]:
     norm = normalize_arabic_indic_digits(text or "")
     if NTS_RE.search(norm):
         return "NTS", None, True
-    if SLOPE_OR_MIX_RATIO_RE.search(norm):
-        return "", None, False
 
     m_imp = IMPERIAL_ARCH_SCALE_RE.search(norm)
     if m_imp:
-        if m_imp.group(1) and m_imp.group(2):
-            num, den = float(m_imp.group(1)), float(m_imp.group(2))
+        if m_imp.group(2) and m_imp.group(3):
+            whole = float(m_imp.group(1)) if m_imp.group(1) else 0.0
+            num, den = float(m_imp.group(2)), float(m_imp.group(3))
             if num > 0 and den > 0:
-                inches_per_ft = num / den
-                scale_den = 12.0 / inches_per_ft
-                return f'{int(num)}/{int(den)}" = 1\'-0"', scale_den, False
-        elif m_imp.group(3):
-            inches_per_ft = float(m_imp.group(3))
+                inches_per_ft = whole + (num / den)
+                if 0.02 <= inches_per_ft <= 12.0:
+                    scale_den = 12.0 / inches_per_ft
+                    lbl_prefix = f"{int(whole)}-" if m_imp.group(1) else ""
+                    return f'{lbl_prefix}{int(num)}/{int(den)}" = 1\'-0"', scale_den, False
+        elif m_imp.group(4):
+            inches_per_ft = float(m_imp.group(4))
             if 0.05 <= inches_per_ft <= 12.0:
                 scale_den = 12.0 / inches_per_ft
                 return f'{inches_per_ft:g}" = 1\'-0"', scale_den, False
@@ -163,6 +165,10 @@ def parse_scale_expression(text: str) -> tuple[str, float | None, bool]:
         den = float(m_met.group(1))
         if 1.0 <= den <= 10000.0:
             return f"1:{int(den)}", den, False
+
+    # Reject slope/mix ratios (e.g. "RAMP SLOPE 1:12", "CONCRETE MIX 1:4") only for bare unlabelled 1:N ratios
+    if SLOPE_OR_MIX_RATIO_RE.search(norm):
+        return "", None, False
 
     m_bare = BARE_METRIC_SCALE_RE.search(norm)
     if m_bare:
@@ -199,8 +205,12 @@ def parse_dimension_string_to_m(text: str) -> tuple[float | None, str]:
 
     m_met = DIM_METRIC_UNIT_RE.match(s)
     if m_met:
-        num = float(m_met.group(1).replace(",", "."))
+        raw_num = m_met.group(1)
         unit = m_met.group(2).lower()
+        if THOUSANDS_COMMA_RE.match(raw_num) and (unit in ("mm", "cm", "مم", "سم") or "." in raw_num):
+            num = float(raw_num.replace(",", ""))
+        else:
+            num = float(raw_num.replace(",", "."))
         if unit in ("m", "م"):
             val_m = num
         elif unit in ("cm", "سم"):
@@ -274,11 +284,46 @@ def detect_vector_scale_bar(
     for grp in groups:
         if len(grp) < 2:
             continue
-        grp.sort(key=lambda r: r[0])
-        # Check contiguous adjacent chain
-        chain = [grp[0]]
-        for r in grp[1:]:
-            if abs(r[0] - chain[-1][2]) <= 1.2:
+        grp.sort(key=lambda r: (r[0], -(r[2] - r[0])))
+        # Separate outer framing boxes (spanning >= 2 inner cells) from individual bar cells
+        inner_cells: list[tuple[float, float, float, float]] = []
+        for idx_r, r in enumerate(grp):
+            w_r = r[2] - r[0]
+            contains_n = sum(
+                1
+                for idx_o, o in enumerate(grp)
+                if idx_o != idx_r and (o[2] - o[0]) < w_r * 0.85 and o[0] >= r[0] - 0.8 and o[2] <= r[2] + 0.8
+            )
+            if contains_n >= 2:
+                continue
+            inner_cells.append(r)
+        if len(inner_cells) < 2:
+            inner_cells = list(grp)
+        # Deduplicate near-identical overlapping rects (e.g. stroked + filled duplicate of same cell)
+        inner_cells.sort(key=lambda r: r[0])
+        dedup_cells: list[tuple[float, float, float, float]] = [inner_cells[0]]
+        for r in inner_cells[1:]:
+            prev = dedup_cells[-1]
+            if abs(r[0] - prev[0]) <= 0.8 and abs(r[2] - prev[2]) <= 0.8:
+                continue
+            dedup_cells.append(r)
+        if len(dedup_cells) < 2:
+            continue
+
+        # Build contiguous OR alternating B/W chain (gap ~ 1 cell width for alternating dark-only bars)
+        chain = [dedup_cells[0]]
+        for r in dedup_cells[1:]:
+            prev = chain[-1]
+            gap = r[0] - prev[2]
+            prev_w = prev[2] - prev[0]
+            cur_w = r[2] - r[0]
+            is_contiguous = -0.8 <= gap <= 1.2
+            is_alternating_bw = (
+                gap > 1.2
+                and abs(cur_w - prev_w) <= max(1.5, prev_w * 0.35)
+                and abs(gap - prev_w) <= max(1.8, prev_w * 0.35)
+            )
+            if is_contiguous or is_alternating_bw:
                 chain.append(r)
         if len(chain) < 2:
             continue
@@ -286,29 +331,69 @@ def detect_vector_scale_bar(
         bx1 = chain[-1][2]
         by0 = min(r[1] for r in chain)
         by1 = max(r[3] for r in chain)
+        # If an outer framing rect encloses the chain cleanly, extend bx0/bx1 to the outer frame
+        for r in grp:
+            if (
+                r[0] <= bx0 + 0.8
+                and r[2] >= bx1 - 0.8
+                and (bx1 - bx0) * 0.99 <= (r[2] - r[0]) <= (bx1 - bx0) * 1.6
+            ):
+                bx0 = min(bx0, r[0])
+                bx1 = max(bx1, r[2])
         bar_len_mm = bx1 - bx0
         if bar_len_mm < 8.0:
             continue
 
-        # Look for '0' label (actual zero-tick X!) and closest numeric label near right end + unit tokens in bar neighborhood
-        zero_x_mm: float | None = None
-        best_zero_dist = 1e9
-        bar_has_imperial_ft = False
-        right_cands: list[tuple[float, float, str]] = []  # (dist_to_bx1, val_m, lbl)
-        for sp in spans:
-            if not sp.is_readable:
-                continue
-            if (abs(sp.cy_mm - by1) <= 10.0 or abs(sp.cy_mm - by0) <= 10.0) and (bx0 - 12.0) <= sp.cx_mm <= (bx1 + 18.0):
-                low_t = normalize_arabic_indic_digits(sp.text).strip().lower()
-                if re.search(r"\b(?:ft|feet|foot)\b|'", low_t):
-                    bar_has_imperial_ft = True
-        for sp in spans:
-            if not sp.is_readable:
-                continue
-            if abs(sp.cy_mm - by1) <= 8.0 or abs(sp.cy_mm - by0) <= 8.0:
+        bar_mid_y = (by0 + by1) * 0.5
+
+        def _detect_side_unit(
+            side: str,
+            _bx0: float = bx0,
+            _bx1: float = bx1,
+            _by0: float = by0,
+            _by1: float = by1,
+        ) -> str:
+            """Detects explicit unit token ('ft', 'mm', 'cm', 'm', or '') on the given side ('above' or 'below') of bar."""
+            for sp_u in spans:
+                if not sp_u.is_readable:
+                    continue
+                if side == "above" and not (_by1 - 1.0 <= sp_u.cy_mm <= _by1 + 16.0):
+                    continue
+                if side == "below" and not (_by0 - 16.0 <= sp_u.cy_mm <= _by0 + 1.0):
+                    continue
+                if not ((_bx0 - 14.0) <= sp_u.cx_mm <= (_bx1 + 20.0)):
+                    continue
+                low_u = normalize_arabic_indic_digits(sp_u.text).strip().lower()
+                if re.search(r"\b(?:ft|feet|foot)\b|'", low_u):
+                    return "ft"
+                if re.search(r"\b(?:millimeters?|millimetres?|mm)\b|مم", low_u):
+                    return "mm"
+                if re.search(r"\b(?:centimeters?|centimetres?|cm)\b|سم", low_u):
+                    return "cm"
+                if re.search(r"\b(?:meters?|metres?|m)\b|(?:\d\s*m\b)|م", low_u):
+                    return "m"
+            return ""
+
+        side_units = {"above": _detect_side_unit("above"), "below": _detect_side_unit("below")}
+
+        # Evaluate labels on the primary side (above preferred when both exist, else whichever side has 0 + right end)
+        best_bar_anchor: ScaleAnchorEvidence | None = None
+        for side in ("above", "below"):
+            zero_x_mm: float | None = None
+            best_zero_dist = 1e9
+            right_cands: list[tuple[float, float, str]] = []  # (dist_to_bx1, val_m, lbl)
+            s_unit = side_units[side]
+            for sp in spans:
+                if not sp.is_readable:
+                    continue
+                if side == "above" and not (bar_mid_y <= sp.cy_mm <= by1 + 10.0):
+                    continue
+                if side == "below" and not (by0 - 10.0 <= sp.cy_mm <= bar_mid_y):
+                    continue
                 tok_clean = normalize_arabic_indic_digits(sp.text).strip()
-                # Allow zero-tick anywhere in left 45% of bar (supports left-extension bars like "1 0 1 2 5 m")
-                if (bx0 - 6.0) <= sp.cx_mm <= (bx0 + bar_len_mm * 0.45) and tok_clean in ("0", "0.0", "0m", "0 m", "0'", "0 ft"):
+                if (bx0 - 6.0) <= sp.cx_mm <= (bx0 + bar_len_mm * 0.45) and tok_clean in (
+                    "0", "0.0", "0m", "0 m", "0cm", "0 cm", "0mm", "0 mm", "0'", "0 ft"
+                ):
                     d0 = abs(sp.cx_mm - bx0)
                     if d0 < best_zero_dist:
                         best_zero_dist = d0
@@ -317,30 +402,43 @@ def detect_vector_scale_bar(
                 if d_right <= 10.0:
                     val_m, u_hint = parse_dimension_string_to_m(sp.text)
                     if val_m is None or u_hint.startswith("bare"):
-                        m_num = re.match(r"^\s*(\d+(?:\.\d+)?)\s*(?:m|م|ft|feet|')?\s*$", tok_clean, re.IGNORECASE)
+                        m_num = re.match(
+                            r"^\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(mm|cm|m|م|سم|مم|ft|feet|')?\s*$",
+                            tok_clean,
+                            re.IGNORECASE,
+                        )
                         if m_num:
-                            raw_n = float(m_num.group(1))
-                            is_ft = bar_has_imperial_ft or ("ft" in tok_clean.lower()) or ("'" in tok_clean) or ("feet" in tok_clean.lower())
-                            val_m = raw_n * FT_TO_M if is_ft else raw_n
+                            raw_n = float(m_num.group(1).replace(",", ""))
+                            tok_u = (m_num.group(2) or "").lower()
+                            eff_u = tok_u or s_unit or "m"
+                            if eff_u in ("ft", "feet", "'"):
+                                val_m = raw_n * FT_TO_M
+                            elif eff_u in ("cm", "سم"):
+                                val_m = raw_n * 0.01
+                            elif eff_u in ("mm", "مم"):
+                                val_m = raw_n * 0.001
+                            else:
+                                val_m = raw_n
                     if val_m is not None and 0.5 <= val_m <= 500.0:
                         right_cands.append((d_right, val_m, sp.text.strip()))
-        if zero_x_mm is not None and right_cands:
-            right_cands.sort(key=lambda t: t[0])
-            _, right_val_m, right_lbl = right_cands[0]
-            eff_bar_mm = bx1 - zero_x_mm
-            if eff_bar_mm >= 6.0:
-                anchors.append(
-                    ScaleAnchorEvidence(
+            if zero_x_mm is not None and right_cands:
+                right_cands.sort(key=lambda t: t[0])
+                _, right_val_m, right_lbl = right_cands[0]
+                eff_bar_mm = bx1 - zero_x_mm
+                if eff_bar_mm >= 6.0:
+                    best_bar_anchor = ScaleAnchorEvidence(
                         source="SCALE_BAR",
                         axis="X",
                         label=f"Scale Bar 0-{right_lbl}",
                         real_length_m=right_val_m,
                         paper_length_mm=eff_bar_mm,
                         implied_scale_to_m=right_val_m / eff_bar_mm,
-                        p1_mm=[zero_x_mm + x_offset_mm, (by0 + by1) * 0.5],
-                        p2_mm=[bx1 + x_offset_mm, (by0 + by1) * 0.5],
+                        p1_mm=[zero_x_mm + x_offset_mm, bar_mid_y],
+                        p2_mm=[bx1 + x_offset_mm, bar_mid_y],
                     )
-                )
+                    break
+        if best_bar_anchor is not None:
+            anchors.append(best_bar_anchor)
     return anchors
 
 
@@ -955,7 +1053,7 @@ def calibrate_pdf_page_scale(
         ys = [a.implied_scale_to_m for a in best_cluster if a.axis == "Y"]
         ax_mx, ax_nx = _axis_consensus("X")
         ax_my, ax_ny = _axis_consensus("Y")
-        if ax_mx is not None and ax_my is not None and ax_nx >= 2 and ax_ny >= 2:
+        if ax_mx is not None and ax_my is not None and ax_nx >= 1 and ax_ny >= 1 and (ax_nx + ax_ny) >= 2:
             res.anisotropic_drift_pct = (abs(ax_mx - ax_my) / max((ax_mx + ax_my) * 0.5, 1e-9)) * 100.0
         elif xs and ys:
             mx = sorted(xs)[len(xs) // 2]

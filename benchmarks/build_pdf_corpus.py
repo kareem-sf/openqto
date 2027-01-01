@@ -56,7 +56,7 @@ IN_TO_M = 0.0254
 
 ARABIC_FONT_CANDIDATES = [
     Path("/usr/share/fonts/noto/NotoSansArabic-Regular.ttf"),
-    Path("/home/kareem/.local/share/fonts/IBMPlexSansArabic-Regular.ttf"),
+    Path.home() / ".local/share/fonts/IBMPlexSansArabic-Regular.ttf",
     Path("/usr/share/fonts/noto/NotoNaskhArabicUI-Regular.ttf"),
 ]
 LATIN_FONT_CANDIDATES = [

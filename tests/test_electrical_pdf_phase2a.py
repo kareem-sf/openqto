@@ -822,7 +822,7 @@ def test_pdf_stream_json_cache_and_zero_pickle_parity(tmp_path: Path) -> None:
 
 def test_panel_suffix_regex_no_false_classification() -> None:
     """Finding 1 regression: ordinary panel names ending in E/N must NOT misclassify as Emergency/Normal."""
-    for uncat_panel in ("DB-OFFICE", "LP-ZONE", "DB-CORE", "PP-STORE", "DB-MAIN", "DB-GEN", "DB-RECEPTION", "DB-1-OFFICE", "DB-G-1L"):
+    for uncat_panel in ("DB-OFFICE", "LP-ZONE", "DB-CORE", "PP-STORE", "DB-MAIN", "DB-GEN", "DB-RECEPTION", "DB-1-OFFICE", "DB-GF-01"):
         res = classify_electrical_system(panel_id=uncat_panel)
         assert res["system"] == "Uncategorized", f"Expected Uncategorized for {uncat_panel}, got {res}"
 

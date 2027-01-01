@@ -552,9 +552,14 @@ def compute_provenance_digest(
 def _active_public_key_b64(public_key_b64: str | None = None) -> str:
     if public_key_b64 is not None:
         return public_key_b64.strip()
-    env_pk = os.environ.get("OPENQTO_LICENSE_PUBLIC_KEY", "").strip()
-    if env_pk:
-        return env_pk
+    allow_env_override = (
+        "PYTEST_CURRENT_TEST" in os.environ
+        or os.environ.get("OPENQTO_ALLOW_CUSTOM_PUBLIC_KEY", "").strip().lower() in {"1", "true", "yes"}
+    )
+    if allow_env_override:
+        env_pk = os.environ.get("OPENQTO_LICENSE_PUBLIC_KEY", "").strip()
+        if env_pk:
+            return env_pk
     return OFFICIAL_PUBLIC_KEY_B64.strip()
 
 
@@ -566,6 +571,14 @@ def verify_license_document(
     source: str = "input",
 ) -> LicenseInfo:
     """Verifies a parsed license dictionary offline using Ed25519 and Perpetual Fallback rules."""
+    if not isinstance(doc, dict):
+        return LicenseInfo(
+            status="INVALID",
+            is_commercial=False,
+            source=source,
+            error="License payload must be a JSON object.",
+        )
+
     pk_b64 = _active_public_key_b64(public_key_b64)
     if not pk_b64:
         return LicenseInfo(
@@ -583,6 +596,13 @@ def verify_license_document(
             is_commercial=False,
             source=source,
             error=f"Malformed public verification key: {exc}",
+        )
+    if len(pub_bytes) != 32 or _decode_point(pub_bytes) is None:
+        return LicenseInfo(
+            status="INVALID",
+            is_commercial=False,
+            source=source,
+            error="Malformed public verification key: expected a valid 32-byte Ed25519 key.",
         )
 
     if doc.get("schema") != LICENSE_SCHEMA:
@@ -626,16 +646,26 @@ def verify_license_document(
     issued_at = str(doc.get("issued_at") or "").strip()
     updates_until = str(doc.get("updates_until") or "").strip()
     perpetual = bool(doc.get("perpetual_fallback", True))
-    max_eng = int(doc.get("max_engineers") or 0)
+    try:
+        max_eng = int(doc.get("max_engineers") or 0)
+    except (TypeError, ValueError):
+        max_eng = 0
     rel_date_str = (release_date or __release_date__).strip()
 
     status = "COMMERCIAL_ACTIVE"
+    err_msg = ""
     if updates_until:
         try:
             d_until = date.fromisoformat(updates_until)
             d_rel = date.fromisoformat(rel_date_str)
             if d_rel > d_until:
-                status = "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED"
+                if perpetual:
+                    status = "COMMERCIAL_PERPETUAL_RENEWAL_NEEDED"
+                else:
+                    status = "INVALID"
+                    err_msg = (
+                        f"License expired on {updates_until} and does not include perpetual fallback."
+                    )
         except ValueError:
             return LicenseInfo(
                 status="INVALID",
@@ -655,6 +685,7 @@ def verify_license_document(
         updates_until=updates_until,
         perpetual_fallback=perpetual,
         source=source,
+        error=err_msg,
     )
 
 
@@ -798,10 +829,54 @@ def activate_license(
 # ---------------------------------------------------------------------------
 
 AUDIT_SHEET_NAME = "_OpenQTO_Audit"
+_MAX_PNG_TEXT_DECOMPRESS_BYTES = 256 * 1024
+_MAX_ZIP_MEMBER_BYTES = 16 * 1024 * 1024
+
+
+def _bounded_zlib_decompress(data: bytes, max_bytes: int = _MAX_PNG_TEXT_DECOMPRESS_BYTES) -> bytes | None:
+    """Decompresses a zlib stream with a strict upper bound to prevent decompression-bomb DoS."""
+    try:
+        decomp = zlib.decompressobj()
+        out = decomp.decompress(data, max_bytes)
+        if decomp.unconsumed_tail:
+            return None
+        rem = max_bytes - len(out)
+        tail = decomp.flush(rem + 1)
+        if len(out) + len(tail) > max_bytes or not decomp.eof:
+            return None
+        return out + tail
+    except Exception:
+        return None
+
+
+def _safe_zip_read(
+    zf: zipfile.ZipFile,
+    member: str,
+    max_bytes: int = _MAX_ZIP_MEMBER_BYTES,
+) -> bytes | None:
+    """Reads a ZIP archive member strictly capped at ``max_bytes`` uncompressed bytes."""
+    try:
+        zinfo = zf.getinfo(member)
+        if zinfo.file_size > max_bytes:
+            return None
+        with zf.open(zinfo, "r") as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _unescape_audit_excel_text(val: str) -> str:
+    """Strips a single Excel formula-neutralizing leading apostrophe when reconciling _OpenQTO_Audit values."""
+    if len(val) >= 2 and val[0] == "'" and val[1] in ("=", "+", "@", "-"):
+        return val[1:]
+    return val
 
 
 def _read_png_text_chunks(raw: bytes) -> dict[str, str]:
-    """Parses PNG tEXt, zTXt, and iTXt metadata chunks using Python stdlib only."""
+    """Parses PNG tEXt, zTXt, and iTXt metadata chunks with bounded decompression using stdlib only."""
     if len(raw) < 8 or raw[:8] != b"\x89PNG\r\n\x1a\n":
         return {}
     out: dict[str, str] = {}
@@ -815,6 +890,8 @@ def _read_png_text_chunks(raw: bytes) -> dict[str, str]:
         data = raw[pos : pos + length]
         pos += length + 4  # skip CRC
         if ctype == b"tEXt":
+            if len(data) > _MAX_PNG_TEXT_DECOMPRESS_BYTES:
+                continue
             sep = data.find(b"\x00")
             if sep > 0:
                 key = data[:sep].decode("latin-1", errors="replace")
@@ -826,11 +903,9 @@ def _read_png_text_chunks(raw: bytes) -> dict[str, str]:
                 key = data[:sep].decode("latin-1", errors="replace")
                 comp_method = data[sep + 1]
                 if comp_method == 0:
-                    try:
-                        val = zlib.decompress(data[sep + 2 :]).decode("latin-1", errors="replace")
-                        out[key] = val
-                    except Exception:
-                        pass
+                    inflated = _bounded_zlib_decompress(data[sep + 2 :], _MAX_PNG_TEXT_DECOMPRESS_BYTES)
+                    if inflated is not None:
+                        out[key] = inflated.decode("latin-1", errors="replace")
         elif ctype == b"iTXt":
             sep = data.find(b"\x00")
             if sep > 0 and sep + 3 <= len(data):
@@ -844,12 +919,16 @@ def _read_png_text_chunks(raw: bytes) -> dict[str, str]:
                     trans_sep = rest2.find(b"\x00")
                     if trans_sep >= 0:
                         txt_raw = rest2[trans_sep + 1 :]
-                        try:
-                            if comp_flag == 1 and comp_method == 0:
-                                txt_raw = zlib.decompress(txt_raw)
-                            out[key] = txt_raw.decode("utf-8", errors="replace")
-                        except Exception:
-                            pass
+                        if comp_flag == 1:
+                            if comp_method != 0:
+                                continue
+                            inflated = _bounded_zlib_decompress(txt_raw, _MAX_PNG_TEXT_DECOMPRESS_BYTES)
+                            if inflated is None:
+                                continue
+                            txt_raw = inflated
+                        elif len(txt_raw) > _MAX_PNG_TEXT_DECOMPRESS_BYTES:
+                            continue
+                        out[key] = txt_raw.decode("utf-8", errors="replace")
         elif ctype == b"IEND":
             break
     return out
@@ -862,8 +941,11 @@ def _local_tag(tag: str) -> str:
 def _read_shared_strings(zf: zipfile.ZipFile) -> list[str]:
     if "xl/sharedStrings.xml" not in zf.namelist():
         return []
+    raw_ss = _safe_zip_read(zf, "xl/sharedStrings.xml")
+    if raw_ss is None:
+        return []
     try:
-        root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+        root = ET.fromstring(raw_ss)
     except Exception:
         return []
     strings: list[str] = []
@@ -892,66 +974,94 @@ def _extract_cell_text(cell: ET.Element, shared_strings: list[str]) -> str:
     return val_el.text
 
 
+def _corrupt_archive_report(source_name: str, file_type: str, reason: str) -> dict[str, Any]:
+    return {
+        "file": source_name,
+        "file_type": file_type,
+        "openqto_detected": False,
+        "edition_status": "UNKNOWN",
+        "is_commercial": False,
+        "licensee": "",
+        "license_id": "",
+        "digest_valid": False,
+        "tamper_indicators": [reason],
+        "layers": {},
+    }
+
+
 def _inspect_xlsx_bytes(raw: bytes, *, source_name: str) -> dict[str, Any]:
-    with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+    try:
+        zf_ctx = zipfile.ZipFile(io.BytesIO(raw), "r")
+    except (zipfile.BadZipFile, OSError, zlib.error):
+        return _corrupt_archive_report(source_name, "xlsx", "Corrupt or invalid XLSX/ZIP archive.")
+
+    with zf_ctx as zf:
         names = set(zf.namelist())
         core_props: dict[str, str] = {}
         app_props: dict[str, str] = {}
         custom_props: dict[str, str] = {}
 
         if "docProps/core.xml" in names:
-            try:
-                root = ET.fromstring(zf.read("docProps/core.xml"))
-                for child in root:
-                    txt = (child.text or "").strip()
-                    if txt:
-                        core_props[_local_tag(child.tag)] = txt
-            except Exception:
-                pass
+            raw_core = _safe_zip_read(zf, "docProps/core.xml")
+            if raw_core is not None:
+                try:
+                    root = ET.fromstring(raw_core)
+                    for child in root:
+                        txt = (child.text or "").strip()
+                        if txt:
+                            core_props[_local_tag(child.tag)] = txt
+                except Exception:
+                    pass
 
         if "docProps/app.xml" in names:
-            try:
-                root = ET.fromstring(zf.read("docProps/app.xml"))
-                for child in root:
-                    txt = (child.text or "").strip()
-                    if txt:
-                        app_props[_local_tag(child.tag)] = txt
-            except Exception:
-                pass
+            raw_app = _safe_zip_read(zf, "docProps/app.xml")
+            if raw_app is not None:
+                try:
+                    root = ET.fromstring(raw_app)
+                    for child in root:
+                        txt = (child.text or "").strip()
+                        if txt:
+                            app_props[_local_tag(child.tag)] = txt
+                except Exception:
+                    pass
 
         if "docProps/custom.xml" in names:
-            try:
-                root = ET.fromstring(zf.read("docProps/custom.xml"))
-                for prop in root:
-                    if _local_tag(prop.tag) != "property":
-                        continue
-                    pname = prop.attrib.get("name", "").strip()
-                    if not pname:
-                        continue
-                    val_txt = ""
-                    for sub in prop:
-                        if sub.text is not None:
-                            val_txt = sub.text.strip()
-                            break
-                    custom_props[pname] = val_txt
-            except Exception:
-                pass
+            raw_custom = _safe_zip_read(zf, "docProps/custom.xml")
+            if raw_custom is not None:
+                try:
+                    root = ET.fromstring(raw_custom)
+                    for prop in root:
+                        if _local_tag(prop.tag) != "property":
+                            continue
+                        pname = prop.attrib.get("name", "").strip()
+                        if not pname:
+                            continue
+                        val_txt = ""
+                        for sub in prop:
+                            if sub.text is not None:
+                                val_txt = sub.text.strip()
+                                break
+                        custom_props[pname] = val_txt
+                except Exception:
+                    pass
 
         # Parse workbook.xml + rels to locate visible tabs vs veryHidden audit sheet
         wb_rels: dict[str, str] = {}
         if "xl/_rels/workbook.xml.rels" in names:
-            try:
-                r_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-                for rel in r_root:
-                    rid = rel.attrib.get("Id", "")
-                    tgt = rel.attrib.get("Target", "")
-                    if rid and tgt:
-                        norm_tgt = tgt.lstrip("/")
-                        if not norm_tgt.startswith("xl/"):
-                            norm_tgt = f"xl/{norm_tgt}"
-                        wb_rels[rid] = norm_tgt
-            except Exception:
-                pass
+            raw_rels = _safe_zip_read(zf, "xl/_rels/workbook.xml.rels")
+            if raw_rels is not None:
+                try:
+                    r_root = ET.fromstring(raw_rels)
+                    for rel in r_root:
+                        rid = rel.attrib.get("Id", "")
+                        tgt = rel.attrib.get("Target", "")
+                        if rid and tgt:
+                            norm_tgt = tgt.lstrip("/")
+                            if not norm_tgt.startswith("xl/"):
+                                norm_tgt = f"xl/{norm_tgt}"
+                            wb_rels[rid] = norm_tgt
+                except Exception:
+                    pass
 
         shared_strings = _read_shared_strings(zf)
         visible_sheet_paths: list[tuple[str, str]] = []
@@ -959,35 +1069,43 @@ def _inspect_xlsx_bytes(raw: bytes, *, source_name: str) -> dict[str, Any]:
         audit_sheet_props: dict[str, str] = {}
 
         if "xl/workbook.xml" in names:
-            try:
-                wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-                for sh in wb_root.iter():
-                    if _local_tag(sh.tag) != "sheet":
-                        continue
-                    sname = sh.attrib.get("name", "")
-                    sstate = sh.attrib.get("state", "visible")
-                    rid = next((v for k, v in sh.attrib.items() if k.endswith("}id") or k == "id"), "")
-                    spath = wb_rels.get(rid, "")
-                    if sname == AUDIT_SHEET_NAME:
-                        audit_sheet_state = sstate
-                        if spath and spath in names:
-                            try:
-                                a_root = ET.fromstring(zf.read(spath))
-                                for row_el in a_root.iter():
-                                    if _local_tag(row_el.tag) != "row":
-                                        continue
-                                    cells = [c for c in row_el if _local_tag(c.tag) == "c"]
-                                    if len(cells) >= 2:
-                                        k_txt = _extract_cell_text(cells[0], shared_strings).strip()
-                                        v_txt = _extract_cell_text(cells[1], shared_strings).strip()
-                                        if k_txt and k_txt != "Property":
-                                            audit_sheet_props[k_txt] = v_txt
-                            except Exception:
-                                pass
-                    elif sstate == "visible" and spath:
-                        visible_sheet_paths.append((sname, spath))
-            except Exception:
-                pass
+            raw_wb = _safe_zip_read(zf, "xl/workbook.xml")
+            if raw_wb is not None:
+                try:
+                    wb_root = ET.fromstring(raw_wb)
+                    for sh in wb_root.iter():
+                        if _local_tag(sh.tag) != "sheet":
+                            continue
+                        sname = sh.attrib.get("name", "")
+                        sstate = sh.attrib.get("state", "visible")
+                        rid = next((v for k, v in sh.attrib.items() if k.endswith("}id") or k == "id"), "")
+                        spath = wb_rels.get(rid, "")
+                        if sname == AUDIT_SHEET_NAME:
+                            audit_sheet_state = sstate
+                            if spath and spath in names:
+                                raw_audit = _safe_zip_read(zf, spath)
+                                if raw_audit is not None:
+                                    try:
+                                        a_root = ET.fromstring(raw_audit)
+                                        for row_el in a_root.iter():
+                                            if _local_tag(row_el.tag) != "row":
+                                                continue
+                                            cells = [c for c in row_el if _local_tag(c.tag) == "c"]
+                                            if len(cells) >= 2:
+                                                k_txt = _unescape_audit_excel_text(
+                                                    _extract_cell_text(cells[0], shared_strings).strip()
+                                                )
+                                                v_txt = _unescape_audit_excel_text(
+                                                    _extract_cell_text(cells[1], shared_strings).strip()
+                                                )
+                                                if k_txt and k_txt != "Property":
+                                                    audit_sheet_props[k_txt] = v_txt
+                                    except Exception:
+                                        pass
+                        elif sstate == "visible" and spath:
+                            visible_sheet_paths.append((sname, spath))
+                except Exception:
+                    pass
 
         # Inspect visible sheets for screen watermark (<picture>), print watermark (<legacyDrawingHF>), and print footers
         sheets_with_bg_wm = 0
@@ -996,8 +1114,11 @@ def _inspect_xlsx_bytes(raw: bytes, *, source_name: str) -> dict[str, Any]:
         for _, spath in visible_sheet_paths:
             if spath not in names:
                 continue
+            raw_sh = _safe_zip_read(zf, spath)
+            if raw_sh is None:
+                continue
             try:
-                s_root = ET.fromstring(zf.read(spath))
+                s_root = ET.fromstring(raw_sh)
                 has_pic = any(_local_tag(el.tag) == "picture" for el in s_root.iter())
                 has_hf = any(_local_tag(el.tag) == "legacyDrawingHF" for el in s_root.iter())
                 if has_pic:
@@ -1124,20 +1245,34 @@ def inspect_deliverable_provenance(path: Path) -> dict[str, Any]:
         return _inspect_xlsx_bytes(raw, source_name=str(target))
 
     if suffix == ".zip":
-        with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+        try:
+            zf_ctx = zipfile.ZipFile(io.BytesIO(raw), "r")
+        except (zipfile.BadZipFile, OSError, zlib.error):
+            return _corrupt_archive_report(str(target), "zip", "Corrupt or invalid ZIP archive.")
+
+        with zf_ctx as zf:
             zip_comment = zf.comment.decode("utf-8", errors="replace").strip() if zf.comment else ""
             xlsx_entries = [n for n in zf.namelist() if n.lower().endswith(".xlsx")]
             png_entries = [n for n in zf.namelist() if n.lower().endswith(".png")]
 
-            xlsx_report = (
-                _inspect_xlsx_bytes(zf.read(xlsx_entries[0]), source_name=xlsx_entries[0])
-                if xlsx_entries
-                else None
-            )
+            xlsx_report: dict[str, Any] | None = None
+            if xlsx_entries:
+                xlsx_raw = _safe_zip_read(zf, xlsx_entries[0])
+                if xlsx_raw is not None:
+                    xlsx_report = _inspect_xlsx_bytes(xlsx_raw, source_name=xlsx_entries[0])
+                else:
+                    xlsx_report = _corrupt_archive_report(
+                        xlsx_entries[0],
+                        "xlsx",
+                        f"Workbook entry '{xlsx_entries[0]}' exceeds maximum safe inspection size ({_MAX_ZIP_MEMBER_BYTES} bytes).",
+                    )
             png_samples: list[dict[str, Any]] = []
             png_editions: set[str] = set()
             for pname in png_entries[:10]:
-                pmeta = _read_png_text_chunks(zf.read(pname))
+                praw = _safe_zip_read(zf, pname)
+                if praw is None:
+                    continue
+                pmeta = _read_png_text_chunks(praw)
                 ped = pmeta.get("OpenQTO_Edition", "")
                 if ped:
                     png_editions.add(ped)

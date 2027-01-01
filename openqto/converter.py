@@ -530,19 +530,20 @@ def _find_node_binary() -> str | None:
 
 
 def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
-    """Locates Node.js and a bundled dwg2dxf.mjs + cadkit-wasm runner for offline sandbox DWG conversion."""
+    """Locates Node.js and a trusted dwg2dxf.mjs + cadkit-wasm runner for offline sandbox DWG conversion."""
     node_bin = _find_node_binary()
     if not node_bin:
         return None
 
     candidates: list[Path] = []
-    env_runner = os.environ.get("OPENQTO_DWG_WASM_RUNNER")
-    if env_runner:
-        candidates.append(Path(env_runner))
-    env_dir = os.environ.get("OPENQTO_CADKIT_WASM_DIR")
+    for env_key in ("OPENQTO_CADKIT_RUNNER", "OPENQTO_DWG_WASM_RUNNER"):
+        env_runner = os.environ.get(env_key, "").strip()
+        if env_runner:
+            candidates.append(Path(env_runner))
+    env_dir = os.environ.get("OPENQTO_CADKIT_WASM_DIR", "").strip()
     if env_dir:
         candidates.append(Path(env_dir) / "dwg2dxf.mjs")
-    skill_dir = os.environ.get("OPENQTO_SKILL_DIR")
+    skill_dir = os.environ.get("OPENQTO_SKILL_DIR", "").strip()
     if skill_dir:
         candidates.append(Path(skill_dir) / "scripts" / "dwg2dxf.mjs")
 
@@ -551,18 +552,68 @@ def _find_cadkit_wasm_runner() -> tuple[str, Path] | None:
         pkg_dir / "_cadkit_wasm" / "dwg2dxf.mjs",
         pkg_dir.parent / "skills" / "openqto" / "scripts" / "dwg2dxf.mjs",
         pkg_dir.parent / "scripts" / "dwg2dxf.mjs",
-        Path.cwd() / "scripts" / "dwg2dxf.mjs",
-        Path.cwd() / "openqto" / "scripts" / "dwg2dxf.mjs",
-        Path("/mnt/data/openqto/scripts/dwg2dxf.mjs"),
-        Path(tempfile.gettempdir()) / "openqto" / "scripts" / "dwg2dxf.mjs",
     ])
     for cand in candidates:
         try:
-            if cand.exists() and cand.is_file():
+            if cand.exists() and cand.is_file() and not cand.is_symlink():
                 return node_bin, cand.resolve()
         except OSError:
             continue
     return None
+
+
+def _ensure_private_cache_dir(path: Path) -> bool:
+    """Ensures ``path`` is a non-symlink directory owned by the current UID with 0o700 permissions on POSIX."""
+    try:
+        if path.is_symlink():
+            return False
+        if path.exists():
+            if not path.is_dir():
+                return False
+            if hasattr(os, "getuid"):
+                st = path.lstat()
+                if st.st_uid != os.getuid():
+                    return False
+                try:
+                    os.chmod(path, 0o700)
+                except OSError:
+                    pass
+            return True
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if path.is_symlink():
+            return False
+        if hasattr(os, "getuid"):
+            st = path.lstat()
+            if st.st_uid != os.getuid():
+                return False
+            try:
+                os.chmod(path, 0o700)
+            except OSError:
+                pass
+        return True
+    except OSError:
+        return False
+
+
+def _default_dwg_cache_dir() -> Path:
+    """Returns a private, UID-scoped DWG->DXF cache directory (0o700 on POSIX)."""
+    candidates: list[Path] = []
+    if hasattr(os, "getuid"):
+        uid = os.getuid()
+        candidates.append(Path(tempfile.gettempdir()) / f"openqto_dwg_cache_{uid}")
+        try:
+            candidates.append(Path.home() / ".cache" / "openqto" / "dwg_cache")
+        except Exception:
+            pass
+    else:
+        candidates.append(Path(tempfile.gettempdir()) / "openqto_dwg_cache")
+
+    for cand in candidates:
+        if _ensure_private_cache_dir(cand):
+            return cand
+
+    uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    return Path(tempfile.mkdtemp(prefix=f"openqto_dwg_cache_{uid_tag}_"))
 
 
 def _probe_dwg_pre_counts(src: Path) -> tuple[dict[str, int], dict[str, int]]:
@@ -669,14 +720,23 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
             is_temporary=False,
         )
 
-    # Use system temp directory by default to avoid polluting or filling user project directories
+    # Use a private UID-scoped temp directory by default to avoid polluting or exposing user project files
     sha = _file_sha256(src)[:20]
-    out_dir = cache_dir or (Path(tempfile.gettempdir()) / "qto_dwg_cache")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if cache_dir is not None:
+        out_dir = cache_dir
+        out_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        out_dir = _default_dwg_cache_dir()
     target_dxf = out_dir / f"{src.stem}_{sha}.dxf"
     target_meta = out_dir / f"{src.stem}_{sha}.meta.json"
 
-    if target_dxf.exists() and target_dxf.stat().st_size > 128 and target_meta.exists():
+    if (
+        target_dxf.exists()
+        and not target_dxf.is_symlink()
+        and target_dxf.stat().st_size > 128
+        and target_meta.exists()
+        and not target_meta.is_symlink()
+    ):
         try:
             meta = json.loads(target_meta.read_text(encoding="utf-8"))
             orig_conv = str(meta.get("converter_used") or "cached")
@@ -706,12 +766,14 @@ def ensure_dxf(input_path: Path, cache_dir: Path | None = None) -> ConversionRes
             out_stage = tmp_p / "out"
             in_stage.mkdir()
             out_stage.mkdir()
-            shutil.copy2(src, in_stage / src.name)
-            cmd = [oda_bin, str(in_stage), str(out_stage), "ACAD2018", "DXF", "0", "1", src.name]
+            # Stage using a fixed safe alphanumeric filename so wildcards (*, ?) or leading dashes in src.name never alter ODA CLI behavior
+            safe_stage_name = "input.dwg"
+            shutil.copy2(src, in_stage / safe_stage_name)
+            cmd = [oda_bin, str(in_stage), str(out_stage), "ACAD2018", "DXF", "0", "1", safe_stage_name]
             if platform.system() == "Linux" and not os.environ.get("DISPLAY") and shutil.which("xvfb-run"):
                 cmd = ["xvfb-run", "-a", *cmd]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-            produced = out_stage / f"{src.stem}.dxf"
+            produced = out_stage / "input.dxf"
             if proc.returncode == 0 and produced.exists() and produced.stat().st_size > 0:
                 shutil.move(str(produced), str(target_dxf))
                 pre_msp, pre_blk = _probe_dwg_pre_counts(src)

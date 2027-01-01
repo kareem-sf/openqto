@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import math
-import pickle
+import os
 import re
 import tempfile
 import uuid
@@ -15,7 +16,7 @@ import ezdxf
 from ezdxf import recover as ezrecover
 
 from .. import __version__
-from .._geom_compat import HAS_SHAPELY, Point, STRtree
+from .._geom_compat import HAS_SHAPELY, LineString, MultiLineString, MultiPolygon, Point, Polygon, STRtree, unary_union
 from ..arabic_text import safe_cad_identifier
 from ..converter import (
     ConversionResult,
@@ -48,8 +49,10 @@ from ..models import (
 from .base import BaseQTOAdapter, compute_sha256
 
 ANNOTATION_OR_ENTOURAGE_LAYER_RE = re.compile(
-    r"(?:^defpoints$|dim|dims|anno|text|txt|note|title|border|frame|grid|axis|axes|sect|elev|symb|legend|north|tag|"
-    r"viewport|vport|ceco\.net|arbol|plant|tree|car|vehicle|people|person|entourage|محاور|أبعاد|ابعاد|نصوص|جدول)",
+    r"(?:^defpoints$|dim|dims|anno|text|txt|note|title|border|frame|grid|axis|axes|sect|"
+    r"elev(?:ation)?[\-_ ]?(?:mark|tag|sym|symb|anno|datum|lvl|level|text|txt|note|callout)|"
+    r"symb|legend|north|tag|viewport|vport|ceco\.net|car|vehicle|people|person|entourage|"
+    r"محاور|أبعاد|ابعاد|نصوص|جدول)",
     re.IGNORECASE,
 )
 CRYPTIC_LAYER_RE = re.compile(
@@ -57,7 +60,238 @@ CRYPTIC_LAYER_RE = re.compile(
     re.IGNORECASE,
 )
 
+_DXF_GEOM_CACHE_SCHEMA = "dxf_geom_cache_v1"
 _MEM_DXF_CACHE: dict[str, tuple[list[ExtractedGeomItem], list[ExtractedGeomItem], list[DecodedTextEntity], dict[str, int]]] = {}
+
+
+def _resolve_private_geom_cache_dir(cache_dir: Path | None) -> Path | None:
+    """Resolves a verified, UID-scoped private 0o700 geometry cache directory, rejecting symlinks or foreign owners."""
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    try:
+        if cache_dir is not None:
+            base = Path(cache_dir)
+            if base.is_symlink():
+                return None
+            base.mkdir(parents=True, exist_ok=True)
+            target = base / "geom"
+        else:
+            uid_tag = str(uid) if uid is not None else "local"
+            root = Path(tempfile.gettempdir()) / f"openqto_cache_{uid_tag}"
+            if root.is_symlink():
+                return None
+            root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if uid is not None and root.stat().st_uid != uid:
+                return None
+            try:
+                os.chmod(root, 0o700)
+            except OSError:
+                pass
+            target = root / "geom"
+
+        if target.is_symlink():
+            return None
+        target.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if uid is not None and target.stat().st_uid != uid:
+            return None
+        try:
+            os.chmod(target, 0o700)
+        except OSError:
+            pass
+        return target
+    except Exception:
+        return None
+
+
+def _serialize_geom_json(geom: Any) -> dict[str, Any] | None:
+    if geom is None or getattr(geom, "is_empty", False):
+        return None
+    gt = geom.geom_type
+    if gt == "Point":
+        return {"t": "Pt", "c": [float(geom.x), float(geom.y)]}
+    if gt == "LineString":
+        return {"t": "L", "c": [[float(x), float(y)] for x, y in geom.coords]}
+    if gt == "MultiLineString":
+        return {"t": "ML", "ls": [[[float(x), float(y)] for x, y in ls.coords] for ls in geom.geoms]}
+    if gt == "Polygon":
+        return {
+            "t": "P",
+            "e": [[float(x), float(y)] for x, y in geom.exterior.coords],
+            "h": [[[float(x), float(y)] for x, y in r.coords] for r in geom.interiors],
+        }
+    if gt == "MultiPolygon":
+        return {
+            "t": "MP",
+            "p": [
+                {
+                    "e": [[float(x), float(y)] for x, y in p.exterior.coords],
+                    "h": [[[float(x), float(y)] for x, y in r.coords] for r in p.interiors],
+                }
+                for p in geom.geoms
+            ],
+        }
+    if gt == "GeometryCollection":
+        subs = [s for s in (_serialize_geom_json(sub) for sub in geom.geoms) if s is not None]
+        return {"t": "GC", "g": subs} if subs else None
+    return None
+
+
+def _deserialize_geom_json(payload: dict[str, Any] | None) -> Any:
+    if not payload or not isinstance(payload, dict):
+        return None
+    t = payload.get("t")
+    if t == "Pt":
+        c = payload["c"]
+        return Point(float(c[0]), float(c[1]))
+    if t == "L":
+        return LineString([(float(x), float(y)) for x, y in payload["c"]])
+    if t == "ML":
+        return MultiLineString([[(float(x), float(y)) for x, y in ls] for ls in payload["ls"]])
+    if t == "P":
+        ext = [(float(x), float(y)) for x, y in payload["e"]]
+        holes = [[(float(x), float(y)) for x, y in r] for r in payload.get("h", [])]
+        return Polygon(ext, holes)
+    if t == "MP":
+        parts = [
+            Polygon(
+                [(float(x), float(y)) for x, y in p["e"]],
+                [[(float(x), float(y)) for x, y in r] for r in p.get("h", [])],
+            )
+            for p in payload.get("p", [])
+        ]
+        return MultiPolygon(parts) if parts else Polygon()
+    if t == "GC":
+        parts = [g for g in (_deserialize_geom_json(sub) for sub in payload.get("g", [])) if g is not None]
+        if not parts:
+            return None
+        if HAS_SHAPELY:
+            from shapely.geometry import GeometryCollection  # type: ignore[import-not-found]
+
+            return GeometryCollection(parts)
+        return unary_union(parts)
+    return None
+
+
+def _serialize_item_json(it: ExtractedGeomItem) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "h": it.handle,
+        "rh": it.root_handle,
+        "l": it.layer,
+        "dt": it.dxftype,
+        "gk": it.geom_kind,
+        "g": _serialize_geom_json(it.geom),
+        "rl": float(it.raw_length),
+        "ra": float(it.raw_area),
+        "cl": bool(it.is_closed),
+        "og": float(it.open_gap_raw),
+    }
+    if it.block_name:
+        out["bn"] = it.block_name
+    if it.effective_block_name:
+        out["ebn"] = it.effective_block_name
+    if it.block_scale != (1.0, 1.0, 1.0):
+        out["bs"] = [float(it.block_scale[0]), float(it.block_scale[1]), float(it.block_scale[2])]
+    if it.was_xclipped:
+        out["xc"] = True
+    if it.attributes:
+        out["at"] = dict(it.attributes)
+    return out
+
+
+def _deserialize_item_json(raw: dict[str, Any]) -> ExtractedGeomItem:
+    bs_raw = raw.get("bs")
+    bscale = (float(bs_raw[0]), float(bs_raw[1]), float(bs_raw[2])) if bs_raw and len(bs_raw) == 3 else (1.0, 1.0, 1.0)
+    return ExtractedGeomItem(
+        handle=str(raw["h"]),
+        root_handle=str(raw.get("rh", raw["h"])),
+        layer=str(raw["l"]),
+        dxftype=str(raw["dt"]),
+        geom_kind=str(raw["gk"]),
+        geom=_deserialize_geom_json(raw.get("g")),
+        raw_length=float(raw.get("rl", 0.0)),
+        raw_area=float(raw.get("ra", 0.0)),
+        is_closed=bool(raw.get("cl", False)),
+        open_gap_raw=float(raw.get("og", 0.0)),
+        block_name=str(raw.get("bn", "")),
+        effective_block_name=str(raw.get("ebn", "")),
+        block_scale=bscale,
+        was_xclipped=bool(raw.get("xc", False)),
+        attributes={str(k): str(v) for k, v in (raw.get("at") or {}).items()},
+    )
+
+
+def _save_dxf_geom_cache_json(
+    cache_path: Path,
+    items: list[ExtractedGeomItem],
+    block_refs: list[ExtractedGeomItem],
+    texts: list[DecodedTextEntity],
+    enc_stats: dict[str, int],
+) -> None:
+    payload = {
+        "schema": _DXF_GEOM_CACHE_SCHEMA,
+        "items": [_serialize_item_json(it) for it in items],
+        "block_refs": [_serialize_item_json(br) for br in block_refs],
+        "texts": [
+            {
+                "h": t.handle,
+                "l": t.layer,
+                "t": t.text,
+                "x": float(t.x),
+                "y": float(t.y),
+                "ht": float(t.height),
+                "ir": bool(t.is_readable),
+                "ia": bool(t.is_arabic),
+                "em": t.encoding_method,
+            }
+            for t in texts
+        ],
+        "enc_stats": {str(k): int(v) for k, v in enc_stats.items()},
+    }
+    tmp_path = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        tmp_path.replace(cache_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _load_dxf_geom_cache_json(
+    cache_path: Path,
+) -> tuple[list[ExtractedGeomItem], list[ExtractedGeomItem], list[DecodedTextEntity], dict[str, int]] | None:
+    try:
+        if not cache_path.is_file() or cache_path.is_symlink():
+            return None
+        if hasattr(os, "getuid") and cache_path.stat().st_uid != os.getuid():
+            return None
+        raw = json.loads(cache_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("schema") != _DXF_GEOM_CACHE_SCHEMA:
+            return None
+        items = [_deserialize_item_json(it) for it in raw.get("items", [])]
+        block_refs = [_deserialize_item_json(br) for br in raw.get("block_refs", [])]
+        texts = [
+            DecodedTextEntity(
+                handle=str(t["h"]),
+                layer=str(t["l"]),
+                text=str(t["t"]),
+                x=float(t["x"]),
+                y=float(t["y"]),
+                height=float(t["ht"]),
+                is_readable=bool(t["ir"]),
+                is_arabic=bool(t["ia"]),
+                encoding_method=str(t["em"]),
+            )
+            for t in raw.get("texts", [])
+        ]
+        enc_stats = {str(k): int(v) for k, v in (raw.get("enc_stats") or {}).items()}
+        return items, block_refs, texts, enc_stats
+    except Exception:
+        return None
 
 
 def classify_layer_role_hint(
@@ -112,6 +346,7 @@ class DXFAdapter(BaseQTOAdapter):
         self._texts: list[DecodedTextEntity] = []
         self._encoding_stats: dict[str, int] = {}
         self._recover_errors: list[str] = []
+        self._loaded_sagitta_key: str | None = None
 
     @property
     def sha256(self) -> str:
@@ -163,24 +398,26 @@ class DXFAdapter(BaseQTOAdapter):
     def extract_entities(
         self, max_sagitta_m: float = 0.001
     ) -> tuple[list[ExtractedGeomItem], list[ExtractedGeomItem], list[DecodedTextEntity]]:
-        if self._items or self._texts:
+        sag_tag = f"{round(float(max_sagitta_m), 6):.6f}"
+        if (self._items or self._texts) and self._loaded_sagitta_key == sag_tag:
             return self._items, self._block_refs, self._texts
 
         geom_tag = "shp" if HAS_SHAPELY else "pure"
-        key = f"{geom_tag}:{self.sha256}"
+        key = f"{geom_tag}:{sag_tag}:{self.sha256}"
         if key in _MEM_DXF_CACHE:
             self._items, self._block_refs, self._texts, self._encoding_stats = _MEM_DXF_CACHE[key]
+            self._loaded_sagitta_key = sag_tag
             return self._items, self._block_refs, self._texts
 
-        pkl_path = Path(tempfile.gettempdir()) / "qto_geom_cache" / f"dxf3_{geom_tag}_{self.sha256[:24]}.pkl"
-        if pkl_path.exists():
-            try:
-                cached = pickle.loads(pkl_path.read_bytes())
+        cache_root = _resolve_private_geom_cache_dir(self.cache_dir)
+        cache_path = cache_root / f"dxf4_{geom_tag}_{sag_tag}_{self.sha256[:24]}.json" if cache_root is not None else None
+        if cache_path is not None:
+            cached = _load_dxf_geom_cache_json(cache_path)
+            if cached is not None:
                 self._items, self._block_refs, self._texts, self._encoding_stats = cached
+                self._loaded_sagitta_key = sag_tag
                 _MEM_DXF_CACHE[key] = cached
                 return self._items, self._block_refs, self._texts
-            except Exception:
-                pass
 
         doc, _ = self.load_document()
         msp = doc.modelspace()
@@ -204,15 +441,41 @@ class DXFAdapter(BaseQTOAdapter):
             et = entity.dxftype()
             if et == "INSERT":
                 expand_geom = self._should_expand_block_geometry(doc, entity, total_msp, block_def_sizes)
-                children, bref = expand_insert_recursive(
-                    doc=doc,
-                    insert=entity,
-                    max_sagitta_raw=sagitta_raw,
-                    max_depth=4 if expand_geom else 0,
-                )
-                block_refs.append(bref)
-                if expand_geom:
-                    items.extend(children)
+                row_cnt = max(1, int(entity.dxf.get("row_count", 1) or 1))
+                col_cnt = max(1, int(entity.dxf.get("column_count", 1) or 1))
+                is_minsert = (row_cnt * col_cnt) > 1 and (row_cnt * col_cnt) <= 10000 and hasattr(entity, "multi_insert")
+                if is_minsert:
+                    parent_handle = safe_cad_identifier(entity.dxf.get("handle", "")) or "MINSERT"
+                    for m_idx, sub_ins in enumerate(entity.multi_insert(), start=1):
+                        children, bref = expand_insert_recursive(
+                            doc=doc,
+                            insert=sub_ins,
+                            max_sagitta_raw=sagitta_raw,
+                            max_depth=4 if expand_geom else 0,
+                            root_handle=parent_handle,
+                        )
+                        bref.handle = f"{parent_handle}_M{m_idx}"
+                        block_refs.append(bref)
+                        if expand_geom:
+                            for ch in children:
+                                if ch.geom_kind == "block_ref":
+                                    block_refs.append(ch)
+                                else:
+                                    items.append(ch)
+                else:
+                    children, bref = expand_insert_recursive(
+                        doc=doc,
+                        insert=entity,
+                        max_sagitta_raw=sagitta_raw,
+                        max_depth=4 if expand_geom else 0,
+                    )
+                    block_refs.append(bref)
+                    if expand_geom:
+                        for ch in children:
+                            if ch.geom_kind == "block_ref":
+                                block_refs.append(ch)
+                            else:
+                                items.append(ch)
             else:
                 geom_item = entity_to_geometry(entity, max_sagitta_raw=sagitta_raw)
                 if geom_item is not None:
@@ -227,15 +490,13 @@ class DXFAdapter(BaseQTOAdapter):
         self._block_refs = block_refs
         self._texts = texts
         self._encoding_stats = enc_stats
+        self._loaded_sagitta_key = sag_tag
 
         payload = (items, block_refs, texts, enc_stats)
         if len(items) <= 150000:
             _MEM_DXF_CACHE[key] = payload
-            try:
-                pkl_path.parent.mkdir(parents=True, exist_ok=True)
-                pkl_path.write_bytes(pickle.dumps(payload, protocol=pickle.HIGHEST_PROTOCOL))
-            except Exception:
-                pass
+            if cache_path is not None:
+                _save_dxf_geom_cache_json(cache_path, items, block_refs, texts, enc_stats)
 
         return items, block_refs, texts
 
@@ -306,7 +567,7 @@ class DXFAdapter(BaseQTOAdapter):
         extents = [round(min_x, 4), round(min_y, 4), round(max_x, 4), round(max_y, 4)] if math.isfinite(min_x) else [0.0, 0.0, 0.0, 0.0]
 
         insunits = int(doc.header.get("$INSUNITS", 0) or 0)
-        views = detect_views_and_clusters(doc, items, texts, extents)
+        views = detect_views_and_clusters(doc, items, texts, extents, source_name=self.source_path.stem)
         intel = build_drawing_intelligence(doc, items, texts, views, extents, insunits)
 
         from ..electrical import enrich_electrical_schedules
@@ -325,7 +586,7 @@ class DXFAdapter(BaseQTOAdapter):
                         "attributes": dict(br.attributes),
                     }
                 )
-        intel.block_attributes = all_block_attrs[:500]
+        intel.block_attributes = all_block_attrs[:5000]
 
         defects: list[DefectItem] = []
         defects.extend(enrich_electrical_schedules(intel.schedules))
@@ -343,15 +604,15 @@ class DXFAdapter(BaseQTOAdapter):
                 )
             )
 
-        if insunits == 0:
+        if insunits == 0 or intel.unit_evidence.get("header_scale_to_m") is None:
             defects.append(
                 DefectItem(
                     code="UNITLESS_DRAWING",
                     severity="HIGH",
                     category="UNITS",
                     message=(
-                        "Drawing header has $INSUNITS = 0 (Unitless). Engineer or grounded Drawing Intelligence "
-                        "must explicitly confirm unit_scale_to_m before calculation."
+                        f"Drawing header has $INSUNITS = {insunits} ({intel.unit_evidence.get('insunits_name', 'Unitless')}). "
+                        "Engineer or grounded Drawing Intelligence must explicitly confirm unit_scale_to_m before calculation."
                     ),
                     metrics=intel.unit_evidence,
                 )
@@ -464,7 +725,7 @@ class DXFAdapter(BaseQTOAdapter):
                 dropped_msp,
                 dropped_blk,
             )
-            if not any("Dropped:" in w for w in conv_warnings):
+            if not any("dropped:" in w.lower() for w in conv_warnings):
                 conv_warnings.append(loss_msg)
             loss_metrics: dict[str, Any] = {
                 "converter_used": conv.converter_used,
@@ -486,6 +747,29 @@ class DXFAdapter(BaseQTOAdapter):
                     metrics=loss_metrics,
                 ),
             )
+            dropped_acis_msp = int(dropped_msp.get("3DSOLID", 0)) + int(dropped_msp.get("REGION", 0))
+            dropped_acis_blk = int(dropped_blk.get("3DSOLID", 0)) + int(dropped_blk.get("REGION", 0))
+            if (dropped_acis_msp + dropped_acis_blk) > 0:
+                defects.append(
+                    DefectItem(
+                        code="UNSUPPORTED_ACIS_3DSOLID",
+                        severity="HIGH",
+                        category="3D_SOLID",
+                        message=(
+                            f"Source DWG contained {dropped_acis_msp + dropped_acis_blk} encrypted ACIS 3DSOLID/REGION entities "
+                            f"({dropped_acis_msp} in Model Space, {dropped_acis_blk} in blocks) dropped during "
+                            f"{conv.converter_used} conversion. Export model as IFC or explode to meshes/polylines "
+                            "for exact 3D volume calculation."
+                        ),
+                        metrics={
+                            "dropped_3dsolid_msp": int(dropped_msp.get("3DSOLID", 0)),
+                            "dropped_region_msp": int(dropped_msp.get("REGION", 0)),
+                            "dropped_3dsolid_blocks": int(dropped_blk.get("3DSOLID", 0)),
+                            "dropped_region_blocks": int(dropped_blk.get("REGION", 0)),
+                            "converter_used": conv.converter_used,
+                        },
+                    )
+                )
 
         items_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
         for it in items:
@@ -500,7 +784,27 @@ class DXFAdapter(BaseQTOAdapter):
         readable_texts = [t for t in texts if t.is_readable and t.text.strip()]
         text_pts = [Point(t.x, t.y) for t in readable_texts]
         text_tree = STRtree(text_pts) if text_pts else None
-        search_r = max(0.5, max(extents[2] - extents[0], extents[3] - extents[1]) * 0.04)
+        # Compute outlier-resilient 5th-95th percentile drawing span so stray distant entities never bloat search_r
+        rob_span = max(extents[2] - extents[0], extents[3] - extents[1])
+        cx_vals: list[float] = []
+        cy_vals: list[float] = []
+        for it in (items + block_refs):
+            if it.geom is not None and not it.geom.is_empty:
+                b = it.geom.bounds
+                if all(math.isfinite(v) for v in b):
+                    cx_vals.append((b[0] + b[2]) * 0.5)
+                    cy_vals.append((b[1] + b[3]) * 0.5)
+        if len(cx_vals) >= 20:
+            cx_vals.sort()
+            cy_vals.sort()
+            n_c = len(cx_vals)
+            p_span = max(
+                cx_vals[int(n_c * 0.95)] - cx_vals[int(n_c * 0.05)],
+                cy_vals[int(n_c * 0.95)] - cy_vals[int(n_c * 0.05)],
+            )
+            if p_span > 1e-6:
+                rob_span = p_span
+        search_r = max(0.5, rob_span * 0.04)
 
         frozen_layers: set[str] = set()
         for lyr in doc.layers:
@@ -624,7 +928,7 @@ class DXFAdapter(BaseQTOAdapter):
                     pw = compute_paired_wall_centerlines(
                         ov.merged_segments,
                         min_thickness_raw=0.07 / max(est_scale, 1e-6),
-                        max_thickness_raw=0.50 / max(est_scale, 1e-6),
+                        max_thickness_raw=0.85 / max(est_scale, 1e-6),
                     )
                     pair_ratio = pw.pair_ratio
                     wall_thks = pw.detected_thicknesses

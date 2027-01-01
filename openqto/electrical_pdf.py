@@ -32,10 +32,14 @@ from .models import ExtractedSchedule
 # Electrical Tag Patterns (Strictly Anonymized / Generic Engineering Syntax)
 # ---------------------------------------------------------------------------
 
-# Explicit <circuit>/<DB> or <DB>/<circuit> tag: "3B/EDB-G-02", "8R/DB-G-1L", "DB-1/C3", "EDB-01/1Y"
+# Explicit <circuit>/<DB> or <DB>/<circuit> tag: "3B/EDB-GF-02", "8R/DB-GF-01", "DB-1/C3", "C-01/DB-GF-01", "1R/EM-DB"
+_PANEL_TOK_RE_STR = (
+    r"(?:(?:N|E|EM|L|P|S|M|CB)[-_]?(?:L?DB|CBS|SMDB|MDB|PNL|LP|PP)"
+    r"|(?:DB|CBS|SMDB|MDB|PNL|LP|PP))(?:[-_]?[A-Z0-9]+)*"
+)
 EXPLICIT_CKT_DB_RE = re.compile(
-    r"^(?:([A-Z]{0,3}\d{1,3}\s*[RYB]?)\s*/\s*((?:N|E|EM|L|P|S|M|C)?(?:DB|CBS|PNL|PP|LP|SMDB|MDB)[A-Z0-9\-_]*)"
-    r"|((?:N|E|EM|L|P|S|M|C)?(?:DB|CBS|PNL|PP|LP|SMDB|MDB)[A-Z0-9\-_]*)\s*/\s*([A-Z]{0,3}\d{1,3}\s*[RYB]?))$",
+    rf"^(?:([A-Z]{{0,3}}[-_]?\d{{1,3}}\s*[RYB]?)\s*/\s*({_PANEL_TOK_RE_STR})"
+    rf"|({_PANEL_TOK_RE_STR})\s*/\s*([A-Z]{{0,3}}[-_]?\d{{1,3}}\s*[RYB]?))$",
     re.IGNORECASE,
 )
 
@@ -45,9 +49,12 @@ SHORT_CKT_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Standalone DB panel callout: "DB-G-1L", "EDB-G-01", "NDB-01", "CBS-01", "LDB-GF-01"
+# Standalone DB panel callout: "DB-GF-01", "EDB-GF-01", "EM-DB", "EM-DB-01", "NDB-01", "CBS-01", "LDB-GF-01"
 DB_PANEL_CALLOUT_RE = re.compile(
-    r"\b((?:N|E|EM|L|P|S|M|C)?(?:DB|CBS|SMDB|MDB|PNL|LP|PP)[-][A-Z0-9]+(?:[-][A-Z0-9]+)*)\b",
+    r"\b("
+    r"(?:N|E|EM|L|P|S|M|CB)[-](?:L?DB|LP|PP|PNL)(?:[-][A-Z0-9]+)*"
+    r"|(?:N|E|EM|L|P|S|M|C)?(?:L?DB|CBS|SMDB|MDB|PNL|LP|PP)[-][A-Z0-9]+(?:[-][A-Z0-9]+)*"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -72,12 +79,19 @@ CONDUIT_STUB_RE = re.compile(
 )
 
 ELECTRICAL_CUE_RE = re.compile(
-    r"(?:\b(?:E?N?L?DB|SMDB|MDB|CBS)[-_][A-Z0-9]+|\b\d{1,2}[RYB]\s*/\s*(?:E?N?L?DB|CBS)|\bLIGHTING\b|\bLUMINAIRE\b|\bCONDUIT\s+UP\b|إنارة|لوحة\s+توزيع)",
+    r"(?:\b(?:N|E|EM|L|P|S|M|CB)[-_](?:L?DB|LP|PP|PNL)(?:[-_][A-Z0-9]+)*\b|"
+    r"\b(?:E?N?L?DB|EMDB|SMDB|MDB|CBS)[-_][A-Z0-9]+|"
+    r"\b\d{1,2}[RYB]\s*/\s*(?:(?:EM|E|N|L)[-_]?DB|CBS)|"
+    r"\b(?:LIGHTING|LUMINAIRE|ELECTRICAL|SWITCHBOARD|PANELBOARD|CONDUIT\s+UP)\b|"
+    r"إنارة|لوحة\s+توزيع|كهرباء)",
     re.IGNORECASE,
 )
 
 _SWITCH_TYPE_CODES = frozenset({"S", "S1", "S2", "S3", "SW", "2W", "PB", "PB1", "PB2", "DIM", "OS", "MS"})
-_EMERGENCY_DB_RE = re.compile(r"(?:\bE(?:M)?DB\b|^E(?:M)?DB[-_]|EMERGENCY|طوارئ)", re.IGNORECASE)
+_EMERGENCY_DB_RE = re.compile(
+    r"(?:\bE(?:M)?[-_]?(?:L?DB|LP|PNL)\b|^E(?:M)?[-_]?(?:L?DB|LP|PNL)[-_]|EMERGENCY|طوارئ)",
+    re.IGNORECASE,
+)
 _CBS_DB_RE = re.compile(r"(?:\bCBS\b|CENTRAL\s*BATT|بطارية\s*مركزية)", re.IGNORECASE)
 _SELF_CONTAINED_RE = re.compile(
     r"(?:self[\s\-]*contained|integral\s+batt|built[\s\-]*in\s+batt|internal\s+batt|battery\s+pack|"
@@ -377,14 +391,17 @@ def _is_gray_background_layer(layer_name: str, style_sig: str = "") -> bool:
 
 
 def normalize_circuit_way(raw: str) -> str:
-    """Normalizes circuit way IDs ('3Y' -> '3 Y', '12 B' -> '12 B', 'C-1' -> 'C1')."""
+    """Normalizes circuit way IDs ('3Y' -> '3 Y', '01 R' -> '1 R', '12 B' -> '12 B', 'C-01' -> 'C1')."""
     s = re.sub(r"\s+", " ", (raw or "").strip().upper())
-    m = re.fullmatch(r"(\d{1,2})\s*([RYB])", s)
+    m = re.fullmatch(r"0*(\d{1,3})\s*([RYB])", s)
     if m:
         return f"{int(m.group(1))} {m.group(2)}"
-    m2 = re.fullmatch(r"(?:CKT|CIR|C)[-_]?\s*(\d{1,2})\s*([RYB]?)", s)
+    m2 = re.fullmatch(r"(?:CKT|CIR|CCT|C)[-_]?\s*0*(\d{1,3})\s*([RYB]?)", s)
     if m2:
         return f"{int(m2.group(1))} {m2.group(2)}" if m2.group(2) else f"C{int(m2.group(1))}"
+    m3 = re.fullmatch(r"([A-Z]{1,3})[-_]?0*(\d{1,3})\s*([RYB]?)", s)
+    if m3:
+        return f"{m3.group(1)}{int(m3.group(2))} {m3.group(3)}".strip()
     return s
 
 
@@ -392,14 +409,24 @@ def parse_circuit_tag_text(raw_text: str) -> tuple[str, str, bool]:
     """Parses a plan circuit label into (panel_id, normalized_circuit_no, is_explicit_db).
 
     Examples:
-        '3B/EDB-G-02' -> ('EDB-G-02', '3 B', True)
-        '8R/DB-G-1L'  -> ('DB-G-1L', '8 R', True)
-        '4B'          -> ('', '4 B', False)
-        'C1'          -> ('', 'C1', False)
+        '3B/EDB-GF-02' -> ('EDB-GF-02', '3 B', True)
+        '8R/DB-GF-01'  -> ('DB-GF-01', '8 R', True)
+        '8Y/ NDB-L1'   -> ('NDB-L1', '8 Y', True)
+        'C-01/DB-GF-01'-> ('DB-GF-01', 'C1', True)
+        '1R/EM-DB'     -> ('EM-DB', '1 R', True)
+        '4B'           -> ('', '4 B', False)
+        'C1'           -> ('', 'C1', False)
     """
     s = re.sub(r"\s+", " ", (raw_text or "").strip().upper())
-    # Strip trailing notes like "LIGHT (TYP.)" if concatenated
-    s_head = s.split()[0] if ("/" in s and len(s.split()) >= 2 and "/" in s.split()[0]) else s
+    # Normalize spurious spaces around '/' (e.g., rotated +/-45 deg pypdfium2 spans like '8Y/ NDB-L1')
+    s = re.sub(r"\s*/\s*", "/", s)
+    # Strip trailing notes like "LIGHT (TYP.)" only when token 0 has non-empty characters on both sides of '/'
+    toks = s.split()
+    s_head = (
+        toks[0]
+        if (len(toks) >= 2 and "/" in toks[0] and not toks[0].startswith("/") and not toks[0].endswith("/"))
+        else s
+    )
     m_exp = EXPLICIT_CKT_DB_RE.match(s_head)
     if m_exp:
         if m_exp.group(1) and m_exp.group(2):
@@ -438,7 +465,7 @@ def _db_family_key(panel_id: str) -> str:
     up = re.sub(r"\s+", "", (panel_id or "").upper())
     if not up:
         return ""
-    up = re.sub(r"^(?:EM|E|N|L)DB(?=[-_0-9]|$)", "DB", up)
+    up = re.sub(r"^(?:EM|E|N|L)[-_]?DB(?=[-_0-9]|$)", "DB", up)
     up = re.sub(r"^CBS(?=[-_0-9]|$)", "DB", up)
     parts = [p for p in re.split(r"[-_]+", up) if p]
     norm_parts: list[str] = []
@@ -460,10 +487,16 @@ def has_flattened_electrical_cues(
     texts: Sequence[DecodedTextEntity],
     schedules: Sequence[ExtractedSchedule] | None = None,
 ) -> bool:
-    """Fast O(N_text) gate: returns True only when a flattened/vector PDF carries clear electrical cues."""
+    """Fast O(N_text) gate: returns True only when a flattened/vector PDF carries clear electrical cues.
+
+    Strictly requires unambiguous electrical evidence (an ELECTRICAL_DB schedule, explicit <ckt>/<DB> tag,
+    or electrical/DB cue text) so pure structural/architectural plans with column/beam/footing marks
+    (C1-C3, B1-B3, F1-F3, D1-D3) never falsely activate Phase 2B Electrical Discovery.
+    """
     if any(getattr(s, "schedule_type", "") == "ELECTRICAL_DB" for s in (schedules or [])):
         return True
     cue_hits = 0
+    explicit_ckt_hits = 0
     ckt_hits = 0
     type_hits = 0
     for t in texts:
@@ -475,11 +508,18 @@ def has_flattened_electrical_cues(
         if ELECTRICAL_CUE_RE.search(txt):
             cue_hits += 1
         _pid, cno, is_exp = parse_circuit_tag_text(txt)
-        if is_exp or cno:
+        if is_exp:
+            explicit_ckt_hits += 1
+            ckt_hits += 1
+        elif cno:
             ckt_hits += 1
         elif FIXTURE_TYPE_CODE_RE.match(txt) and not ROOM_CODE_RE.match(txt):
             type_hits += 1
-        if cue_hits >= 2 or (cue_hits >= 1 and (ckt_hits >= 2 or type_hits >= 3)) or (ckt_hits >= 3 and type_hits >= 3):
+        if (
+            explicit_ckt_hits >= 1
+            or cue_hits >= 2
+            or (cue_hits >= 1 and (ckt_hits >= 2 or type_hits >= 3))
+        ):
             return True
     return False
 
@@ -1169,11 +1209,90 @@ def _is_smooth_wire_arc(geom: LineString) -> bool:
     return False
 
 
+def _convex_hull_2d(pts: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    """Andrew's monotone chain 2D convex hull in pure Python (O(N log N))."""
+    uniq = sorted({(round(p[0], 5), round(p[1], 5)) for p in pts})
+    if len(uniq) <= 2:
+        return uniq
+
+    def _cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower: list[tuple[float, float]] = []
+    for p in uniq:
+        while len(lower) >= 2 and _cross(lower[-2], lower[-1], p) <= 0.0:
+            lower.pop()
+        lower.append(p)
+    upper: list[tuple[float, float]] = []
+    for p in reversed(uniq):
+        while len(upper) >= 2 and _cross(upper[-2], upper[-1], p) <= 0.0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _min_area_obb_axes(
+    pts: Sequence[tuple[float, float]],
+    cx: float,
+    cy: float,
+) -> tuple[float, float, float, float, float, float, float]:
+    """Computes minimum-area oriented bounding box (exact rotation invariance even for 4-fold squares at 45 deg)."""
+    hull = _convex_hull_2d(pts)
+    nh = len(hull)
+    if nh < 2:
+        return 0.2, 0.1, 0.0, 1.0, 0.0, 0.0, 1.0
+    if nh == 2:
+        dx, dy = hull[1][0] - hull[0][0], hull[1][1] - hull[0][1]
+        el = math.hypot(dx, dy)
+        if el <= 1e-6:
+            return 0.2, 0.1, 0.0, 1.0, 0.0, 0.0, 1.0
+        u1x, u1y = dx / el, dy / el
+        u2x, u2y = -u1y, u1x
+        theta = math.atan2(u1y, u1x) % math.pi
+        return max(0.2, el), 0.1, theta, u1x, u1y, u2x, u2y
+
+    best_area = float("inf")
+    best_res: tuple[float, float, float, float, float, float, float] | None = None
+    for k in range(nh):
+        p0 = hull[k]
+        p1 = hull[(k + 1) % nh]
+        ex, ey = p1[0] - p0[0], p1[1] - p0[1]
+        el = math.hypot(ex, ey)
+        if el <= 1e-6:
+            continue
+        u1x, u1y = ex / el, ey / el
+        u2x, u2y = -u1y, u1x
+        min_u = min_v = float("inf")
+        max_u = max_v = float("-inf")
+        for hx, hy in hull:
+            rx, ry = hx - cx, hy - cy
+            u_val = rx * u1x + ry * u1y
+            v_val = rx * u2x + ry * u2y
+            min_u = min(min_u, u_val)
+            max_u = max(max_u, u_val)
+            min_v = min(min_v, v_val)
+            max_v = max(max_v, v_val)
+        su = max_u - min_u
+        sv = max_v - min_v
+        area = su * sv
+        if sv > su + 1e-7:
+            su, sv = sv, su
+            u1x, u1y, u2x, u2y = u2x, u2y, -u1x, -u1y
+        theta = math.atan2(u1y, u1x) % math.pi
+        if best_res is None or area < best_area - 1e-6 or (abs(area - best_area) <= 1e-6 and theta < best_res[2]):
+            best_area = area
+            best_res = (max(0.2, su), max(0.1, sv), theta, u1x, u1y, u2x, u2y)
+
+    if best_res is None:
+        return 0.2, 0.1, 0.0, 1.0, 0.0, 0.0, 1.0
+    return best_res
+
+
 def compute_rotation_invariant_descriptor(
     comp_items: Sequence[ExtractedGeomItem],
     style_signatures: dict[str, str],
 ) -> tuple[SymbolDescriptor, tuple[float, float], tuple[float, float, float, float]]:
-    """Computes a rotation- & translation-invariant PCA geometric descriptor for a clustered symbol instance."""
+    """Computes a rotation- & translation-invariant OBB geometric descriptor for a clustered symbol instance."""
     pts: list[tuple[float, float]] = []
     total_stroke_len = 0.0
     filled_area = 0.0
@@ -1227,26 +1346,8 @@ def compute_rotation_invariant_descriptor(
     cx = sum(p[0] for p in pts) / n_p
     cy = sum(p[1] for p in pts) / n_p
 
-    # 2x2 PCA covariance -> exact principal axis angle (invariant to 0/90/+-45/arbitrary rotation!)
-    sxx = sum((p[0] - cx) ** 2 for p in pts) / n_p
-    syy = sum((p[1] - cy) ** 2 for p in pts) / n_p
-    sxy = sum((p[0] - cx) * (p[1] - cy) for p in pts) / n_p
-    theta = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
-    u1x, u1y = math.cos(theta), math.sin(theta)
-    u2x, u2y = -u1y, u1x
-
-    us = [(p[0] - cx) * u1x + (p[1] - cy) * u1y for p in pts]
-    vs = [(p[0] - cx) * u2x + (p[1] - cy) * u2y for p in pts]
-    span_u = max(us) - min(us)
-    span_v = max(vs) - min(vs)
-    if span_v > span_u:
-        span_u, span_v = span_v, span_u
-        theta = (theta + math.pi * 0.5) % math.pi
-        u1x, u1y = math.cos(theta), math.sin(theta)
-        u2x, u2y = -u1y, u1x
-
-    major_mm = max(0.2, span_u)
-    minor_mm = max(0.1, span_v)
+    # Minimum-area oriented bounding box on convex hull (exact rotation invariance even for 4-fold squares at 45 deg!)
+    major_mm, minor_mm, theta, u1x, u1y, u2x, u2y = _min_area_obb_axes(pts, cx, cy)
     aspect = major_mm / minor_mm
 
     # Radial CV around centroid: ~0.05 for circles, ~0.18 for squares, >0.35 for elongated linear bars
@@ -1333,10 +1434,45 @@ _CIRCUIT_WAY_ONLY_RE = re.compile(r"^\d+[RYB]?$", re.IGNORECASE)
 _DB_HEADER_COL_RE = re.compile(r"\b(?:BREAKER|MCB|MCCB|RCBO|PHASE|AMPS|KVA|KW|CKT|CIRCUIT)\b", re.IGNORECASE)
 
 
+_LEGEND_CROSSREF_RE = re.compile(
+    r"(?:\b(?:see|refer(?:\s+to)?|per|as\s+shown\s+(?:on|in)|for\s+details?\s+see|consult|check|general\s+note|note\s*:)\b.*?\b(?:legend|symbols?)\b|"
+    r"\b(?:legend|symbols?)\b.*?\b(?:on\s+(?:sheet|dwg|drawing)|dwg\.?\s*no|sheet\s+[a-z0-9]|separate\s+sheet)\b|"
+    r"(?:انظر|راجع|حسب)\s*.*?(?:دليل\s*الرموز|الرموز))",
+    re.IGNORECASE,
+)
+_SECTION_SHEET_TITLE_RE = re.compile(
+    r"(?:\b(?:building\s+section|cross\s+section|section\s+[a-z0-9]+(?:\s*[-/]\s*[a-z0-9]+)?|"
+    r"(?:north|south|east|west|front|rear|side)?\s*elevation)\b|قطاع\s+[أ-يA-Z0-9]|واجهة)",
+    re.IGNORECASE,
+)
+_SWITCH_DESC_POS_RE = re.compile(
+    r"(?:\b(?:switch(?:es)?|push\s*button|dimmer|sensor|motion\s*detector|occupancy|photocell|timer)\b|"
+    r"مفتاح|مفاتيح|حساس)",
+    re.IGNORECASE,
+)
+_SWITCH_DESC_EXCL_RE = re.compile(
+    r"(?:\b(?:socket|outlet|receptacle|spur|switched\s+(?:socket|fused|spur|outlet|fcu|disconnect|isolator)|fcu|fused\s+connection)\b|"
+    r"بريزة|براز|مأخذ|ماخذ)",
+    re.IGNORECASE,
+)
+
+
+def _is_switch_legend_description(type_code: str, desc: str) -> bool:
+    """Deterministically identifies lighting switches/controls while excluding switched power sockets & spurs."""
+    if type_code in _SWITCH_TYPE_CODES:
+        return True
+    if not desc:
+        return False
+    if _SWITCH_DESC_EXCL_RE.search(desc):
+        return False
+    return bool(_SWITCH_DESC_POS_RE.search(desc))
+
+
 def extract_legend_symbol_templates(
     legend_schedules: Sequence[Any] | None = None,
     legend_texts: Sequence[Any] | None = None,
     ref_view_titles: Sequence[str] | None = None,
+    ref_view_types: Sequence[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Extracts verified symbol type-code templates from explicit --ref Legend sheets/tables only."""
     templates: dict[str, dict[str, Any]] = {}
@@ -1359,7 +1495,7 @@ def extract_legend_symbol_templates(
         meta_txt = f"{s_title} {headers_u}".strip()
         if _NON_LEGEND_SCHED_RE.search(meta_txt) or _DB_HEADER_COL_RE.search(headers_u):
             continue
-        if not _EXPLICIT_LEGEND_CUE_RE.search(meta_txt):
+        if not _EXPLICIT_LEGEND_CUE_RE.search(meta_txt) or _LEGEND_CROSSREF_RE.search(s_title):
             continue
         code_col = next((h for h in s_headers if any(k in h.upper() for k in ("CODE", "TYPE", "MARK", "TAG", "SYMBOL", "الرمز", "النوع"))), "")
         desc_col = next((h for h in s_headers if any(k in h.upper() for k in ("DESC", "DETAIL", "NAME", "SPEC", "البيان", "الوصف"))), "")
@@ -1395,17 +1531,41 @@ def extract_legend_symbol_templates(
                 "description": raw_desc or f"Fixture {key}",
                 "electrical_system_hint": sys_hint,
                 "self_contained_emergency": is_sc,
-                "is_switch": key in _SWITCH_TYPE_CODES or any(w in raw_desc.lower() for w in ("switch", "push button", "dimmer", "sensor", "مفتاح")),
+                "is_switch": _is_switch_legend_description(key, raw_desc),
+                "source": "table",
             }
 
-    # Support plain-text Legend lines ONLY on sheets carrying explicit Legend cues (never Sections/DB schedules)
-    has_sheet_legend_cue = bool(templates)
-    if not has_sheet_legend_cue and ref_view_titles:
-        for vt in ref_view_titles:
-            vt_s = str(vt or "").strip()
-            if vt_s and _EXPLICIT_LEGEND_CUE_RE.search(vt_s) and not _NON_LEGEND_SCHED_RE.search(vt_s):
-                has_sheet_legend_cue = True
-                break
+    # Support plain-text Legend lines ONLY on sheets carrying standalone Legend headings (never Sections/Elevations/DB schedules
+    # or notes containing cross-references like "SEE ELECTRICAL LEGEND ON SHEET E-001").
+    def _is_standalone_legend_heading(text_s: str) -> bool:
+        t_clean = text_s.strip()
+        if not t_clean or len(t_clean) > 85:
+            return False
+        if _NON_LEGEND_SCHED_RE.search(t_clean) or _SECTION_SHEET_TITLE_RE.search(t_clean):
+            return False
+        if _LEGEND_CROSSREF_RE.search(t_clean):
+            return False
+        return bool(_EXPLICIT_LEGEND_CUE_RE.search(t_clean))
+
+    has_legend_view_title = any(
+        _is_standalone_legend_heading(str(vt or ""))
+        for vt in (ref_view_titles or [])
+    )
+    has_non_legend_view_title = any(
+        bool(str(vt or "").strip())
+        and (_NON_LEGEND_SCHED_RE.search(str(vt)) or _SECTION_SHEET_TITLE_RE.search(str(vt)))
+        for vt in (ref_view_titles or [])
+    )
+    has_section_view_type = any(
+        str(vtype or "").strip().upper() in ("SECTION", "ELEVATION", "DETAIL_SECTION")
+        for vtype in (ref_view_types or [])
+    )
+
+    if (has_non_legend_view_title or has_section_view_type) and not has_legend_view_title and not templates:
+        return templates
+
+    has_sheet_legend_cue = bool(templates) or has_legend_view_title
+    has_section_text_header = False
     if not has_sheet_legend_cue and legend_texts:
         for t in legend_texts:
             if isinstance(t, dict):
@@ -1416,11 +1576,15 @@ def extract_legend_symbol_templates(
                 if not getattr(t, "is_readable", True):
                     continue
                 txt = str(getattr(t, "text", "") or "").strip()
-            if txt and _EXPLICIT_LEGEND_CUE_RE.search(txt) and not _NON_LEGEND_SCHED_RE.search(txt):
+            if not txt:
+                continue
+            if _SECTION_SHEET_TITLE_RE.search(txt) or _NON_LEGEND_SCHED_RE.search(txt):
+                has_section_text_header = True
+            if _is_standalone_legend_heading(txt):
                 has_sheet_legend_cue = True
                 break
 
-    if has_sheet_legend_cue:
+    if has_sheet_legend_cue and not (has_section_text_header and not templates and not has_legend_view_title):
         for t in legend_texts or []:
             if isinstance(t, dict):
                 if not t.get("is_readable", True):
@@ -1450,7 +1614,8 @@ def extract_legend_symbol_templates(
                         "description": desc,
                         "electrical_system_hint": sys_hint,
                         "self_contained_emergency": is_sc,
-                        "is_switch": key in _SWITCH_TYPE_CODES or "switch" in desc.lower(),
+                        "is_switch": _is_switch_legend_description(key, desc),
+                        "source": "text",
                     }
     return templates
 
@@ -1797,19 +1962,9 @@ def discover_flattened_symbols(
 # Stage 5: Multi-DB Zone Partitioning & Short-Tag Binding (Decision #2 Option A)
 # ---------------------------------------------------------------------------
 
-def detect_db_zones(
-    texts: Sequence[DecodedTextEntity],
-    zone_dividers: Sequence[LineString],
-    schedules: Sequence[Any] | None = None,
-) -> tuple[list[DBZoneProposal], list[tuple[float, float, str, str]]]:
-    """Proposes deterministic Zone -> DB bindings from thick zone dividers, DB callouts, and explicit <way>/<DB> tags.
-
-    Returns (proposed_zones, anchor_seeds[(x, y, panel_id, sys_kind)]).
-    """
-    # Known DB panels from --ref DB schedules
-    sched_normal_dbs: set[str] = set()
-    sched_emerg_dbs: set[str] = set()
-    sched_cbs_dbs: set[str] = set()
+def _collect_schedule_dbs_by_system(schedules: Sequence[Any] | None) -> dict[str, set[str]]:
+    """Collects distinct DB panel IDs grouped by Normal / Emergency / CBS from ELECTRICAL_DB schedules."""
+    by_sys: dict[str, set[str]] = {"Normal": set(), "Emergency": set(), "CBS": set()}
     for sc in schedules or []:
         if isinstance(sc, dict):
             s_type = str(sc.get("schedule_type") or "")
@@ -1828,11 +1983,28 @@ def detect_db_zones(
             if not pid:
                 continue
             if _CBS_DB_RE.search(pid):
-                sched_cbs_dbs.add(pid)
+                by_sys["CBS"].add(pid)
             elif _EMERGENCY_DB_RE.search(pid):
-                sched_emerg_dbs.add(pid)
+                by_sys["Emergency"].add(pid)
             else:
-                sched_normal_dbs.add(pid)
+                by_sys["Normal"].add(pid)
+    return by_sys
+
+
+def detect_db_zones(
+    texts: Sequence[DecodedTextEntity],
+    zone_dividers: Sequence[LineString],
+    schedules: Sequence[Any] | None = None,
+) -> tuple[list[DBZoneProposal], list[tuple[float, float, str, str]]]:
+    """Proposes deterministic Zone -> DB bindings from thick zone dividers, DB callouts, and explicit <way>/<DB> tags.
+
+    Returns (proposed_zones, anchor_seeds[(x, y, panel_id, sys_kind)]).
+    """
+    # Known DB panels from --ref DB schedules
+    sched_by_sys = _collect_schedule_dbs_by_system(schedules)
+    sched_normal_dbs = sched_by_sys["Normal"]
+    sched_emerg_dbs = sched_by_sys["Emergency"]
+    sched_cbs_dbs = sched_by_sys["CBS"]
 
     # Extract DB anchor seeds from plan texts: DB callouts AND explicit <way>/<DB> tags
     seeds: list[tuple[float, float, str, str]] = []
@@ -1923,8 +2095,9 @@ def resolve_short_tag_zone_binding(
     zones: Sequence[DBZoneProposal],
     seeds: Sequence[tuple[float, float, str, str]],
     zone_dividers: Sequence[LineString],
-    confirmed_zone_bindings: dict[str, str] | None = None,
+    confirmed_zone_bindings: dict[str, Any] | None = None,
     boundary_margin_mm: float = 5.5,
+    scheduled_dbs: dict[str, set[str]] | Sequence[str] | None = None,
 ) -> tuple[str, str, str]:
     """Resolves a short <way> circuit tag's parent DB using zone dividers and engineer confirmation.
 
@@ -1933,13 +2106,36 @@ def resolve_short_tag_zone_binding(
     - Straddles a zone divider separating distinct DBs -> ("", "", "AMBIGUOUS_BOUNDARY")
     - Unambiguous zone with confirmed binding -> (db, zone_id, "ZONE_CONFIRMED")
     - Unambiguous zone without engineer confirmation -> ("", zone_id, "ZONE_PROPOSED_UNCONFIRMED")
-    - No zones/seeds -> ("", "", "UNLINKED")
+    - No zones/seeds or blocked across divider -> ("", "", "UNLINKED")
     """
     if not zones:
         return "", "", "UNLINKED"
 
-    want_emerg = wire_style == "DASHED"
+    # Bridged dark-emergency homerun stubs on dashed runs may yield "MIXED"; never route DASHED/MIXED to Normal DB!
+    want_emerg = wire_style in ("DASHED", "MIXED")
     confirmed = confirmed_zone_bindings or {}
+
+    # Normalize scheduled DB counts per system so multi-DB schedules never falsely trigger SINGLE_DB_INFERRED
+    sched_sys_set: set[str] = set()
+    sched_all_set: set[str] = set()
+    if isinstance(scheduled_dbs, dict):
+        sched_sys_set = {
+            str(x).strip().upper()
+            for x in (scheduled_dbs.get("Emergency" if want_emerg else "Normal") or ())
+            if str(x).strip()
+        }
+        for vs in scheduled_dbs.values():
+            sched_all_set.update(str(x).strip().upper() for x in (vs or ()) if str(x).strip())
+    elif scheduled_dbs:
+        for raw_db in scheduled_dbs:
+            du = str(raw_db or "").strip().upper()
+            if not du:
+                continue
+            sched_all_set.add(du)
+            if (want_emerg and _EMERGENCY_DB_RE.search(du)) or (
+                not want_emerg and not _EMERGENCY_DB_RE.search(du) and not _CBS_DB_RE.search(du)
+            ):
+                sched_sys_set.add(du)
 
     # Filter eligible zones by matching electrical system so a stray CBS-only riser callout never hijacks
     # or ambiguates Normal SOLID / Emergency DASHED multi-DB zone resolution!
@@ -1951,24 +2147,54 @@ def resolve_short_tag_zone_binding(
         eligible_zones = list(zones)
 
     def _zone_db(z: DBZoneProposal) -> str:
-        if z.zone_id in confirmed and str(confirmed[z.zone_id]).strip():
-            return str(confirmed[z.zone_id]).strip().upper()
+        if z.zone_id in confirmed:
+            entry = confirmed[z.zone_id]
+            if isinstance(entry, dict):
+                if want_emerg:
+                    for k in ("Emergency", "emergency", "EMERGENCY", "emerg", "EMERG", "EDB"):
+                        if str(entry.get(k) or "").strip():
+                            return str(entry[k]).strip().upper()
+                    if z.proposed_emergency_db:
+                        return z.proposed_emergency_db
+                else:
+                    for k in ("Normal", "normal", "NORMAL", "norm", "NORM", "NDB", "DB"):
+                        if str(entry.get(k) or "").strip():
+                            return str(entry[k]).strip().upper()
+                    if z.proposed_normal_db:
+                        return z.proposed_normal_db
+            else:
+                val = str(entry or "").strip().upper()
+                if val:
+                    val_is_emerg = bool(_EMERGENCY_DB_RE.search(val))
+                    val_is_cbs = bool(_CBS_DB_RE.search(val))
+                    if want_emerg:
+                        # Never let a Normal-only zone string hijack a DASHED/Emergency tag when zone has a paired Emergency DB!
+                        if not val_is_emerg and not val_is_cbs and z.proposed_emergency_db:
+                            return z.proposed_emergency_db
+                        return val
+                    if (val_is_emerg or val_is_cbs) and z.proposed_normal_db:
+                        return z.proposed_normal_db
+                    return val
         if want_emerg and z.proposed_emergency_db:
             return z.proposed_emergency_db
         return z.proposed_normal_db or z.proposed_emergency_db or z.proposed_cbs_db
 
-    # Single-zone / single-DB packet: unambiguous!
-    distinct_dbs = {db for z in eligible_zones if (db := _zone_db(z))}
-    if len(distinct_dbs) == 1:
-        z0 = eligible_zones[0]
-        return next(iter(distinct_dbs)), z0.zone_id, "SINGLE_DB_INFERRED"
+    def _is_zone_confirmed(z: DBZoneProposal) -> bool:
+        if bool(confirmed.get("*")) or bool(confirmed.get("AUTO_CONFIRM_PROPOSED")):
+            return True
+        if z.zone_id not in confirmed:
+            return False
+        entry = confirmed[z.zone_id]
+        if isinstance(entry, dict):
+            keys = (
+                ("Emergency", "emergency", "EMERGENCY", "emerg", "EMERG", "EDB")
+                if want_emerg
+                else ("Normal", "normal", "NORMAL", "norm", "NORM", "NDB", "DB")
+            )
+            return any(bool(str(entry.get(k) or "").strip()) for k in keys)
+        return bool(str(entry or "").strip())
 
     p_geom = Point(pt_mm[0], pt_mm[1])
-
-    # Check if point straddles a thick zone divider line within boundary_margin_mm
-    for div in zone_dividers:
-        if div.distance(p_geom) <= boundary_margin_mm:
-            return "", "", "AMBIGUOUS_BOUNDARY"
 
     # Score each eligible zone by visible (non-divider-crossing) seeds matched by exact panel ID
     pid_to_zone: dict[str, DBZoneProposal] = {}
@@ -1977,22 +2203,51 @@ def resolve_short_tag_zone_binding(
             if db:
                 pid_to_zone[db.upper()] = z
 
+    eligible_seed_count = 0
     visible_dists: dict[str, list[float]] = defaultdict(list)
     for sx, sy, pid, _sk in seeds:
         z_match = pid_to_zone.get(pid.upper())
         if z_match is None:
             continue
+        eligible_seed_count += 1
         ray = LineString([pt_mm, (sx, sy)])
         blocked = any(ray.intersects(div) for div in zone_dividers)
         if not blocked:
             visible_dists[z_match.zone_id].append(math.hypot(sx - pt_mm[0], sy - pt_mm[1]))
+
+    straddles_divider = any(div.distance(p_geom) <= boundary_margin_mm for div in zone_dividers)
+    divider_blocks_all = bool(zone_dividers) and eligible_seed_count > 0 and not visible_dists
+
+    # Single-zone / single-DB packet: permit SINGLE_DB_INFERRED ONLY when BOTH plan & schedule define <= 1 DB
+    # for this system AND no thick zone divider blocks visibility to the DB anchor seeds!
+    distinct_dbs = {db for z in eligible_zones if (db := _zone_db(z))}
+    total_sys_dbs = distinct_dbs | sched_sys_set
+    sched_has_multi = len(total_sys_dbs) > 1 or (
+        not sched_sys_set and len(sched_all_set) > 1 and len(distinct_dbs | sched_all_set) > 1
+    )
+    if (
+        len(distinct_dbs) == 1
+        and not sched_has_multi
+        and not straddles_divider
+        and not divider_blocks_all
+        and not (zone_dividers and len(zones) > len(eligible_zones) and not visible_dists)
+    ):
+        z0 = eligible_zones[0]
+        return next(iter(distinct_dbs)), z0.zone_id, "SINGLE_DB_INFERRED"
+
+    if straddles_divider:
+        return "", "", "AMBIGUOUS_BOUNDARY"
+
+    # Never leak across thick zone dividers when every eligible DB seed lies on the opposite side!
+    if divider_blocks_all:
+        return "", "", "UNLINKED"
 
     ranked: list[tuple[float, DBZoneProposal]] = []
     if visible_dists:
         for z in eligible_zones:
             dlist = visible_dists.get(z.zone_id)
             if dlist:
-                # Use median of 3 nearest visible seeds for robustness against outliers
+                # Use mean of 3 nearest visible seeds for robustness against outliers
                 dlist.sort()
                 top_k = dlist[:3]
                 ranked.append((sum(top_k) / len(top_k), z))
@@ -2012,7 +2267,7 @@ def resolve_short_tag_zone_binding(
             return "", "", "AMBIGUOUS_BOUNDARY"
 
     # Locked Decision #2 Option A: short tags across multi-DB zones require engineer zone confirmation
-    if best_z.zone_id in confirmed or bool(confirmed.get("*")) or bool(confirmed.get("AUTO_CONFIRM_PROPOSED")):
+    if _is_zone_confirmed(best_z):
         return _zone_db(best_z), best_z.zone_id, "ZONE_CONFIRMED"
     return "", best_z.zone_id, "ZONE_PROPOSED_UNCONFIRMED"
 
@@ -2037,7 +2292,8 @@ def trace_drawn_circuit_graph(
     zone_seeds: Sequence[tuple[float, float, str, str]],
     zone_dividers: Sequence[LineString],
     unit_scale_to_m: float,
-    confirmed_zone_bindings: dict[str, str] | None = None,
+    confirmed_zone_bindings: dict[str, Any] | None = None,
+    scheduled_dbs: dict[str, set[str]] | Sequence[str] | None = None,
 ) -> tuple[list[TracedCircuitRecord], list[str], list[dict[str, Any]], list[LogicalWireEdge]]:
     """Traces drawn inter-fixture wiring graphs, resolves crossings, binds circuit tags, and quarantines ambiguity."""
     sigs = style_signatures or {}
@@ -2185,6 +2441,7 @@ def trace_drawn_circuit_graph(
     junction_nodes: list[tuple[tuple[float, float], list[int]]] = []
     visited_ep: set[tuple[int, int]] = set()
     x_crossing_eps: set[tuple[int, int]] = set()
+    collinear_pass_eps: dict[tuple[int, int], tuple[float, float]] = {}
 
     def _edge_end_tangent(ei: int, end_k: int) -> tuple[float, float]:
         pts = all_edges[ei].points_mm
@@ -2194,6 +2451,9 @@ def trace_drawn_circuit_graph(
             dx, dy = pts[-2][0] - pts[-1][0], pts[-2][1] - pts[-1][1]
         l_t = math.hypot(dx, dy)
         return (dx / l_t, dy / l_t) if l_t > 1e-6 else (1.0, 0.0)
+
+    cos_158 = math.cos(math.radians(158.0))  # opposite vectors dot <= -0.927
+    cos_25 = math.cos(math.radians(25.0))
 
     for ei, edge in enumerate(all_edges):
         for end_k, pt in ((0, edge.start_mm), (1, edge.end_mm)):
@@ -2218,7 +2478,6 @@ def trace_drawn_circuit_graph(
             at_sym = any((ek_i, ek_e) in edge_ep_at_sym for ek_i, ek_e, _, _ in cluster)
             if len(cluster) == 4 and not at_sym:
                 tangs = [_edge_end_tangent(c[0], c[1]) for c in cluster]
-                cos_158 = math.cos(math.radians(158.0))  # opposite vectors dot <= -0.927
                 paired_x = False
                 for p_b in (1, 2, 3):
                     rem = [k for k in (1, 2, 3) if k != p_b]
@@ -2234,6 +2493,14 @@ def trace_drawn_circuit_graph(
                 if paired_x:
                     continue
 
+            # Detect 2-segment straight-through collinear pass-throughs outside symbols (for 2+1 open-space X-crossing guard!)
+            if len(cluster) == 2 and not at_sym:
+                t0 = _edge_end_tangent(cluster[0][0], cluster[0][1])
+                t1 = _edge_end_tangent(cluster[1][0], cluster[1][1])
+                if (t0[0] * t1[0] + t0[1] * t1[1]) <= cos_158:
+                    collinear_pass_eps[(cluster[0][0], cluster[0][1])] = t0
+                    collinear_pass_eps[(cluster[1][0], cluster[1][1])] = t1
+
             # Otherwise connect all edges at this node; record degree >= 3 non-fixture junctions for shared-trunk audit
             for c_item in cluster[1:]:
                 _uunion(cluster[0][0], c_item[0])
@@ -2243,9 +2510,14 @@ def trace_drawn_circuit_graph(
                 junction_nodes.append(((jx, jy), [c[0] for c in cluster]))
 
     # 3C. Also detect T-junctions where a same-style edge endpoint lands cleanly on the INTERIOR of another edge!
-    # Pure-Python point-to-polyline distance (avoids millions of Shapely Point/LineString .distance() calls!)
-    def _pt_to_polyline_dist_sq(px: float, py: float, pts: list[tuple[float, float]]) -> float:
+    # Pure-Python point-to-polyline distance + local segment direction (avoids millions of Shapely calls!)
+    def _pt_to_polyline_dist_sq_and_dir(
+        px: float,
+        py: float,
+        pts: list[tuple[float, float]],
+    ) -> tuple[float, tuple[float, float]]:
         best_d2 = 1e18
+        best_dir = (1.0, 0.0)
         for k in range(len(pts) - 1):
             ax, ay = pts[k]
             bx, by = pts[k + 1]
@@ -2253,13 +2525,21 @@ def trace_drawn_circuit_graph(
             l2 = dx * dx + dy * dy
             if l2 <= 1e-12:
                 d2 = (px - ax) * (px - ax) + (py - ay) * (py - ay)
+                seg_dir = best_dir
             else:
                 t = ((px - ax) * dx + (py - ay) * dy) / l2
                 t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
                 qx, qy = ax + t * dx, ay + t * dy
                 d2 = (px - qx) * (px - qx) + (py - qy) * (py - qy)
-            best_d2 = min(best_d2, d2)
-        return best_d2
+                inv_l = 1.0 / math.sqrt(l2)
+                seg_dir = (dx * inv_l, dy * inv_l)
+            if d2 < best_d2:
+                best_d2 = d2
+                best_dir = seg_dir
+        return best_d2, best_dir
+
+    def _pt_to_polyline_dist_sq(px: float, py: float, pts: list[tuple[float, float]]) -> float:
+        return _pt_to_polyline_dist_sq_and_dir(px, py, pts)[0]
 
     wire_cell = 6.0
     wire_grid: dict[tuple[int, int], list[int]] = defaultdict(list)
@@ -2278,6 +2558,7 @@ def trace_drawn_circuit_graph(
         for end_k, pt in ((0, edge.start_mm), (1, edge.end_mm)):
             if (ei, end_k) in edge_ep_at_sym or (ei, end_k) in x_crossing_eps:
                 continue
+            pass_dir = collinear_pass_eps.get((ei, end_k))
             px, py = pt
             gx, gy = int(px // wire_cell), int(py // wire_cell)
             for ej in wire_grid.get((gx, gy), ()):
@@ -2291,7 +2572,11 @@ def trace_drawn_circuit_graph(
                 ej_e = all_edges[ej].end_mm
                 if math.hypot(px - ej_s[0], py - ej_s[1]) <= ep_tol or math.hypot(px - ej_e[0], py - ej_e[1]) <= ep_tol:
                     continue
-                if _pt_to_polyline_dist_sq(px, py, all_edges[ej].points_mm) <= tj_tol_sq:
+                d2, ej_dir = _pt_to_polyline_dist_sq_and_dir(px, py, all_edges[ej].points_mm)
+                if d2 <= tj_tol_sq:
+                    # 2+1 open-space X-crossing: two opposing collinear segments passing straight across a transverse wire!
+                    if pass_dir is not None and abs(pass_dir[0] * ej_dir[0] + pass_dir[1] * ej_dir[1]) < cos_25:
+                        continue
                     _uunion(ei, ej)
                     junction_nodes.append((pt, [ei, ej]))
 
@@ -2329,6 +2614,9 @@ def trace_drawn_circuit_graph(
             for si in syms_on_stub:
                 dashed_peers = [pe for pe in sym_edges.get(si, ()) if all_edges[pe].wire_style == "DASHED"]
                 if dashed_peers:
+                    # Preserve DASHED wire_style on the bridged emergency homerun stub so it never flips
+                    # the emergency subgraph to MIXED and silently misroutes to Normal DB!
+                    all_edges[ei].wire_style = "DASHED"
                     _uunion(ei, dashed_peers[0])
                     break
     # Rebuild subgraphs & juncs_by_root cleanly after emergency stub attachment
@@ -2402,22 +2690,29 @@ def trace_drawn_circuit_graph(
                 o_eps.append(pa)
         sub_open_eps[root_id] = o_eps
 
+    # Precompute which subgraph roots carry electrical fixtures/symbols or arrowheads
+    sub_has_sym_or_arr: dict[int, bool] = {}
+    for root_id, e_idxs in subgraphs.items():
+        sub_has_sym_or_arr[root_id] = any(
+            bool(edge_symbols.get(ei)) or bool(edge_arrows.get(ei)) for ei in e_idxs
+        )
+
     # Exclusive nearest-subgraph binding for unclaimed (arrowless) circuit tags (within <= 5.5 mm of open endpoint OR wire polyline)
+    # Quarantines equidistant tags across two distinct competing subgraphs as AMBIGUOUS_CIRCUIT_ASSIGNMENT (0.00 m guessed!).
     unclaimed_tag_sub: dict[int, list[int]] = defaultdict(list)
-    for ti, (tx, ty, _raw_t, _pid, _cno, _is_exp) in enumerate(ckt_tag_spans):
+    equidistant_ambig_tags_by_root: dict[int, list[tuple[str, str, str, tuple[float, float], float, float]]] = defaultdict(list)
+    unattached_ambig_tags: list[tuple[str, tuple[float, float], float, float]] = []
+    for ti, (tx, ty, raw_t, pid_t, cno_t, _is_exp) in enumerate(ckt_tag_spans):
         if ti in claimed_tag_indices:
             continue
-        best_rid = -1
-        best_d = 5.5
+        dist_by_root: dict[int, float] = {}
         for root_id, o_eps in sub_open_eps.items():
             for ox, oy in o_eps:
                 d = math.hypot(tx - ox, ty - oy)
-                if d < best_d:
-                    best_d = d
-                    best_rid = root_id
+                if d <= 5.5 and d < dist_by_root.get(root_id, 1e9):
+                    dist_by_root[root_id] = d
         # Also check perpendicular distance to nearby wire segments (catches mid-wire labels without arrowheads!)
         tgx, tgy = int(tx // wire_cell), int(ty // wire_cell)
-        best_d2 = best_d * best_d
         checked_e: set[int] = set()
         for dcx in (-1, 0, 1):
             for dcy in (-1, 0, 1):
@@ -2429,16 +2724,34 @@ def trace_drawn_circuit_graph(
                     if tx < bx0 - 5.5 or tx > bx1 + 5.5 or ty < by0 - 5.5 or ty > by1 + 5.5:
                         continue
                     d2 = _pt_to_polyline_dist_sq(tx, ty, all_edges[ei].points_mm)
-                    if d2 < best_d2:
-                        best_d2 = d2
-                        best_rid = _ufind(ei)
-        if best_rid != -1:
-            unclaimed_tag_sub[best_rid].append(ti)
+                    if d2 <= 5.5 * 5.5:
+                        d_val = math.sqrt(d2)
+                        rid = _ufind(ei)
+                        if d_val < dist_by_root.get(rid, 1e9):
+                            dist_by_root[rid] = d_val
+        if not dist_by_root:
+            continue
+        # Prefer viable electrical subgraphs (touching symbols/arrowheads) over stray architectural fragments
+        viable_roots = [(rid, d) for rid, d in dist_by_root.items() if sub_has_sym_or_arr.get(rid, False)]
+        cand_roots = viable_roots if viable_roots else list(dist_by_root.items())
+        cand_roots.sort(key=lambda kv: (kv[1], kv[0]))
+        if len(cand_roots) >= 2:
+            r1, d1 = cand_roots[0]
+            r2, d2 = cand_roots[1]
+            # Nearly equidistant between two distinct wire subgraphs -> quarantine instead of silent iteration-order binding!
+            if d2 <= max(d1 * 1.15, d1 + 0.5):
+                tag_lbl = f"{pid_t}/{cno_t}" if pid_t else (cno_t or raw_t)
+                equidistant_ambig_tags_by_root[r1].append((tag_lbl, pid_t, cno_t, (tx, ty), d1, d2))
+                equidistant_ambig_tags_by_root[r2].append((tag_lbl, pid_t, cno_t, (tx, ty), d2, d1))
+                unattached_ambig_tags.append((tag_lbl, (tx, ty), d1, d2))
+                continue
+        unclaimed_tag_sub[cand_roots[0][0]].append(ti)
 
     # 5. Evaluate every connected subgraph into a TracedCircuitRecord
     circuits: list[TracedCircuitRecord] = []
     ambiguous_junctions: list[dict[str, Any]] = []
     assigned_sym_indices: set[int] = set()
+    quarantined_eq_tag_keys: set[tuple[str, float, float]] = set()
     ckt_seq = 0
 
     for root_id, e_idxs in sorted(subgraphs.items(), key=lambda kv: (-len(kv[1]), kv[0])):
@@ -2563,6 +2876,9 @@ def trace_drawn_circuit_graph(
 
         ckt_seq += 1
         cid = f"TCKT_{ckt_seq:03d}"
+        eq_ambig_list = equidistant_ambig_tags_by_root.get(root_id, [])
+        eq_junc_pos: list[float] | None = None
+        eq_conflict_tags: list[str] = []
         if len(found_tags) == 1:
             raw_t, pid, cno, is_exp, tag_pt = found_tags[0]
             if is_exp and pid:
@@ -2576,6 +2892,7 @@ def trace_drawn_circuit_graph(
                     zone_seeds,
                     zone_dividers,
                     confirmed_zone_bindings=confirmed_zone_bindings,
+                    scheduled_dbs=scheduled_dbs,
                 )
             sys_hint = _infer_system_from_panel_and_style(pid, wire_style)
             is_ambig = b_status == "AMBIGUOUS_BOUNDARY"
@@ -2596,6 +2913,31 @@ def trace_drawn_circuit_graph(
                         "reason": ambig_reason,
                     }
                 )
+        elif eq_ambig_list:
+            tag_lbl, _ep, _ec, tag_pt, d_self, d_other = eq_ambig_list[0]
+            raw_t = tag_lbl
+            pid, cno, zone_id = "", "", ""
+            b_status = "AMBIGUOUS_BOUNDARY"
+            sys_hint = "Uncategorized"
+            is_ambig = True
+            eq_junc_pos = [tag_pt[0], tag_pt[1]]
+            eq_conflict_tags = [t[0] for t in eq_ambig_list]
+            ambig_reason = (
+                f"Circuit tag '{tag_lbl}' is nearly equidistant between competing wire subgraphs "
+                f"({d_self:.2f} mm vs {d_other:.2f} mm); quarantined at 0.00 m guessed."
+            )
+            quarantined_eq_tag_keys.add((tag_lbl, round(tag_pt[0], 2), round(tag_pt[1], 2)))
+            ambiguous_junctions.append(
+                {
+                    "circuit_id": cid,
+                    "code": "AMBIGUOUS_CIRCUIT_ASSIGNMENT",
+                    "conflicting_tags": eq_conflict_tags,
+                    "position_mm": [round(tag_pt[0], 2), round(tag_pt[1], 2)],
+                    "wire_style": wire_style,
+                    "drawn_length_m_quarantined": round(total_len_mm * unit_scale_to_m, 4),
+                    "reason": ambig_reason,
+                }
+            )
         else:
             raw_t, pid, cno, zone_id, b_status = "", "", "", "", "UNLINKED"
             sys_hint = _infer_system_from_panel_and_style("", wire_style)
@@ -2629,9 +2971,30 @@ def trace_drawn_circuit_graph(
                 conduit_up_pos_mm=conduit_up_pos,
                 is_ambiguous=is_ambig,
                 ambiguity_reason=ambig_reason,
-                junction_pos_mm=list(found_tags[0][4]) if (is_ambig and found_tags) else None,
+                conflicting_tags=eq_conflict_tags,
+                junction_pos_mm=eq_junc_pos or (list(found_tags[0][4]) if (is_ambig and found_tags) else None),
             )
         )
+
+    # Record any equidistant ambiguous tag whose competing subgraphs already carried other tags
+    for tag_lbl, (tx, ty), d1, d2 in unattached_ambig_tags:
+        qkey = (tag_lbl, round(tx, 2), round(ty, 2))
+        if qkey not in quarantined_eq_tag_keys:
+            quarantined_eq_tag_keys.add(qkey)
+            ambiguous_junctions.append(
+                {
+                    "circuit_id": "",
+                    "code": "AMBIGUOUS_CIRCUIT_ASSIGNMENT",
+                    "conflicting_tags": [tag_lbl],
+                    "position_mm": [round(tx, 2), round(ty, 2)],
+                    "wire_style": "MIXED",
+                    "drawn_length_m_quarantined": 0.0,
+                    "reason": (
+                        f"Circuit tag '{tag_lbl}' is nearly equidistant between two competing wire subgraphs "
+                        f"({d1:.2f} mm vs {d2:.2f} mm); quarantined at 0.00 m guessed."
+                    ),
+                }
+            )
 
     # 6. Collect unassigned discrete luminaire instances (Check #1 UNASSIGNED_SYMBOL!)
     unassigned_ids = [
@@ -2657,7 +3020,7 @@ def analyze_flattened_electrical_pdf(
     legend_texts: Sequence[Any] | None = None,
     legend_templates_override: dict[str, dict[str, Any]] | None = None,
     unit_scale_to_m: float = 0.1,
-    confirmed_zone_bindings: dict[str, str] | None = None,
+    confirmed_zone_bindings: dict[str, Any] | None = None,
     force_active: bool = False,
 ) -> FlattenedElectricalDiscoveryResult:
     """Runs the complete Phase 2B flattened-PDF electrical symbol discovery & circuit graph tracing pipeline."""
@@ -2713,6 +3076,7 @@ def analyze_flattened_electrical_pdf(
     )
 
     # Stage 5: Multi-DB zone partitioning
+    scheduled_dbs = _collect_schedule_dbs_by_system(schedules)
     zones, zone_seeds = detect_db_zones(texts, zone_dividers, schedules=schedules)
 
     # Stage 6: Single-layer drawn circuit graph tracing & shared-trunk quarantine
@@ -2732,6 +3096,7 @@ def analyze_flattened_electrical_pdf(
         zone_dividers=zone_dividers,
         unit_scale_to_m=unit_scale_to_m,
         confirmed_zone_bindings=confirmed_zone_bindings,
+        scheduled_dbs=scheduled_dbs,
     )
 
     solid_count = sum(1 for e in all_edges if e.wire_style == "SOLID")
