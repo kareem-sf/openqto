@@ -10,8 +10,8 @@ from typing import Any
 
 import ezdxf
 
-from ._geom_compat import Point, Polygon, STRtree, box
-from .arabic_text import decode_cad_text, normalize_arabic_indic_digits
+from ._geom_compat import Point, Polygon, STRtree, box, unary_union
+from .arabic_text import decode_cad_text, normalize_arabic_indic_digits, strip_mtext_formatting
 from .geometry_ops import ExtractedGeomItem
 from .models import (
     DimensionSanityItem,
@@ -28,16 +28,31 @@ INSUNITS_MAP: dict[int, tuple[str, float | None]] = {
     0: ("Unitless", None),
     1: ("Inches", 0.0254),
     2: ("Feet", 0.3048),
+    3: ("Miles", 1609.344),
     4: ("Millimeters", 0.001),
     5: ("Centimeters", 0.01),
     6: ("Meters", 1.0),
+    7: ("Kilometers", 1000.0),
+    8: ("Microinches", 2.54e-8),
+    9: ("Mils", 2.54e-5),
+    10: ("Yards", 0.9144),
+    11: ("Angstroms", 1e-10),
+    12: ("Nanometers", 1e-9),
+    13: ("Microns", 1e-6),
     14: ("Decimeters", 0.1),
+    15: ("Decameters", 10.0),
+    16: ("Hectometers", 100.0),
+    17: ("Gigameters", 1e9),
+    18: ("Astronomical Units", 1.495978707e11),
+    19: ("Light Years", 9.4607304725808e15),
+    20: ("Parsecs", 3.0856775814913673e16),
+    21: ("US Survey Feet", 1200.0 / 3937.0),
 }
 
 LEVEL_PATTERNS = [
     re.compile(
-        r"\b(FFL|SFL|SSL|TOS|BOS|TOC|BOC|TOP|BOP|IL|CL|GL|NGL|F\.F\.L|S\.S\.L|م\.ت|منسوب)"
-        r"(?:\s*[:=]\s*|\s+)\(?([+\-±]?\s*\d+\.\d+|\+\s*\d+|±\s*\d+)\)?",
+        r"\b(FFL|SFL|SSL|TOS|BOS|TOC|BOC|TOP|BOP|IL|INV|INVERT|CL|GL|NGL|F\.F\.L|S\.S\.L|م\.ت|منسوب)"
+        r"(?:\s*[:=]\s*|\s+)\(?([+\-±]?\s*\d+\.\d+|[+\-±]\s*\d+)\)?",
         re.IGNORECASE,
     ),
     re.compile(r"(?:^|\s)([+-]|±|\+-|-\+)\s*(\d+\.\d{2,3})(?:\s|$|m|م)"),
@@ -243,7 +258,25 @@ EXPLICIT_PLAN_TITLE_RE = re.compile(
 )
 
 
-def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]]:
+ELEV_LEVEL_CUE_RE = re.compile(
+    r"\b(?:ground\s+level|roof\s+level|ridge(?:\s+level)?|parapet(?:\s+level)?|eaves?\s+level|"
+    r"finished\s+grade|natural\s+ground\s+level|front\s+elevation|rear\s+elevation|side\s+elevation|"
+    r"north\s+elevation|south\s+elevation|east\s+elevation|west\s+elevation)\b",
+    re.IGNORECASE,
+)
+ELEV_LAYER_OR_STEM_RE = re.compile(
+    r"(?:^|[\-_\s])(?:front|rear|north|south|east|west|side|building|exterior|main)?[\-_\s]?"
+    r"(?:elev|elevation|elevations|facade|façade|ansicht|fassade)(?:$|[\-_\s\d])",
+    re.IGNORECASE,
+)
+
+
+def classify_view_type_from_texts(
+    texts: list[str],
+    *,
+    layer_names: list[str] | None = None,
+    source_name: str = "",
+) -> tuple[ViewType, list[str]]:
     """Classifies a view region into PLAN, ELEVATION, SECTION, DETAIL, or SCHEDULE from title labels."""
     # Strip floor/datum elevation phrases and dotted building-code section citations (e.g. "SECTION 703.6", "CBC SECTION 907.2.10.3")
     cleaned_texts = [CODE_SECTION_CITATION_RE.sub(" ", DATUM_ELEVATION_PHRASE_RE.sub(" ", t)) for t in texts]
@@ -291,6 +324,7 @@ def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]
     explicit_plan_ev: list[str] = []
     sec_ev: list[str] = []
     elev_ev: list[str] = []
+    elev_level_ev: list[str] = []
     det_ev: list[str] = []
     sched_ev: list[str] = []
 
@@ -308,6 +342,9 @@ def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]
             matched = True
         if elev_re.search(s):
             elev_ev.append(orig_s)
+            matched = True
+        elif ELEV_LEVEL_CUE_RE.search(orig_s):
+            elev_level_ev.append(orig_s)
             matched = True
         if sec_re.search(s):
             sec_ev.append(orig_s)
@@ -341,6 +378,14 @@ def classify_view_type_from_texts(texts: list[str]) -> tuple[ViewType, list[str]
         return "SCHEDULE", (sched_ev + evidence)[:5]
     if has_det:
         return "DETAIL", (det_ev + evidence)[:5]
+    if elev_level_ev:
+        return "ELEVATION", elev_level_ev[:5]
+    if layer_names:
+        elev_layers = [ln for ln in layer_names if ELEV_LAYER_OR_STEM_RE.search(ln)]
+        if elev_layers and not any(re.search(r"(?:room|door|furn|floor|plan)", ln, re.I) for ln in layer_names):
+            return "ELEVATION", [f"layer:{elev_layers[0]}"]
+    if source_name and ELEV_LAYER_OR_STEM_RE.search(source_name):
+        return "ELEVATION", [f"file:{source_name}"]
     return "PLAN" if texts else "UNKNOWN", evidence[:5]
 
 
@@ -349,11 +394,18 @@ def detect_views_and_clusters(
     items: list[ExtractedGeomItem],
     texts: list[DecodedTextEntity],
     extents_bbox: list[float],
+    *,
+    source_name: str = "",
 ) -> list[ViewCluster]:
     """Detects distinct drawing regions via Paper Space Viewports or Model Space spatial clustering."""
-    views: list[ViewCluster] = []
+    geom_items = [it for it in items if it.geom is not None and not it.geom.is_empty]
+    total_geom = len(geom_items)
+    geom_tree = STRtree([it.geom for it in geom_items]) if geom_items else None
+    all_layers_doc = sorted({it.layer for it in geom_items if it.layer})
 
     # 1. Check Paper Space Layout Viewports mapped back to Model Space crop boxes
+    raw_vps: list[tuple[str, str, Polygon, set[int], list[str], list[float], list[str]]] = []
+    min_vp_ents = max(5, int(total_geom * 0.05)) if total_geom >= 20 else 1
     try:
         for layout in doc.layouts:
             if layout.name.lower() == "model":
@@ -364,42 +416,80 @@ def detect_views_and_clusters(
                 vh = float(vp.dxf.get("view_height", 0.0))
                 pw = float(vp.dxf.get("width", 1.0))
                 ph = float(vp.dxf.get("height", 1.0))
-                if vh <= 1e-6 or ph <= 1e-6:
+                if vh <= 1e-6 or ph <= 1e-6 or geom_tree is None:
                     continue
                 vw = vh * (pw / ph)
                 tx = float(vp.dxf.get("view_target_point", (0.0, 0.0, 0.0))[0]) + float(vc[0])
                 ty = float(vp.dxf.get("view_target_point", (0.0, 0.0, 0.0))[1]) + float(vc[1])
                 vbox = [round(tx - vw / 2, 3), round(ty - vh / 2, 3), round(tx + vw / 2, 3), round(ty + vh / 2, 3)]
                 rpoly = box(*vbox)
-                vtexts = [t.text for t in texts if rpoly.contains(Point(t.x, t.y))]
-                ecount = sum(1 for it in items if it.geom is not None and rpoly.intersects(it.geom))
-                if ecount == 0:
+                ent_ids = {int(ci) for ci in geom_tree.query(rpoly) if rpoly.intersects(geom_items[int(ci)].geom)}
+                if len(ent_ids) < min_vp_ents:
                     continue
-                vtype, ev = classify_view_type_from_texts(vtexts)
-                views.append(
-                    ViewCluster(
-                        view_id=f"VP_{layout.name}_{idx}",
-                        view_type=vtype,
-                        title=ev[0] if ev else f"{layout.name} Viewport {idx}",
-                        bbox=vbox,
-                        entity_count=ecount,
-                        detected_from="viewport",
-                        evidence_texts=ev,
-                        is_nts=detect_nts_or_sld_texts(vtexts),
-                    )
-                )
+                vtexts = [t.text for t in texts if rpoly.contains(Point(t.x, t.y))]
+                vlayers = sorted({geom_items[ci].layer for ci in ent_ids if geom_items[ci].layer})
+                raw_vps.append((layout.name, f"VP_{layout.name}_{idx}", rpoly, ent_ids, vtexts, vbox, vlayers))
     except Exception:
         pass
 
-    if len(views) >= 2:
+    # Deduplicate identical, >=90% overlapping, or cross-layout strictly nested Paper Space viewports
+    raw_vps.sort(key=lambda rec: (-len(rec[3]), rec[2].area))
+    kept_vp_recs: list[tuple[str, str, Polygon, set[int], list[str], list[float], list[str]]] = []
+    for rec in raw_vps:
+        lay_name, _vid, rpoly, ent_ids, _vtexts, _vbox, _vlayers = rec
+        is_dup = False
+        for k_lay, _kvid, kpoly, k_ents, _kt, _kb, _kl in kept_vp_recs:
+            inter_a = rpoly.intersection(kpoly).area
+            min_a = min(rpoly.area, kpoly.area)
+            union_a = rpoly.area + kpoly.area - inter_a
+            iou = inter_a / union_a if union_a > 1e-9 else 0.0
+            contain = inter_a / min_a if min_a > 1e-9 else 0.0
+            ent_union = len(ent_ids | k_ents)
+            ent_jaccard = len(ent_ids & k_ents) / ent_union if ent_union > 0 else 0.0
+            if iou >= 0.90 or ent_jaccard >= 0.90 or (lay_name != k_lay and contain >= 0.95):
+                is_dup = True
+                break
+        if not is_dup:
+            kept_vp_recs.append(rec)
+
+    views: list[ViewCluster] = []
+    for lay_name, vid, _rpoly, ent_ids, vtexts, vbox, vlayers in kept_vp_recs:
+        vtype, ev = classify_view_type_from_texts(vtexts, layer_names=vlayers, source_name=source_name)
+        views.append(
+            ViewCluster(
+                view_id=vid,
+                view_type=vtype,
+                title=ev[0] if ev else f"{lay_name} Viewport {vid.rsplit('_', 1)[-1]}",
+                bbox=vbox,
+                entity_count=len(ent_ids),
+                detected_from="viewport",
+                evidence_texts=ev,
+                is_nts=detect_nts_or_sld_texts(vtexts),
+            )
+        )
+
+    union_vp_ents: set[int] = set()
+    for rec in kept_vp_recs:
+        union_vp_ents.update(rec[3])
+
+    if len(views) >= 2 and total_geom > 0 and len(union_vp_ents) >= int(total_geom * 0.25):
         return views
+
+    # If duplicate/nested Paper Space viewports across layouts collapsed to a single viewport framing >=85% of Model Space
+    # (e.g. Lab01/Lab07/10_Commercial), treat Model Space as a single cohesive drawing unless explicit title frames exist.
+    single_full_vp = (
+        len(raw_vps) >= 2
+        and len(kept_vp_recs) == 1
+        and total_geom > 0
+        and len(kept_vp_recs[0][3]) >= int(total_geom * 0.85)
+    )
 
     # 2. Detect separated spatial clusters / large rectangular sheet frames in Model Space
     total_w = extents_bbox[2] - extents_bbox[0]
     total_h = extents_bbox[3] - extents_bbox[1]
     if total_w <= 1e-6 or total_h <= 1e-6 or not items:
         all_t = [t.text for t in texts]
-        vt, ev = classify_view_type_from_texts(all_t)
+        vt, ev = classify_view_type_from_texts(all_t, layer_names=all_layers_doc, source_name=source_name)
         return [
             ViewCluster(
                 view_id="MODEL_MAIN",
@@ -457,8 +547,8 @@ def detect_views_and_clusters(
         return out_clusters
 
     # 3. Spatial density clustering inside a single shared title-block sheet (e.g. combined Arch + Struct CAD sheets)
-    gitems = [it for it in items if it.geom is not None and not it.geom.is_empty]
-    if len(gitems) >= 80:
+    gitems = geom_items
+    if not single_full_vp and len(gitems) >= 80:
         xs = sorted((it.geom.bounds[0] + it.geom.bounds[2]) * 0.5 for it in gitems)
         ys = sorted((it.geom.bounds[1] + it.geom.bounds[3]) * 0.5 for it in gitems)
         n_g = len(xs)
@@ -472,8 +562,13 @@ def detect_views_and_clusters(
         local_bounds: list[tuple[float, float, float, float]] = []
         for it in gitems:
             b = it.geom.bounds
-            if (b[2] - b[0]) > 0.40 * core_w or (b[3] - b[1]) > 0.40 * core_h:
-                continue
+            bw = b[2] - b[0]
+            bh = b[3] - b[1]
+            if (bw > 0.55 * core_w and bh > 0.55 * core_h) or bw > 0.75 * core_w or bh > 0.75 * core_h:
+                is_side_by_side_wall = (core_w > 1.8 * core_h) and (bw <= 0.35 * core_w)
+                is_stacked_wall = (core_h > 1.8 * core_w) and (bh <= 0.35 * core_h)
+                if not (is_side_by_side_wall or is_stacked_wall):
+                    continue
             if not core_box.intersects(it.geom):
                 continue
             local_items.append(it)
@@ -512,8 +607,11 @@ def detect_views_and_clusters(
 
             comp_boxes: dict[int, list[float]] = {}
             comp_counts: dict[int, int] = {}
+            comp_layers: dict[int, set[str]] = defaultdict(set)
             for idx, (x0, y0, x1, y1) in enumerate(local_bounds):
                 root = _find(idx)
+                if local_items[idx].layer:
+                    comp_layers[root].add(local_items[idx].layer)
                 if root not in comp_boxes:
                     comp_boxes[root] = [x0, y0, x1, y1]
                     comp_counts[root] = 1
@@ -527,18 +625,23 @@ def detect_views_and_clusters(
 
             min_ent = max(20, int(m * 0.02))
             kept_comps = [
-                (comp_counts[r], [round(v, 3) for v in cb])
+                (comp_counts[r], [round(v, 3) for v in cb], sorted(comp_layers.get(r, set())))
                 for r, cb in comp_boxes.items()
                 if comp_counts[r] >= min_ent and cb[2] > cb[0] and cb[3] > cb[1]
             ]
             kept_comps.sort(key=lambda pair: (round(pair[1][1], 1), round(pair[1][0], 1)))
 
             spatial_clusters: list[ViewCluster] = []
-            for ecount, sb in kept_comps:
-                # Include title labels placed just below or above the plan boundary
-                tbox = box(sb[0] - gap, sb[1] - gap * 5.0, sb[2] + gap, sb[3] + gap * 2.0)
+            for ecount, sb, cl_layers in kept_comps:
+                # Include title/datum labels placed just below, above, or beside the view boundary
+                sb_w = sb[2] - sb[0]
+                sb_h = sb[3] - sb[1]
+                tx_pad = max(gap * 4.0, sb_w * 0.05)
+                ty_bot = max(gap * 5.0, sb_h * 0.35)
+                ty_top = max(gap * 3.0, sb_h * 0.25)
+                tbox = box(sb[0] - tx_pad, sb[1] - ty_bot, sb[2] + tx_pad, sb[3] + ty_top)
                 vtexts = [t.text for t in texts if tbox.contains(Point(t.x, t.y))]
-                vtype, ev = classify_view_type_from_texts(vtexts)
+                vtype, ev = classify_view_type_from_texts(vtexts, layer_names=cl_layers, source_name=source_name)
                 spatial_clusters.append(
                     ViewCluster(
                         view_id=f"VIEW_{len(spatial_clusters) + 1}",
@@ -557,7 +660,7 @@ def detect_views_and_clusters(
                 return spatial_clusters
 
     all_t = [t.text for t in texts]
-    vt, ev = classify_view_type_from_texts(all_t)
+    vt, ev = classify_view_type_from_texts(all_t, layer_names=all_layers_doc, source_name=source_name)
     return [
         ViewCluster(
             view_id="MODEL_MAIN",
@@ -572,6 +675,18 @@ def detect_views_and_clusters(
     ]
 
 
+def _level_tag_family(level_tag: str) -> str:
+    """Groups spot-level tags into physically compatible families so GL/IL/FFL never cross-subtract."""
+    t = (level_tag or "").upper().replace(".", "")
+    if t in ("IL", "INV", "INVERT"):
+        return "INVERT"
+    if t in ("GL", "NGL"):
+        return "GROUND"
+    if t in ("TOC", "BOC", "TOP", "BOP", "CL"):
+        return "UTILITY_PIPE"
+    return "ARCHITECTURAL_STRUCTURAL"
+
+
 def extract_spot_levels(texts: list[DecodedTextEntity], views: list[ViewCluster]) -> tuple[list[SpotLevelItem], list[dict[str, Any]]]:
     """Parses architectural, structural, and infrastructure spot/section elevation levels and deltas."""
     levels: list[SpotLevelItem] = []
@@ -581,6 +696,7 @@ def extract_spot_levels(texts: list[DecodedTextEntity], views: list[ViewCluster]
         if not t.is_readable:
             continue
         for idx, pat in enumerate(LEVEL_PATTERNS):
+            matched_any = False
             for m in pat.finditer(t.text):
                 if idx == 0:
                     tag = m.group(1).upper()
@@ -611,24 +727,24 @@ def extract_spot_levels(texts: list[DecodedTextEntity], views: list[ViewCluster]
                         layer=t.layer,
                     )
                 )
+                matched_any = True
+            if matched_any:
                 break
-            else:
-                continue
-            break
 
-    # Compute meaningful height deltas across unique sorted levels per view
+    # Compute meaningful height deltas strictly within compatible tag families per view
     deltas: list[dict[str, Any]] = []
-    by_view: dict[str, list[float]] = defaultdict(list)
+    by_view_fam: dict[tuple[str, str], list[float]] = defaultdict(list)
     for lv in levels:
-        by_view[lv.view_id].append(lv.elevation_value)
+        by_view_fam[(lv.view_id, _level_tag_family(lv.level_tag))].append(lv.elevation_value)
 
-    for vid, vals in by_view.items():
+    for (vid, fam), vals in by_view_fam.items():
         uniq = sorted({round(v, 3) for v in vals})
         for i in range(len(uniq) - 1):
             diff = round(uniq[i + 1] - uniq[i], 4)
             if diff > 0.15:
                 deltas.append({
                     "view_id": vid,
+                    "tag_family": fam,
                     "from_level": uniq[i],
                     "to_level": uniq[i + 1],
                     "delta": diff,
@@ -1007,7 +1123,21 @@ def extract_grid_axes(items: list[ExtractedGeomItem], texts: list[DecodedTextEnt
     total_w = max(1e-6, ex1 - ex0)
     total_h = max(1e-6, ey1 - ey0)
 
-    # Exclude sheet-border margin zone strip (outer 3.2% of page extents) where ANSI/ISO zone letters A-F / 1-8 live
+    # Exclude sheet-border margin zone strip (outer 3.2% of page extents) ONLY when an outer sheet border
+    # exists or on PDF paper sheets, and never exclude texts on explicit grid/axis layers.
+    canvas_area = total_w * total_h
+    is_pdf_sheet = any(it.dxftype.startswith("PDF_") for it in items[:25])
+    has_outer_sheet_border = False
+    if not is_pdf_sheet and canvas_area > 1e-6:
+        for it in items:
+            if it.geom_kind == "closed_poly" and isinstance(it.geom, Polygon):
+                b = it.geom.bounds
+                ba = (b[2] - b[0]) * (b[3] - b[1])
+                if ba >= 0.78 * canvas_area and (it.geom.area / max(ba, 1e-9)) >= 0.94:
+                    has_outer_sheet_border = True
+                    break
+
+    apply_margin_filter = is_pdf_sheet or has_outer_sheet_border
     margin_x = total_w * 0.032
     margin_y = total_h * 0.032
 
@@ -1015,7 +1145,12 @@ def extract_grid_axes(items: list[ExtractedGeomItem], texts: list[DecodedTextEnt
     for t in texts:
         if not t.is_readable:
             continue
-        if (t.x < ex0 + margin_x or t.x > ex1 - margin_x) or (t.y < ey0 + margin_y or t.y > ey1 - margin_y):
+        is_explicit_grid_txt = any(k in (t.layer or "").lower() for k in ("grid", "axis", "axes", "محاور", "محور"))
+        if (
+            apply_margin_filter
+            and not is_explicit_grid_txt
+            and (t.x < ex0 + margin_x or t.x > ex1 - margin_x or t.y < ey0 + margin_y or t.y > ey1 - margin_y)
+        ):
             continue
         fo = _grid_token_family_and_ord(t.text)
         if fo is not None:
@@ -1231,6 +1366,17 @@ def extract_rooms(
     cand_polys.sort(key=lambda p: p.raw_area)  # Smallest enclosing room polygon wins
     poly_tree = STRtree([cp.geom for cp in cand_polys]) if cand_polys else None
 
+    room_pts = [Point(rt.x, rt.y) for rt in room_texts]
+    all_closed_by_layer: dict[str, list[ExtractedGeomItem]] = defaultdict(list)
+    for it in items:
+        if (
+            it.geom_kind == "closed_poly"
+            and isinstance(it.geom, Polygon)
+            and it.raw_area > 1e-6
+            and not BORDER_ROOM_LAYER_RE.search(it.layer or "")
+        ):
+            all_closed_by_layer[it.layer].append(it)
+
     rooms: list[RoomZoneItem] = []
     used_poly_idxs: set[int] = set()
     for idx, rt in enumerate(room_texts, start=1):
@@ -1248,13 +1394,37 @@ def extract_rooms(
         if matched_i is not None:
             used_poly_idxs.add(matched_i)
             matched = cand_polys[matched_i]
-            c = matched.geom.centroid
+            matched_poly = matched.geom
+            net_area = float(matched.raw_area)
+            # Deduct strictly contained interior island polygons (columns/shafts) on the same layer
+            # that do not themselves carry a separate room label.
+            m_b = matched_poly.bounds
+            islands: list[Polygon] = []
+            for cand_in in all_closed_by_layer.get(matched.layer, ()):
+                if cand_in is matched or cand_in.raw_area >= net_area * 0.50:
+                    continue
+                ib = cand_in.geom.bounds
+                if ib[0] < m_b[0] - 1e-6 or ib[1] < m_b[1] - 1e-6 or ib[2] > m_b[2] + 1e-6 or ib[3] > m_b[3] + 1e-6:
+                    continue
+                try:
+                    inter_a = matched_poly.intersection(cand_in.geom).area
+                except Exception:
+                    continue
+                if inter_a >= 0.99 * cand_in.geom.area and not any(cand_in.geom.contains(rpt) for rpt in room_pts):
+                    islands.append(cand_in.geom)
+            if islands:
+                try:
+                    isl_union = unary_union(islands)
+                    net_area = max(0.0, float(matched_poly.area) - float(isl_union.area))
+                except Exception:
+                    pass
+            c = matched_poly.centroid
             rooms.append(
                 RoomZoneItem(
                     room_id=f"RM_{idx}",
                     name=rt.text.replace("\n", " ").strip()[:60],
-                    bbox=[round(v, 3) for v in matched.geom.bounds],
-                    area_raw=round(matched.raw_area, 4),
+                    bbox=[round(v, 3) for v in matched_poly.bounds],
+                    area_raw=round(net_area, 4),
                     perimeter_raw=round(matched.raw_length, 4),
                     centroid=[round(c.x, 3), round(c.y, 3)],
                     layer=matched.layer,
@@ -1263,11 +1433,65 @@ def extract_rooms(
     return rooms
 
 
+def _resolve_dimension_lfac(doc: ezdxf.document.Drawing, entity: Any, header_dimlfac: float) -> float:
+    """Resolves effective DIMLFAC from per-entity DSTYLE XDATA (code 144), DIMSTYLE, and $DIMLFAC header."""
+    # 1. Explicit per-entity DSTYLE XDATA code 144 override takes highest priority
+    try:
+        if entity.has_xdata("ACAD"):
+            xtags = list(entity.get_xdata("ACAD"))
+            in_dstyle = False
+            for ti, (code, val) in enumerate(xtags):
+                if code == 1000 and str(val).upper() == "DSTYLE":
+                    in_dstyle = True
+                elif in_dstyle and code == 1070 and int(val) == 144 and ti + 1 < len(xtags):
+                    nxt_code, nxt_val = xtags[ti + 1]
+                    if nxt_code == 1040:
+                        ov_val = float(nxt_val)
+                        if math.isfinite(ov_val) and abs(ov_val) > 1e-9:
+                            return ov_val
+    except Exception:
+        pass
+
+    # 2. ezdxf DimStyleOverride (covers both XDATA and dimstyle lookup cleanly)
+    try:
+        from ezdxf.entities.dimstyleoverride import DimStyleOverride
+
+        dso = DimStyleOverride(entity)
+        dso_val = dso.get("dimlfac", None)
+        if dso_val is not None:
+            fv = float(dso_val)
+            if math.isfinite(fv) and abs(fv) > 1e-9 and abs(fv - 1.0) > 1e-6:
+                return fv
+    except Exception:
+        pass
+
+    # 3. Referenced DIMSTYLE table entry
+    try:
+        ds_name = str(entity.dxf.get("dimstyle", "Standard") or "Standard")
+        if ds_name in doc.dimstyles:
+            ds = doc.dimstyles.get(ds_name)
+            if ds.dxf.hasattr("dimlfac"):
+                ds_val = float(ds.dxf.dimlfac)
+                if math.isfinite(ds_val) and abs(ds_val) > 1e-9 and abs(ds_val - 1.0) > 1e-6:
+                    return ds_val
+    except Exception:
+        pass
+
+    return header_dimlfac
+
+
 def check_dimensions_sanity(doc: ezdxf.document.Drawing) -> list[DimensionSanityItem]:
     """Detects fake-scaled drawings or overridden dimensions (DIMLFAC trap) by comparing text vs defpoints."""
     msp = doc.modelspace()
     checks: list[DimensionSanityItem] = []
     num_re = re.compile(r"(\d+(?:\.\d+)?)")
+
+    try:
+        header_dimlfac = float(doc.header.get("$DIMLFAC", 1.0) or 1.0)
+        if not math.isfinite(header_dimlfac) or abs(header_dimlfac) <= 1e-9:
+            header_dimlfac = 1.0
+    except Exception:
+        header_dimlfac = 1.0
 
     for e in msp.query("DIMENSION"):
         try:
@@ -1286,10 +1510,14 @@ def check_dimensions_sanity(doc: ezdxf.document.Drawing) -> list[DimensionSanity
             actual_meas = float(e.dxf.get("actual_measurement", 0.0) or 0.0)
             base_dist = actual_meas if actual_meas > 1e-6 else geom_dist
 
+            eff_dimlfac = _resolve_dimension_lfac(doc, e, header_dimlfac)
             raw_txt = str(e.dxf.get("text", "") or "").strip()
-            displayed = base_dist
-            if raw_txt and raw_txt != "<>":
-                m = num_re.search(raw_txt.replace(",", ""))
+            clean_txt = strip_mtext_formatting(raw_txt)
+
+            if not clean_txt or clean_txt == "<>" or "<>" in clean_txt:
+                displayed = base_dist * abs(eff_dimlfac)
+            else:
+                m = num_re.search(clean_txt.replace(",", ""))
                 if m:
                     displayed = float(m.group(1))
                 else:
@@ -1317,6 +1545,9 @@ def check_dimensions_sanity(doc: ezdxf.document.Drawing) -> list[DimensionSanity
     return checks
 
 
+CIVIL_CORRIDOR_TEXT_RE = re.compile(r"\b(?:CH|STA)\s*\d+\+\d+", re.IGNORECASE)
+
+
 def infer_unit_evidence(
     insunits_code: int,
     extents_bbox: list[float],
@@ -1328,14 +1559,30 @@ def infer_unit_evidence(
     span_x = max(0.0, extents_bbox[2] - extents_bbox[0])
     span_y = max(0.0, extents_bbox[3] - extents_bbox[1])
     max_span = max(span_x, span_y)
+    min_span = min(span_x, span_y)
+    aspect = max_span / max(min_span, 1e-6) if max_span > 0 else 1.0
 
     text_heights = sorted(t.height for t in texts if t.height > 1e-5)
     median_text_h = text_heights[len(text_heights) // 2] if text_heights else 0.0
 
+    has_civil_chainage = any(t.is_readable and CIVIL_CORRIDOR_TEXT_RE.search(t.text) for t in texts[:200])
+    is_metric_civil_corridor = (
+        insunits_code == 6
+        and max_span >= 800.0
+        and (
+            has_civil_chainage
+            or (0.05 <= median_text_h <= 0.60)
+            or (aspect >= 4.0 and min_span <= 250.0 and median_text_h <= 12.0)
+        )
+    )
+
     # Heuristic geometric scale suggestion (strictly advisory evidence for EITL confirmation!)
     heuristic_guess_unit = "UNKNOWN"
     heuristic_scale_to_m: float | None = None
-    if median_text_h > 0:
+    if is_metric_civil_corridor:
+        heuristic_guess_unit = "Meters"
+        heuristic_scale_to_m = 1.0
+    elif median_text_h > 0:
         if 0.05 <= median_text_h <= 0.60 and 3.0 <= max_span <= 800.0:
             heuristic_guess_unit = "Meters"
             heuristic_scale_to_m = 1.0
