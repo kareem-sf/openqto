@@ -15,6 +15,7 @@ matplotlib.use("Agg")
 import matplotlib.patches as mpatches
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection
+from matplotlib.path import Path as MplPath
 from matplotlib.ticker import FuncFormatter
 
 from ._geom_compat import MultiPolygon, Point, Polygon, STRtree, box
@@ -42,13 +43,14 @@ def _apply_proof_attribution(
         fig.text(
             0.988,
             0.011,
-            stamp,
+            _sanitize_mpl_text(stamp),
             ha="right",
             va="bottom",
             fontsize=6.8,
             color="#64748B",
             alpha=0.86,
             bbox={"boxstyle": "round,pad=0.24", "fc": "#F8FAFC", "ec": "#CBD5E1", "lw": 0.6, "alpha": 0.90},
+            parse_math=False,
         )
     else:
         fig.tight_layout()
@@ -57,12 +59,97 @@ def _apply_proof_attribution(
 
 def _safe_filename(name: str) -> str:
     raw = (name or "").strip()
-    cleaned = re.sub(r"[^A-Za-z0-9_\-]+", "_", raw).strip("_")[:50]
-    # Preserve collision-free uniqueness for non-ASCII layer names (Arabic, Cyrillic, CJK, accented)
-    if not raw.isascii() or not cleaned:
-        h6 = hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:6]
-        return f"{cleaned}_{h6}" if cleaned else f"layer_{h6}"
+    cleaned = re.sub(r"[^A-Za-z0-9_\-]+", "_", raw).strip("_")
+    # Append deterministic SHA-256 suffix whenever truncation, punctuation folding, or non-ASCII could collide
+    if not cleaned or not raw.isascii() or cleaned != raw or len(cleaned) > 50:
+        h8 = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:8]
+        stem = cleaned[:48].rstrip("_")
+        return f"{stem}_{h8}" if stem else f"layer_{h8}"
     return cleaned
+
+
+def _is_finite_bbox(b: Sequence[Any]) -> bool:
+    return len(b) == 4 and all(isinstance(v, (int, float)) and math.isfinite(float(v)) for v in b)
+
+
+def _ring_signed_area_shifted(coords: Sequence[tuple[float, float]]) -> float:
+    """Origin-shifted shoelace signed area (immune to float64 cancellation at UTM coordinates)."""
+    if len(coords) < 3:
+        return 0.0
+    x0, y0 = float(coords[0][0]), float(coords[0][1])
+    acc = 0.0
+    n = len(coords)
+    for i in range(n):
+        ax, ay = float(coords[i][0]) - x0, float(coords[i][1]) - y0
+        bx, by = float(coords[(i + 1) % n][0]) - x0, float(coords[(i + 1) % n][1]) - y0
+        acc += ax * by - bx * ay
+    return 0.5 * acc
+
+
+def _orient_closed_ring(coords: Sequence[tuple[float, float]], *, ccw: bool) -> list[tuple[float, float]]:
+    pts = [(float(x), float(y)) for x, y in coords if math.isfinite(float(x)) and math.isfinite(float(y))]
+    if len(pts) < 3:
+        return []
+    if pts[0] != pts[-1]:
+        pts.append(pts[0])
+    if len(pts) < 4:
+        return []
+    area = _ring_signed_area_shifted(pts[:-1])
+    if (ccw and area < 0.0) or (not ccw and area > 0.0):
+        pts.reverse()
+    return pts
+
+
+def _add_polygon_patch(
+    ax: Any,
+    exterior: Sequence[tuple[float, float]],
+    interiors: Sequence[Sequence[tuple[float, float]]] = (),
+    **patch_kwargs: Any,
+) -> None:
+    """Adds a compound Matplotlib PathPatch with CCW outer ring and CW interior holes so cutouts stay hollow."""
+    ext_ring = _orient_closed_ring(exterior, ccw=True)
+    if not ext_ring:
+        return
+    verts: list[tuple[float, float]] = []
+    codes: list[int] = []
+
+    def _append_ring(ring: list[tuple[float, float]]) -> None:
+        verts.extend(ring)
+        codes.append(MplPath.MOVETO)
+        if len(ring) > 2:
+            codes.extend([MplPath.LINETO] * (len(ring) - 2))
+        codes.append(MplPath.CLOSEPOLY)
+
+    _append_ring(ext_ring)
+    for hole in interiors:
+        h_ring = _orient_closed_ring(hole, ccw=False)
+        if h_ring:
+            _append_ring(h_ring)
+
+    patch = mpatches.PathPatch(MplPath(verts, codes), **patch_kwargs)
+    ax.add_patch(patch)
+
+
+def _add_shapely_poly_patch(
+    ax: Any,
+    poly: Any,
+    *,
+    scale: float = 1.0,
+    **patch_kwargs: Any,
+) -> None:
+    if poly is None or poly.is_empty:
+        return
+    gtype = poly.geom_type
+    if gtype == "Polygon":
+        ext = [(float(x) * scale, float(y) * scale) for x, y in poly.exterior.coords]
+        holes = [
+            [(float(x) * scale, float(y) * scale) for x, y in interior.coords]
+            for interior in poly.interiors
+        ]
+        _add_polygon_patch(ax, ext, holes, **patch_kwargs)
+    elif gtype == "MultiPolygon":
+        for sub in poly.geoms:
+            _add_shapely_poly_patch(ax, sub, scale=scale, **patch_kwargs)
 
 
 def _iter_xy_lines(geom: Any) -> list[list[tuple[float, float]]]:
@@ -148,14 +235,23 @@ def _find_densest_cluster_bbox(geoms: Sequence[Any], canvas_bbox: list[float]) -
 
 
 def _sanitize_mpl_text(text: str) -> str:
-    """Strips C0/C1 control chars and Private Use Area tofu glyphs before passing text to Matplotlib."""
+    """Normalizes whitespace control chars and strips C0/C1, bidi overrides, and PUA glyphs before Matplotlib."""
     out = []
     for ch in str(text or ""):
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+            continue
         cp = ord(ch)
-        if cp < 32 or (0x7F <= cp <= 0x9F) or (0xE000 <= cp <= 0xF8FF):
+        if (
+            cp < 32
+            or (0x7F <= cp <= 0x9F)
+            or (0x202A <= cp <= 0x202E)
+            or (0x2066 <= cp <= 0x2069)
+            or (0xE000 <= cp <= 0xF8FF)
+        ):
             continue
         out.append(ch)
-    return "".join(out).strip()
+    return re.sub(r" {2,}", " ", "".join(out)).strip()
 
 
 def render_layer_disambiguation(
@@ -361,8 +457,7 @@ def render_layer_disambiguation(
     for poly in fg_polys[:500]:
         if poly.area > 0.45 * max(single_page_area, 1e-6):
             continue
-        xs, ys = poly.exterior.xy
-        ax.fill(xs, ys, facecolor="#FF1E1E", alpha=0.22, zorder=3)
+        _add_shapely_poly_patch(ax, poly, facecolor="#FF1E1E", edgecolor="none", alpha=0.22, zorder=3)
     if fg_lines:
         ax.add_collection(LineCollection(fg_lines, colors="#FF1E1E", linewidths=1.8, alpha=0.95, zorder=4))
     if fg_points:
@@ -387,7 +482,13 @@ def render_layer_disambiguation(
     ax.set_xlim(canvas_bbox[0] - pad_w, canvas_bbox[2] + pad_w)
     ax.set_ylim(canvas_bbox[1] - pad_h, canvas_bbox[3] + pad_h)
     ax.set_aspect("equal", adjustable="box")
-    ax.set_title(f"Layer Disambiguation Overview: '{target_layer}' (Red = Target, Dashed Blue = Zoom Crop)", fontsize=10, fontweight="bold")
+    safe_layer_lbl = _sanitize_mpl_text(target_layer)
+    ax.set_title(
+        f"Layer Disambiguation Overview: '{safe_layer_lbl}' (Red = Target, Dashed Blue = Zoom Crop)",
+        fontsize=10,
+        fontweight="bold",
+        parse_math=False,
+    )
     ax.grid(True, linestyle=":", alpha=0.25)
     fig.tight_layout()
     fig.savefig(str(overview_path), dpi=160)
@@ -405,15 +506,14 @@ def render_layer_disambiguation(
         if poly.area > 0.45 * max(single_page_area, 1e-6):
             continue
         if poly.intersects(z_box_geom):
-            xs, ys = poly.exterior.xy
-            ax2.fill(xs, ys, facecolor="#FF1E1E", alpha=0.25, zorder=3)
+            _add_shapely_poly_patch(ax2, poly, facecolor="#FF1E1E", edgecolor="none", alpha=0.25, zorder=3)
     if fg_lines:
         ax2.add_collection(LineCollection(fg_lines, colors="#FF1E1E", linewidths=2.2, alpha=0.98, zorder=4))
     if fg_points:
         px = [p[0] for p in fg_points if zoom_bbox[0] <= p[0] <= zoom_bbox[2] and zoom_bbox[1] <= p[1] <= zoom_bbox[3]]
         py = [p[1] for p in fg_points if zoom_bbox[0] <= p[0] <= zoom_bbox[2] and zoom_bbox[1] <= p[1] <= zoom_bbox[3]]
         if px:
-            ax2.scatter(px, py, c="#FF1E1E", s=55, marker="o", zorder=5, label=f"Target ({target_layer})")
+            ax2.scatter(px, py, c="#FF1E1E", s=55, marker="o", zorder=5, label=f"Target ({safe_layer_lbl})")
 
     # Nearby blocks in amber
     if other_brefs_in_zoom:
@@ -438,12 +538,18 @@ def render_layer_disambiguation(
             fontweight="bold",
             bbox={"boxstyle": "round,pad=0.15", "fc": "#EFF6FF", "ec": "#93C5FD", "alpha": 0.88},
             zorder=6,
+            parse_math=False,
         )
 
     ax2.set_xlim(zoom_bbox[0], zoom_bbox[2])
     ax2.set_ylim(zoom_bbox[1], zoom_bbox[3])
     ax2.set_aspect("equal", adjustable="box")
-    ax2.set_title(f"Zoomed Proximity Context: '{target_layer}' (Red=Target, Blue=Text, Amber=Blocks)", fontsize=10, fontweight="bold")
+    ax2.set_title(
+        f"Zoomed Proximity Context: '{safe_layer_lbl}' (Red=Target, Blue=Text, Amber=Blocks)",
+        fontsize=10,
+        fontweight="bold",
+        parse_math=False,
+    )
     ax2.grid(True, linestyle=":", alpha=0.3)
     fig2.tight_layout()
     fig2.savefig(str(zoom_path), dpi=200)
@@ -463,7 +569,7 @@ def render_layer_disambiguation(
 def _collect_foreground_geom(
     geom: Any,
     fg_lines: list[list[tuple[float, float]]],
-    fg_polys: list[list[tuple[float, float]]],
+    fg_polys: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]],
     fg_pts: list[tuple[float, float]],
     unit_scale_to_m: float,
 ) -> None:
@@ -471,7 +577,9 @@ def _collect_foreground_geom(
         return
     gtype = geom.geom_type
     if gtype == "Point":
-        fg_pts.append((float(geom.x) * unit_scale_to_m, float(geom.y) * unit_scale_to_m))
+        px, py = float(geom.x) * unit_scale_to_m, float(geom.y) * unit_scale_to_m
+        if math.isfinite(px) and math.isfinite(py):
+            fg_pts.append((px, py))
         return
     seqs = [
         [(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in seq]
@@ -479,10 +587,20 @@ def _collect_foreground_geom(
     ]
     fg_lines.extend(seqs)
     if gtype == "Polygon":
-        fg_polys.append([(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in geom.exterior.coords])
+        ext = [(float(x) * unit_scale_to_m, float(y) * unit_scale_to_m) for x, y in geom.exterior.coords]
+        holes = [
+            [(float(x) * unit_scale_to_m, float(y) * unit_scale_to_m) for x, y in interior.coords]
+            for interior in geom.interiors
+        ]
+        fg_polys.append((ext, holes))
     elif gtype == "MultiPolygon":
         for poly in geom.geoms:
-            fg_polys.append([(x * unit_scale_to_m, y * unit_scale_to_m) for x, y in poly.exterior.coords])
+            ext = [(float(x) * unit_scale_to_m, float(y) * unit_scale_to_m) for x, y in poly.exterior.coords]
+            holes = [
+                [(float(x) * unit_scale_to_m, float(y) * unit_scale_to_m) for x, y in interior.coords]
+                for interior in poly.interiors
+            ]
+            fg_polys.append((ext, holes))
     elif gtype == "GeometryCollection":
         for sub in geom.geoms:
             if sub.geom_type in ("Polygon", "MultiPolygon", "Point"):
@@ -514,6 +632,9 @@ def _place_non_overlapping_annotation(
     Solves narrow-portrait aspect squeeze and dense mounting-bracket pile-ups by measuring true rendered text
     dimensions in display pixels rather than data-fraction guesses.
     """
+    text_s = _sanitize_mpl_text(text_s)
+    if not text_s or not (math.isfinite(ax_x) and math.isfinite(ax_y)):
+        return
     xlim_lo, xlim_hi = xlim
     ylim_lo, ylim_hi = ylim
     span_x = max(1e-3, xlim_hi - xlim_lo)
@@ -620,6 +741,7 @@ def _place_non_overlapping_annotation(
             bbox={"boxstyle": "round,pad=0.15", "fc": fc_color, "ec": ec_color, "alpha": alpha},
             arrowprops={"arrowstyle": "-", "color": ec_color, "lw": 0.75, "alpha": 0.80} if moved_px else None,
             zorder=7,
+            parse_math=False,
         )
         return
 
@@ -683,6 +805,7 @@ def _place_non_overlapping_annotation(
         bbox={"boxstyle": "round,pad=0.15", "fc": fc_color, "ec": ec_color, "alpha": alpha},
         arrowprops={"arrowstyle": "-", "color": ec_color, "lw": 0.7, "alpha": 0.75} if moved else None,
         zorder=7,
+        parse_math=False,
     )
 
 
@@ -726,7 +849,9 @@ def render_dxf_quantity_proofs(
         ]
         bg_lines_m.extend(seqs)
         b = it.geom.bounds
-        all_bounds_m.append((b[0] * unit_scale_to_m, b[1] * unit_scale_to_m, b[2] * unit_scale_to_m, b[3] * unit_scale_to_m))
+        b_m = (b[0] * unit_scale_to_m, b[1] * unit_scale_to_m, b[2] * unit_scale_to_m, b[3] * unit_scale_to_m)
+        if _is_finite_bbox(b_m):
+            all_bounds_m.append(b_m)
 
     if not all_bounds_m:
         return
@@ -748,7 +873,7 @@ def render_dxf_quantity_proofs(
             continue
 
         fg_lines: list[list[tuple[float, float]]] = []
-        fg_polys: list[list[tuple[float, float]]] = []
+        fg_polys: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
         fg_pts: list[tuple[float, float]] = []
         callouts: list[tuple[float, float, str]] = []
         g_bounds: list[list[float]] = []
@@ -763,11 +888,33 @@ def render_dxf_quantity_proofs(
                 _collect_foreground_geom(mg, fg_lines, fg_polys, fg_pts, unit_scale_to_m)
 
         seen_fallback_ids: set[int] = set()
-        for r in g_rows:
-            if len(r.bbox_m) == 4:
-                g_bounds.append(r.bbox_m)
-                cx = (r.bbox_m[0] + r.bbox_m[2]) * 0.5
-                cy = (r.bbox_m[1] + r.bbox_m[3]) * 0.5
+        for r_idx, r in enumerate(g_rows):
+            if _is_finite_bbox(r.bbox_m):
+                rb = [float(v) for v in r.bbox_m]
+                g_bounds.append(rb)
+                cx = (rb[0] + rb[2]) * 0.5
+                cy = (rb[1] + rb[3]) * 0.5
+                # For polygons with interior holes (roundabouts, courtyards, voided slabs), anchor the callout
+                # at representative_point() on the solid surface instead of floating inside the empty hole!
+                rep_src: Any = None
+                if explicit_geoms and r_idx < len(explicit_geoms):
+                    cand_g = explicit_geoms[r_idx]
+                    if cand_g is not None and not cand_g.is_empty and getattr(cand_g, "geom_type", "") in ("Polygon", "MultiPolygon"):
+                        has_holes = (
+                            bool(getattr(cand_g, "interiors", None))
+                            if cand_g.geom_type == "Polygon"
+                            else any(bool(getattr(p, "interiors", None)) for p in getattr(cand_g, "geoms", ()))
+                        )
+                        if has_holes:
+                            rep_src = cand_g
+                if rep_src is not None:
+                    try:
+                        rp = rep_src.representative_point()
+                        if math.isfinite(float(rp.x)) and math.isfinite(float(rp.y)):
+                            cx = float(rp.x) * unit_scale_to_m
+                            cy = float(rp.y) * unit_scale_to_m
+                    except Exception:
+                        pass
                 if r.measurement_mode in ("paired_centerline_length", "vertical_wall_area") or "," in r.entity_handle_or_id:
                     lbl_txt = (
                         f"{r.layer_or_class}: L={r.length_m:.2f} m, Net={r.net_qty:.2f} {r.unit}"
@@ -777,7 +924,7 @@ def render_dxf_quantity_proofs(
                 else:
                     h_clean = r.entity_handle_or_id.lstrip("#")
                     lbl_txt = f"#{h_clean} ({r.net_qty:.2f} {r.unit})"
-                callouts.append((cx, cy, lbl_txt))
+                callouts.append((cx, cy, _sanitize_mpl_text(lbl_txt)))
 
             if explicit_geoms:
                 continue
@@ -815,7 +962,25 @@ def render_dxf_quantity_proofs(
         safe_g = _safe_filename(grp.group_key)
         proof_file = out_dir / f"proof_{safe_g}.png"
 
-        fig, ax = plt.subplots(figsize=(9.5, 6.8), dpi=180)
+        # Adapt canvas aspect ratio for extreme-aspect civil corridors (e.g. 1500m highway strip)
+        # so elongated geometry is framed cleanly instead of squashed into a 3% hairline.
+        raw_aspect = 1.0
+        if g_bounds:
+            _gx0 = min(b[0] for b in g_bounds)
+            _gy0 = min(b[1] for b in g_bounds)
+            _gx1 = max(b[2] for b in g_bounds)
+            _gy1 = max(b[3] for b in g_bounds)
+            raw_aspect = max(1.0, _gx1 - _gx0) / max(1.0, _gy1 - _gy0)
+        is_wide_corridor = raw_aspect > 4.0
+        is_tall_corridor = raw_aspect < 0.25
+        if is_wide_corridor:
+            fig_size = (14.0, 4.4)
+        elif is_tall_corridor:
+            fig_size = (7.2, 10.2)
+        else:
+            fig_size = (9.5, 6.8)
+
+        fig, ax = plt.subplots(figsize=fig_size, dpi=180)
         fig.patch.set_facecolor("#FFFFFF")
         ax.set_facecolor("#FFFFFF")
 
@@ -831,10 +996,8 @@ def render_dxf_quantity_proofs(
                 )
         if bg_lines_m:
             ax.add_collection(LineCollection(bg_lines_m, colors="#64748B", linewidths=0.45, alpha=0.16, zorder=2))
-        for p_ring in fg_polys[:400]:
-            xs = [p[0] for p in p_ring]
-            ys = [p[1] for p in p_ring]
-            ax.fill(xs, ys, facecolor="#059669", alpha=0.22, zorder=3)
+        for ext_ring, hole_rings in fg_polys[:400]:
+            _add_polygon_patch(ax, ext_ring, hole_rings, facecolor="#059669", edgecolor="none", alpha=0.22, zorder=3)
         if fg_lines:
             ax.add_collection(LineCollection(fg_lines, colors="#DC2626", linewidths=2.0, alpha=0.95, zorder=4))
         if fg_pts:
@@ -855,18 +1018,21 @@ def render_dxf_quantity_proofs(
             for dg in deducted_geoms_by_group[grp.group_key]:
                 if dg is None or dg.is_empty:
                     continue
-                if dg.geom_type == "Polygon":
-                    xs_d = [c[0] * unit_scale_to_m for c in dg.exterior.coords]
-                    ys_d = [c[1] * unit_scale_to_m for c in dg.exterior.coords]
-                    ax.fill(xs_d, ys_d, facecolor="#F97316", edgecolor="#EA580C", alpha=0.45, linewidth=1.1, zorder=5)
-                elif dg.geom_type == "MultiPolygon":
-                    for sub_dg in dg.geoms:
-                        xs_d = [c[0] * unit_scale_to_m for c in sub_dg.exterior.coords]
-                        ys_d = [c[1] * unit_scale_to_m for c in sub_dg.exterior.coords]
-                        ax.fill(xs_d, ys_d, facecolor="#F97316", edgecolor="#EA580C", alpha=0.45, linewidth=1.1, zorder=5)
+                if dg.geom_type in ("Polygon", "MultiPolygon"):
+                    _add_shapely_poly_patch(
+                        ax,
+                        dg,
+                        scale=unit_scale_to_m,
+                        facecolor="#F97316",
+                        edgecolor="#EA580C",
+                        alpha=0.45,
+                        linewidth=1.1,
+                        zorder=5,
+                    )
                 else:
                     c = dg.centroid
-                    ded_pts.append((c.x * unit_scale_to_m, c.y * unit_scale_to_m))
+                    if math.isfinite(c.x) and math.isfinite(c.y):
+                        ded_pts.append((c.x * unit_scale_to_m, c.y * unit_scale_to_m))
             if ded_pts:
                 ax.scatter([p[0] for p in ded_pts], [p[1] for p in ded_pts], c="#EA580C", s=55, marker="x", linewidths=1.8, zorder=6)
 
@@ -922,22 +1088,32 @@ def render_dxf_quantity_proofs(
             gy1 = max(b[3] for b in g_bounds)
             gw = max(1.0, gx1 - gx0)
             gh = max(1.0, gy1 - gy0)
-            xlim_lo, xlim_hi = gx0 - gw * 0.22, gx1 + gw * 0.24
-            ylim_lo, ylim_hi = gy0 - gh * 0.22, gy1 + gh * 0.22
-            # Aspect-safe viewport expansion (prevents narrow portrait crops from squeezing CAL REF labels!)
+            pad_x_frac = 0.06 if is_wide_corridor else 0.22
+            pad_y_frac = 0.45 if is_wide_corridor else 0.22
+            xlim_lo, xlim_hi = gx0 - gw * pad_x_frac, gx1 + gw * (pad_x_frac + 0.02)
+            ylim_lo, ylim_hi = gy0 - gh * pad_y_frac, gy1 + gh * pad_y_frac
+            # Aspect-safe viewport expansion (relaxed for panoramic highway/pipeline corridors)
             s_x = xlim_hi - xlim_lo
             s_y = ylim_hi - ylim_lo
-            if s_x / max(s_y, 1e-3) < 0.65:
-                target_sx = 0.65 * s_y
+            min_aspect = 0.38 if is_tall_corridor else 0.65
+            max_aspect = min(8.0, max(3.2, raw_aspect * 0.5)) if is_wide_corridor else 2.2
+            if s_x / max(s_y, 1e-3) < min_aspect:
+                target_sx = min_aspect * s_y
                 mid_x = 0.5 * (xlim_lo + xlim_hi)
                 xlim_lo, xlim_hi = mid_x - target_sx * 0.5, mid_x + target_sx * 0.5
-            elif s_x / max(s_y, 1e-3) > 2.2:
-                target_sy = s_x / 2.2
+            elif s_x / max(s_y, 1e-3) > max_aspect:
+                target_sy = s_x / max_aspect
                 mid_y = 0.5 * (ylim_lo + ylim_hi)
                 ylim_lo, ylim_hi = mid_y - target_sy * 0.5, mid_y + target_sy * 0.5
         else:
             xlim_lo, xlim_hi = c_bbox[0], c_bbox[2]
             ylim_lo, ylim_hi = c_bbox[1], c_bbox[3]
+        if xlim_hi - xlim_lo < 1e-3:
+            mid_x = 0.5 * (xlim_lo + xlim_hi)
+            xlim_lo, xlim_hi = mid_x - 0.5, mid_x + 0.5
+        if ylim_hi - ylim_lo < 1e-3:
+            mid_y = 0.5 * (ylim_lo + ylim_hi)
+            ylim_lo, ylim_hi = mid_y - 0.5, mid_y + 0.5
         ax.set_xlim(xlim_lo, xlim_hi)
         ax.set_ylim(ylim_lo, ylim_hi)
         ax.set_aspect("equal", adjustable="box")
@@ -995,7 +1171,7 @@ def render_dxf_quantity_proofs(
             ax.text(
                 0.015,
                 0.982,
-                f"Sheet Scale Ref: {offscreen_cal_badges[0]}",
+                _sanitize_mpl_text(f"Sheet Scale Ref: {offscreen_cal_badges[0]}"),
                 transform=ax.transAxes,
                 ha="left",
                 va="top",
@@ -1004,6 +1180,7 @@ def render_dxf_quantity_proofs(
                 fontweight="bold",
                 bbox={"boxstyle": "round,pad=0.2", "fc": "#F0FDFA", "ec": "#0F766E", "alpha": 0.90},
                 zorder=8,
+                parse_math=False,
             )
 
         # Priority 2: Place up to 12 spatially separated entity callouts via farthest-point sampling in pixel space!
@@ -1062,12 +1239,14 @@ def render_dxf_quantity_proofs(
         ax.set_aspect("equal", adjustable="box")
         ax.set_xlabel("X (m)", fontsize=8)
         ax.set_ylabel("Y (m)", fontsize=8)
-        clean_title = grp.title.replace("\u2014", "-").replace("|", "-")
+        clean_title = _sanitize_mpl_text(grp.title.replace("\u2014", "-").replace("|", "-"))
+        clean_unit = _sanitize_mpl_text(grp.unit)
         item_word = "item" if grp.item_count == 1 else "items"
         ax.set_title(
-            f"{clean_title} - Net: {grp.net_total:,.2f} {grp.unit} ({grp.item_count} {item_word})",
+            f"{clean_title} - Net: {grp.net_total:,.2f} {clean_unit} ({grp.item_count} {item_word})",
             fontsize=9.5,
             fontweight="bold",
+            parse_math=False,
         )
         ax.grid(True, linestyle=":", alpha=0.28)
         png_meta = _apply_proof_attribution(fig, active_license, group_key=grp.group_key)
@@ -1086,26 +1265,27 @@ def render_dxf_quantity_proofs(
                 by_grid.setdefault(r.grid_ref or r.room_ref or "Main", []).append(r)
             if len(by_grid) > 1:
                 for z_idx, (z_name, z_rows) in enumerate(list(by_grid.items())[:6], start=1):
-                    zb = [r.bbox_m for r in z_rows if len(r.bbox_m) == 4]
+                    zb = [[float(v) for v in r.bbox_m] for r in z_rows if _is_finite_bbox(r.bbox_m)]
                     if not zb:
                         continue
                     z_file = out_dir / f"proof_{safe_g}_zone_{z_idx}.png"
                     figz, axz = plt.subplots(figsize=(7.5, 5.5), dpi=180)
                     if bg_lines_m:
                         axz.add_collection(LineCollection(bg_lines_m, colors="#64748B", linewidths=0.5, alpha=0.18))
-                    for p_ring in fg_polys[:400]:
-                        axz.fill([p[0] for p in p_ring], [p[1] for p in p_ring], facecolor="#059669", alpha=0.22, zorder=3)
+                    for ext_ring, hole_rings in fg_polys[:400]:
+                        _add_polygon_patch(axz, ext_ring, hole_rings, facecolor="#059669", edgecolor="none", alpha=0.22, zorder=3)
                     if fg_lines:
                         axz.add_collection(LineCollection(fg_lines, colors="#DC2626", linewidths=2.2, alpha=0.98, zorder=4))
                     if fg_pts:
                         axz.scatter([p[0] for p in fg_pts], [p[1] for p in fg_pts], c="#DC2626", s=42, marker="o", zorder=5)
                     for r in z_rows[:12]:
-                        if len(r.bbox_m) == 4:
+                        if _is_finite_bbox(r.bbox_m):
                             axz.annotate(
-                                f"#{r.entity_handle_or_id.lstrip('#')}: {r.net_qty:.2f} {r.unit}",
-                                ((r.bbox_m[0] + r.bbox_m[2]) * 0.5, (r.bbox_m[1] + r.bbox_m[3]) * 0.5),
+                                _sanitize_mpl_text(f"#{r.entity_handle_or_id.lstrip('#')}: {r.net_qty:.2f} {r.unit}"),
+                                ((float(r.bbox_m[0]) + float(r.bbox_m[2])) * 0.5, (float(r.bbox_m[1]) + float(r.bbox_m[3])) * 0.5),
                                 fontsize=7,
                                 bbox={"boxstyle": "round,pad=0.15", "fc": "#FEF9C3", "ec": "#CA8A04", "alpha": 0.9},
+                                parse_math=False,
                             )
                     zx0, zy0 = min(b[0] for b in zb), min(b[1] for b in zb)
                     zx1, zy1 = max(b[2] for b in zb), max(b[3] for b in zb)
@@ -1113,7 +1293,12 @@ def render_dxf_quantity_proofs(
                     axz.set_xlim(zx0 - zw * 0.25, zx1 + zw * 0.25)
                     axz.set_ylim(zy0 - zh * 0.25, zy1 + zh * 0.25)
                     axz.set_aspect("equal", adjustable="datalim")
-                    axz.set_title(f"{clean_title} - Zone: {z_name}", fontsize=9, fontweight="bold")
+                    axz.set_title(
+                        f"{clean_title} - Zone: {_sanitize_mpl_text(z_name)}",
+                        fontsize=9,
+                        fontweight="bold",
+                        parse_math=False,
+                    )
                     z_meta = _apply_proof_attribution(figz, active_license, group_key=f"{grp.group_key}:{z_name}")
                     figz.savefig(str(z_file), dpi=180, metadata=z_meta)
                     plt.close(figz)
@@ -1181,7 +1366,7 @@ def render_ifc_quantity_proofs(
                 bbox={"boxstyle": "round,pad=0.12", "fc": "#FEF9C3", "ec": "#CA8A04", "alpha": 0.88},
             )
         ax1.set_aspect("equal", adjustable="datalim")
-        ax1.set_title(f"2D Plan Projection ({grp.location_storey})", fontsize=9, fontweight="bold")
+        ax1.set_title(f"2D Plan Projection ({_sanitize_mpl_text(grp.location_storey)})", fontsize=9, fontweight="bold", parse_math=False)
         ax1.set_xlabel("X (m)", fontsize=8)
         ax1.set_ylabel("Y (m)", fontsize=8)
         ax1.grid(True, linestyle=":", alpha=0.25)
@@ -1214,11 +1399,13 @@ def render_ifc_quantity_proofs(
         ax2.set_title("3D Spatial BIM Locator", fontsize=9, fontweight="bold")
         ax2.tick_params(labelsize=6.5)
 
-        clean_title = grp.title.replace("\u2014", "-").replace("|", "-")
+        clean_title = _sanitize_mpl_text(grp.title.replace("\u2014", "-").replace("|", "-"))
+        clean_unit = _sanitize_mpl_text(grp.unit)
         fig.suptitle(
-            f"{clean_title} - Net: {grp.net_total:,.2f} {grp.unit} ({grp.item_count} elements)",
+            f"{clean_title} - Net: {grp.net_total:,.2f} {clean_unit} ({grp.item_count} elements)",
             fontsize=10,
             fontweight="bold",
+            parse_math=False,
         )
         png_meta = _apply_proof_attribution(fig, active_license, group_key=grp.group_key)
         fig.savefig(str(proof_file), dpi=170, metadata=png_meta)
@@ -1373,16 +1560,18 @@ def render_electrical_qa_proofs(
             geoms = flag_geoms_by_id.get(fid) or []
 
             fl_lines: list[list[tuple[float, float]]] = []
-            fl_polys: list[list[tuple[float, float]]] = []
+            fl_polys: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
             fl_pts: list[tuple[float, float]] = []
             for g in geoms:
                 _collect_foreground_geom(g, fl_lines, fl_polys, fl_pts, unit_scale_to_m)
                 if g is not None and not g.is_empty:
                     gb = g.bounds
-                    f_bounds_m.append([gb[0] * unit_scale_to_m, gb[1] * unit_scale_to_m, gb[2] * unit_scale_to_m, gb[3] * unit_scale_to_m])
+                    gb_m = [gb[0] * unit_scale_to_m, gb[1] * unit_scale_to_m, gb[2] * unit_scale_to_m, gb[3] * unit_scale_to_m]
+                    if _is_finite_bbox(gb_m):
+                        f_bounds_m.append(gb_m)
 
-            for ring in fl_polys[:200]:
-                ax.fill([p[0] for p in ring], [p[1] for p in ring], facecolor=col, edgecolor=col, alpha=0.35, linewidth=1.6, zorder=4)
+            for ext_ring, hole_rings in fl_polys[:200]:
+                _add_polygon_patch(ax, ext_ring, hole_rings, facecolor=col, edgecolor=col, alpha=0.35, linewidth=1.6, zorder=4)
             if fl_lines:
                 lstyle = "--" if sub_code == "BROKEN_DRAWN_ROUTE" else "-"
                 ax.add_collection(LineCollection(fl_lines, colors=col, linewidths=2.4, linestyles=lstyle, alpha=0.95, zorder=5))
@@ -1499,7 +1688,12 @@ def render_electrical_qa_proofs(
         )
         ax.set_xlabel("X (m)", fontsize=8)
         ax.set_ylabel("Y (m)", fontsize=8)
-        ax.set_title(_sanitize_mpl_text(title_txt.replace("\u2014", "-").replace("|", "-")), fontsize=9.5, fontweight="bold")
+        ax.set_title(
+            _sanitize_mpl_text(title_txt.replace("\u2014", "-").replace("|", "-")),
+            fontsize=9.5,
+            fontweight="bold",
+            parse_math=False,
+        )
         ax.grid(True, linestyle=":", alpha=0.28)
         png_meta = _apply_proof_attribution(fig, active_license, group_key=f"qa:{out_png.stem}")
         fig.savefig(str(out_png), dpi=180, metadata=png_meta)
@@ -1642,7 +1836,7 @@ def render_flattened_electrical_proofs(
 
                     bg_s: list[list[tuple[float, float]]] = []
                     fg_s: list[list[tuple[float, float]]] = []
-                    fg_p: list[list[tuple[float, float]]] = []
+                    fg_p: list[Any] = []
                     seen_ids: set[int] = set()
                     for gx in range(int(wx0 // g_cell), int(wx1 // g_cell) + 1):
                         for gy in range(int(wy0 // g_cell), int(wy1 // g_cell) + 1):
@@ -1654,24 +1848,24 @@ def render_flattened_electrical_proofs(
                                 if b[2] < wx0 or b[0] > wx1 or b[3] < wy0 or b[1] > wy1:
                                     continue
                                 if it.handle in sym_hset:
-                                    if it.geom.geom_type == "Polygon":
-                                        fg_p.append(list(it.geom.exterior.coords))
+                                    if it.geom.geom_type in ("Polygon", "MultiPolygon"):
+                                        fg_p.append(it.geom)
                                     else:
                                         fg_s.extend(_iter_xy_lines(it.geom))
                                 else:
                                     bg_s.extend(_iter_xy_lines(it.geom))
                     if bg_s:
                         ax.add_collection(LineCollection(bg_s, colors="#94A3B8", linewidths=0.5, alpha=0.35, zorder=1))
-                    for ring in fg_p:
-                        ax.fill([p[0] for p in ring], [p[1] for p in ring], fc="#DC2626", ec="#991B1B", alpha=0.65, lw=1.2, zorder=3)
+                    for poly_sym in fg_p:
+                        _add_shapely_poly_patch(ax, poly_sym, facecolor="#DC2626", edgecolor="#991B1B", alpha=0.65, linewidth=1.2, zorder=3)
                     if fg_s:
                         ax.add_collection(LineCollection(fg_s, colors="#DC2626", linewidths=1.8, alpha=0.95, zorder=4))
                     ax.set_xlim(wx0, wx1)
                     ax.set_ylim(wy0, wy1)
                     ax.set_aspect("equal", adjustable="box")
-                title_c = f"#{cl.cluster_no} {cl.type_code or cl.cluster_id} ({cl.count} nos)"
+                title_c = _sanitize_mpl_text(f"#{cl.cluster_no} {cl.type_code or cl.cluster_id} ({cl.count} nos)")
                 sub_lbl = _sanitize_mpl_text(cl.label.replace("\u2014", "-").replace("|", "-"))[:34]
-                ax.set_title(f"{title_c}\n{sub_lbl}", fontsize=7.6, fontweight="bold", color="#0F172A", pad=4)
+                ax.set_title(f"{title_c}\n{sub_lbl}", fontsize=7.6, fontweight="bold", color="#0F172A", pad=4, parse_math=False)
 
             for idx in range(n_c, len(ax_list)):
                 ax_list[idx].axis("off")
@@ -1812,6 +2006,7 @@ def render_flattened_electrical_proofs(
                 ha="center",
                 bbox={"facecolor": "#F5F3FF", "edgecolor": "#7C3AED", "alpha": 0.90, "pad": 2.0},
                 zorder=9,
+                parse_math=False,
             )
 
         ax.set_aspect("equal", adjustable="box")

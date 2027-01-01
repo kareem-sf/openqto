@@ -71,18 +71,24 @@ def package_qto_deliverable_zip(
             html_abs = html_path.resolve()
             if html_abs.is_file():
                 zf.write(str(html_abs), arcname=html_abs.name)
-        if proofs_dir is not None and proofs_dir.exists():
+        if proofs_dir is not None and proofs_dir.exists() and not proofs_dir.is_symlink():
             proofs_abs = proofs_dir.resolve()
             for img in sorted(proofs_abs.rglob("*")):
-                if not img.is_file():
-                    continue
-                if active_set is not None and img.resolve() not in active_set:
+                if img.is_symlink():
                     continue
                 try:
-                    arc = img.relative_to(base_dir).as_posix()
+                    resolved_img = img.resolve()
+                except OSError:
+                    continue
+                if not resolved_img.is_file() or not resolved_img.is_relative_to(proofs_abs):
+                    continue
+                if active_set is not None and resolved_img not in active_set:
+                    continue
+                try:
+                    arc = resolved_img.relative_to(base_dir).as_posix()
                 except ValueError:
-                    arc = f"proofs/{img.relative_to(proofs_abs).as_posix()}"
-                zf.write(str(img), arcname=arc)
+                    arc = f"proofs/{resolved_img.relative_to(proofs_abs).as_posix()}"
+                zf.write(str(resolved_img), arcname=arc)
     return zip_abs
 
 
@@ -264,6 +270,10 @@ def _localize_qa_flag_detail(fl: dict[str, Any], *, is_rtl: bool) -> str:
 MAX_DETAIL_ROWS_PER_GROUP = 120
 
 
+_BIDI_OVERRIDE_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
 def _set_safe_excel_text(cell: Any, text: str, *, is_rtl: bool = False) -> str:
     """Writes sanitized non-formula text into an openpyxl cell, neutralizing leading formula triggers."""
     cleaned = _clean_display_text(text, is_rtl=is_rtl)
@@ -275,15 +285,27 @@ def _set_safe_excel_text(cell: Any, text: str, *, is_rtl: bool = False) -> str:
 
 
 def _clean_display_text(text: str, *, is_rtl: bool = False) -> str:
-    """Strips em-dashes, pipe separators, control whitespace, and robotic AI-fluff qualifiers from any user-facing cell text."""
+    """Strips em-dashes, pipe separators, illegal XML control chars, bidi overrides, and AI-fluff qualifiers."""
     s = str(text or "")
-    s = re.sub(r"[\r\n\t]+", " ", s)
+    s = _BIDI_OVERRIDE_RE.sub("", s)
+    s = _CTRL_CHARS_RE.sub(" ", s)
     s = s.replace("\u2014", " - ")
     sep = "، " if is_rtl else ", "
     s = re.sub(r"\s*\|\s*", sep, s)
     s = re.sub(r"\s*\((?:معادلات حية|Live Formulas)\)\s*", " ", s, flags=re.IGNORECASE)
     s = re.sub(r" {2,}", " ", s)
     return s.strip()
+
+
+def _excel_exact_criteria(cell_ref: str) -> str:
+    """Wraps a cell reference for COUNTIFS/SUMIFS exact string matching, neutralizing <, >, =, *, ?, ~."""
+    return f'"="&SUBSTITUTE(SUBSTITUTE(SUBSTITUTE({cell_ref},"~","~~"),"*","~*"),"?","~?")'
+
+
+def _excel_exact_literal_criteria(text: str) -> str:
+    """Escapes a literal string for COUNTIFS/SUMIFS exact matching, neutralizing operators and wildcards."""
+    esc = text.replace("~", "~~").replace("*", "~*").replace("?", "~?").replace('"', '""')
+    return f'"={esc}"'
 
 
 def _write_safe_or_blank(cell: Any, text: Any, *, is_rtl: bool = False) -> str:
@@ -742,7 +764,13 @@ def _finalize_ooxml_package(
                     xml_txt = re.sub(r"<Company>.*?</Company>", "", xml_txt, flags=re.DOTALL)
                     app_block = f"<Company>{xml_escape(company_str)}</Company><Application>OpenQTO</Application>"
                     if "<Application>" in xml_txt:
-                        xml_txt = re.sub(r"<Application>.*?</Application>", app_block, xml_txt, count=1, flags=re.DOTALL)
+                        xml_txt = re.sub(
+                            r"<Application>.*?</Application>",
+                            lambda _m, _ab=app_block: _ab,
+                            xml_txt,
+                            count=1,
+                            flags=re.DOTALL,
+                        )
                     else:
                         xml_txt = xml_txt.replace("</Properties>", f"{app_block}</Properties>", 1)
                     xml_txt = re.sub(r"<AppVersion>.*?</AppVersion>", "<AppVersion>16.0300</AppVersion>", xml_txt, count=1)
@@ -880,8 +908,8 @@ def _populate_audit_provenance_worksheet(
     ws_audit["A1"] = "Property"
     ws_audit["B1"] = "Value"
     for idx, (k, v) in enumerate(provenance_props.items(), start=2):
-        ws_audit.cell(row=idx, column=1, value=str(k))
-        ws_audit.cell(row=idx, column=2, value=str(v))
+        _set_safe_excel_text(ws_audit.cell(row=idx, column=1), str(k), is_rtl=False)
+        _set_safe_excel_text(ws_audit.cell(row=idx, column=2), str(v), is_rtl=False)
     ws_audit.column_dimensions["A"].width = 28
     ws_audit.column_dimensions["B"].width = 72
 
@@ -1043,16 +1071,31 @@ def _estimate_wrapped_lines(text: str, col_width: float) -> int:
 
 
 def _sanitize_sheet_title(raw_title: str, used_titles: set[str]) -> str:
-    """Produces a valid, unique Excel worksheet name (<=31 chars, no illegal Excel characters)."""
-    cleaned = re.sub(r"[\\/*?:\[\]|\u2014]+", "_", (raw_title or "").strip()).strip("' ")
+    """Produces a valid, unique Excel worksheet name (<=31 chars, no illegal chars, control chars, quotes, or reserved names)."""
+    cleaned = _BIDI_OVERRIDE_RE.sub("", str(raw_title or ""))
+    cleaned = _CTRL_CHARS_RE.sub(" ", cleaned)
+    cleaned = re.sub(r'[\\/*?:\[\]|"\u2014]+', "_", cleaned.strip()).strip("' ")
     if not cleaned:
         cleaned = "QTO_Sheet"
-    base = cleaned[:31]
+    if cleaned.lower() == "history":
+        cleaned = "History_Sheet"
+    elif cleaned.lower() == AUDIT_SHEET_NAME.lower():
+        cleaned = "QTO_Sheet"
+
+    base = cleaned[:31].strip("' ")
+    if not base:
+        base = "QTO_Sheet"
+    elif base.lower() == "history":
+        base = "History_Sheet"
+    elif base.lower() == AUDIT_SHEET_NAME.lower():
+        base = "QTO_Sheet"
+
     candidate = base
     suffix = 2
-    while candidate.lower() in used_titles:
+    while candidate.lower() in used_titles or candidate.lower() in ("history", AUDIT_SHEET_NAME.lower()):
         tag = f"_{suffix}"
-        candidate = f"{base[: 31 - len(tag)]}{tag}"
+        stem = base[: 31 - len(tag)].rstrip("' ")
+        candidate = f"{stem or 'Sheet'}{tag}".strip("' ")
         suffix += 1
     used_titles.add(candidate.lower())
     return candidate
@@ -1211,6 +1254,7 @@ def _populate_qto_detail_worksheet(
     electrical_qa_audit: dict[str, Any] | None = None,
     fallback_ar_elec_disc: str = "",
     is_primary_single_sheet: bool = False,
+    floor_multiplier: float = 1.0,
 ) -> dict[str, Any]:
     """Populates a clean Approved #02 Executive Boardroom detail QTO worksheet and returns group subtotal cell references."""
     ws.views.sheetView[0].showGridLines = False
@@ -1316,6 +1360,10 @@ def _populate_qto_detail_worksheet(
         param_data_start = param_header_row + 1
         pr = param_data_start
         basis_col_idx = 8 if has_any_elec_tail else 7
+        param_row_by_rid: dict[str, int] = {
+            str(p_it.get("rule_id") or f"R{param_data_start + p_i}"): param_data_start + p_i
+            for p_i, p_it in enumerate(elec_params)
+        }
         for p_item in elec_params:
             p_kind = str(p_item.get("kind") or "")
             rid = str(p_item.get("rule_id") or f"R{pr}")
@@ -1398,8 +1446,8 @@ def _populate_qto_detail_worksheet(
                 c_tail.alignment = pal["align_num"]
                 c_tail.number_format = "#,##0.00"
                 parent_rid = str(p_item.get("tail_parent_rule_id") or "").strip()
-                if parent_rid and parent_rid in param_coords and param_coords[parent_rid].get("tail_cell"):
-                    c_tail.value = f"={param_coords[parent_rid]['tail_cell']}"
+                if parent_rid and parent_rid in param_row_by_rid:
+                    c_tail.value = f"=$G${param_row_by_rid[parent_rid]}"
                     c_tail.font = pal["data_font"]
                 elif bool(p_item.get("include_termination_tail", False)) and float(p_item.get("termination_tail_m", 0.0) or 0.0) > 0:
                     c_tail.value = round(float(p_item.get("termination_tail_m", 0.0)), 4)
@@ -1594,6 +1642,7 @@ def _populate_qto_detail_worksheet(
 
             c_cnt = field_to_col.get("count")
             c_len = field_to_col.get("length_m")
+            c_w = field_to_col.get("width_or_thk_m")
             c_hgt = field_to_col.get("height_m")
             c_grs = field_to_col.get("gross_qty")
             c_ded = field_to_col.get("deduction_qty")
@@ -1651,13 +1700,32 @@ def _populate_qto_detail_worksheet(
                         f"{get_column_letter(c_hgt)}{r_idx},3)"
                     )
                     evaluated_gross = calc_g
+            elif row_obj.measurement_mode == "volume_extruded" and c_w and c_hgt and row_obj.width_or_thk_m > 0 and row_obj.height_m > 0:
+                cnt_prefix = f"{get_column_letter(c_cnt)}{r_idx}*" if c_cnt else ""
+                cnt_ok = bool(c_cnt) or abs(row_obj.count - 1.0) <= 1e-6
+                if cnt_ok and c_len and row_obj.length_m > 0:
+                    calc_lwh = round(row_obj.count * row_obj.length_m * row_obj.width_or_thk_m * row_obj.height_m, 4)
+                    if abs(calc_lwh - row_obj.gross_qty) <= 0.02:
+                        gross_formula = (
+                            f"=ROUND({cnt_prefix}{get_column_letter(c_len)}{r_idx}*"
+                            f"{get_column_letter(c_w)}{r_idx}*{get_column_letter(c_hgt)}{r_idx},4)"
+                        )
+                        evaluated_gross = calc_lwh
+                if not isinstance(gross_formula, str) and cnt_ok:
+                    calc_ah = round(row_obj.count * row_obj.width_or_thk_m * row_obj.height_m, 4)
+                    if abs(calc_ah - row_obj.gross_qty) <= 0.02:
+                        gross_formula = (
+                            f"=ROUND({cnt_prefix}{get_column_letter(c_w)}{r_idx}*"
+                            f"{get_column_letter(c_hgt)}{r_idx},4)"
+                        )
+                        evaluated_gross = calc_ah
             elif row_obj.measurement_mode in ("block_count", "ifc_count") and c_cnt:
                 gross_formula = f"=ROUND({get_column_letter(c_cnt)}{r_idx},3)"
                 evaluated_gross = round(row_obj.count, 3)
 
             if c_grs and c_ded:
-                net_formula: str | float = f"=ROUND({get_column_letter(c_grs)}{r_idx}-{get_column_letter(c_ded)}{r_idx},3)"
-                evaluated_net = round(evaluated_gross - row_obj.deduction_qty, 3)
+                net_formula: str | float = f"=MAX(0,ROUND({get_column_letter(c_grs)}{r_idx}-{get_column_letter(c_ded)}{r_idx},3))"
+                evaluated_net = max(0.0, round(evaluated_gross - row_obj.deduction_qty, 3))
             elif c_grs:
                 net_formula = f"=ROUND({get_column_letter(c_grs)}{r_idx},3)"
                 evaluated_net = round(evaluated_gross, 3)
@@ -1665,13 +1733,13 @@ def _populate_qto_detail_worksheet(
                 net_formula = gross_formula
                 evaluated_net = round(evaluated_gross, 3)
             else:
-                net_formula = f"=ROUND({round(row_obj.gross_qty, 4)}-{round(row_obj.deduction_qty, 4)},3)"
-                evaluated_net = round(row_obj.gross_qty - row_obj.deduction_qty, 3)
+                net_formula = f"=MAX(0,ROUND({round(row_obj.gross_qty, 4)}-{round(row_obj.deduction_qty, 4)},3))"
+                evaluated_net = max(0.0, round(row_obj.gross_qty - row_obj.deduction_qty, 3))
 
             formula_parity_checks += 1
             if abs(evaluated_net - row_obj.net_qty) > 0.02:
                 formula_mismatches += 1
-                net_formula = f"=ROUND({round(row_obj.gross_qty, 4)}-{round(row_obj.deduction_qty, 4)},3)"
+                net_formula = f"=MAX(0,ROUND({round(row_obj.gross_qty, 4)}-{round(row_obj.deduction_qty, 4)},3))"
 
             for c_idx, c_meta in enumerate(active_cols, start=1):
                 fld = c_meta["field"]
@@ -1706,9 +1774,9 @@ def _populate_qto_detail_worksheet(
                     # Keep System & Category strictly on Group Subtotal rows so =SUMIFS over the Net Qty range never double-counts detail rows!
                     cell.value = None
                 elif fld == "quantity_provenance":
-                    # Show provenance on every detail row when Handle column distinguishes Group (blank) vs Detail (non-blank);
-                    # otherwise keep strictly on Group Subtotal rows so live =COUNTIFS / =SUMIFS never double-counts.
-                    if "entity_handle_or_id" in field_to_col:
+                    # Show provenance on detail rows only when Handle distinguishes Group (blank) vs Detail (non-blank);
+                    # omitting provenance on blank-handle detail rows prevents live =COUNTIFS / =SUMIFS double-counting.
+                    if "entity_handle_or_id" in field_to_col and bool(_format_handle_ref(row_obj.entity_handle_or_id)):
                         _write_safe_or_blank(
                             cell,
                             _localize_quantity_provenance(row_obj.quantity_provenance, is_rtl=is_rtl),
@@ -1806,16 +1874,20 @@ def _populate_qto_detail_worksheet(
     c_sys_col = field_to_col.get("electrical_system")
     c_cat_col = field_to_col.get("electrical_category")
     c_unit_col = field_to_col.get("unit")
-    sys_order = ("Normal", "Emergency", "CBS", "Uncategorized")
+    sys_order_canon = ("Normal", "Emergency", "CBS", "Uncategorized")
     sys_cat_units: dict[str, list[tuple[str, str]]] = {}
     for grp in groups:
-        g_sys = str((grp.metadata or {}).get("electrical_system") or "").strip()
-        g_cat = str((grp.metadata or {}).get("electrical_category") or "").strip()
+        g_sys = _clean_display_text(str((grp.metadata or {}).get("electrical_system") or ""), is_rtl=is_rtl)
+        g_cat = _clean_display_text(str((grp.metadata or {}).get("electrical_category") or ""), is_rtl=is_rtl)
+        g_unit = _clean_display_text(str(grp.unit or ""), is_rtl=is_rtl)
         if g_sys and g_cat:
             lst = sys_cat_units.setdefault(g_sys, [])
-            pair = (g_cat, grp.unit)
+            pair = (g_cat, g_unit)
             if pair not in lst:
                 lst.append(pair)
+    sys_order = [s for s in sys_order_canon if s in sys_cat_units] + sorted(
+        s for s in sys_cat_units if s not in sys_order_canon
+    )
 
     if sys_cat_units and c_sys_col and c_cat_col and c_unit_col and last_table_row > table_header_row:
         sys_let = get_column_letter(c_sys_col)
@@ -1858,7 +1930,7 @@ def _populate_qto_detail_worksheet(
             pairs_sorted = sorted(pairs, key=lambda cu: (cat_rank.get(cu[0], 9), cu[0], cu[1]))
             sub_t_rng = f"A{s_row}:{last_col_letter}{s_row}"
             ws.merge_cells(sub_t_rng)
-            ws[f"A{s_row}"].value = sys_block_titles.get(raw_sys, raw_sys)
+            _set_safe_excel_text(ws[f"A{s_row}"], sys_block_titles.get(raw_sys, raw_sys), is_rtl=is_rtl)
             _style_merged_range(
                 ws,
                 sub_t_rng,
@@ -1894,28 +1966,34 @@ def _populate_qto_detail_worksheet(
                 r_border = pal["rollup_last_border"] if p_idx == len(pairs_sorted) - 1 else pal["data_border"]
                 loc_cat = _localize_electrical_category(raw_cat, is_rtl=is_rtl)
 
-                c_s = ws.cell(row=s_row, column=1, value=loc_sys)
+                c_s = ws.cell(row=s_row, column=1)
+                _set_safe_excel_text(c_s, loc_sys, is_rtl=is_rtl)
                 c_s.font = pal["data_font"]
                 c_s.alignment = pal["align_center"]
                 c_s.border = r_border
 
-                c_ct = ws.cell(row=s_row, column=2, value=loc_cat)
+                c_ct = ws.cell(row=s_row, column=2)
+                _set_safe_excel_text(c_ct, loc_cat, is_rtl=is_rtl)
                 c_ct.font = pal["data_font"]
                 c_ct.alignment = reading_align
                 c_ct.border = r_border
 
-                c_u = ws.cell(row=s_row, column=3, value=u_str)
+                c_u = ws.cell(row=s_row, column=3)
+                _set_safe_excel_text(c_u, u_str, is_rtl=is_rtl)
                 c_u.font = pal["data_font"]
                 c_u.alignment = pal["align_center"]
                 c_u.border = r_border
 
+                crit_a = _excel_exact_criteria(f"A{s_row}")
+                crit_b = _excel_exact_criteria(f"B{s_row}")
+                crit_c = _excel_exact_criteria(f"C{s_row}")
                 c_cnt = ws.cell(
                     row=s_row,
                     column=4,
                     value=(
-                        f"=COUNTIFS(${sys_let}${tbl_start}:${sys_let}${tbl_end},A{s_row},"
-                        f"${cat_let}${tbl_start}:${cat_let}${tbl_end},B{s_row},"
-                        f"${unit_let}${tbl_start}:${unit_let}${tbl_end},C{s_row})"
+                        f"=COUNTIFS(${sys_let}${tbl_start}:${sys_let}${tbl_end},{crit_a},"
+                        f"${cat_let}${tbl_start}:${cat_let}${tbl_end},{crit_b},"
+                        f"${unit_let}${tbl_start}:${unit_let}${tbl_end},{crit_c})"
                     ),
                 )
                 c_cnt.font = pal["data_font"]
@@ -1928,9 +2006,9 @@ def _populate_qto_detail_worksheet(
                     column=5,
                     value=(
                         f"=ROUND(SUMIFS(${net_col_letter}${tbl_start}:${net_col_letter}${tbl_end},"
-                        f"${sys_let}${tbl_start}:${sys_let}${tbl_end},A{s_row},"
-                        f"${cat_let}${tbl_start}:${cat_let}${tbl_end},B{s_row},"
-                        f"${unit_let}${tbl_start}:${unit_let}${tbl_end},C{s_row}),3)"
+                        f"${sys_let}${tbl_start}:${sys_let}${tbl_end},{crit_a},"
+                        f"${cat_let}${tbl_start}:${cat_let}${tbl_end},{crit_b},"
+                        f"${unit_let}${tbl_start}:${unit_let}${tbl_end},{crit_c}),3)"
                     ),
                 )
                 c_tot.font = pal["group_font"]
@@ -2113,7 +2191,12 @@ def _populate_qto_detail_worksheet(
                 c_u.alignment = pal["align_center"]
                 c_u.border = r_bdr
 
-                c_v = ws.cell(row=cs_row, column=3, value=f"={s_col_i}{s_row_i}")
+                c_v_expr = (
+                    f"=ROUND({s_col_i}{s_row_i}*{round(float(floor_multiplier), 4):g},3)"
+                    if abs(float(floor_multiplier or 1.0) - 1.0) > 1e-6
+                    else f"={s_col_i}{s_row_i}"
+                )
+                c_v = ws.cell(row=cs_row, column=3, value=c_v_expr)
                 c_v.font = pal["group_font"]
                 c_v.fill = z_fill
                 c_v.alignment = pal["align_num"]
@@ -2146,11 +2229,19 @@ def _populate_qto_detail_worksheet(
         )
     if include_project_meta_notes:
         unit_lbl = _unit_label_from_scale(unit_scale_to_m, is_rtl=is_rtl)
+        clean_mom = _clean_display_text(mom_standard, is_rtl=is_rtl)
         footer_notes.append(
-            f"معيار القياس: {mom_standard}، وحدة القياس: {unit_lbl}."
+            f"معيار القياس: {clean_mom}، وحدة القياس: {unit_lbl}."
             if is_rtl
-            else f"Method of Measurement: {mom_standard}, Drawing Unit: {unit_lbl}."
+            else f"Method of Measurement: {clean_mom}, Drawing Unit: {unit_lbl}."
         )
+        if abs(float(floor_multiplier or 1.0) - 1.0) > 1e-6:
+            mult_disp = f"{round(float(floor_multiplier), 4):g}"
+            footer_notes.append(
+                f"معامل تكرار الأدوار المطبق على إجمالي المبنى: ×{mult_disp}."
+                if is_rtl
+                else f"Typical Floor Multiplier applied to building totals: x{mult_disp}."
+            )
     if quarantined_defects:
         seen_msgs: set[str] = set()
         for qd in quarantined_defects[:10]:
@@ -2184,7 +2275,8 @@ def _populate_qto_detail_worksheet(
             nr = footer_start_row + offset
             nr_rng = f"A{nr}:{last_col_letter}{nr}"
             ws.merge_cells(nr_rng)
-            ws[f"A{nr}"].value = f"\u200f• {note_txt}" if is_rtl else f"- {note_txt}"
+            bullet_prefix = "\u200f• " if is_rtl else "• "
+            _set_safe_excel_text(ws[f"A{nr}"], f"{bullet_prefix}{note_txt}", is_rtl=is_rtl)
             _style_merged_range(
                 ws,
                 nr_rng,
@@ -2338,6 +2430,7 @@ def _populate_qto_detail_worksheet(
             "net_col": net_col_letter,
             "qa_start": qa_data_start_row,
             "qa_end": qa_data_end_row,
+            "floor_multiplier": float(floor_multiplier or 1.0),
         },
     }
 
@@ -2454,7 +2547,8 @@ def _populate_summary_worksheet(
                 fallback_ar_elec_disc=ar_elec_disc,
                 fallback_ar_loc=p_sec.title,
             )
-            rk = (clean_disc, grp.unit)
+            clean_unit = _clean_display_text(grp.unit, is_rtl=is_rtl)
+            rk = (clean_disc, clean_unit)
             if rk not in seen_rollup:
                 seen_rollup.add(rk)
                 rollup_keys.append(rk)
@@ -2469,7 +2563,9 @@ def _populate_summary_worksheet(
                 p_lbl = "عرض الإثبات" if is_rtl else "View Proof"
                 action_link = f'=HYPERLINK("{p_href}","{p_lbl}")'
             else:
-                action_link = f'=HYPERLINK("#{q_sheet}!A{srow}","{stitle.replace(chr(34), chr(34) * 2)}")'
+                safe_q_sheet = q_sheet.replace('"', '""')
+                safe_stitle = stitle.replace('"', '""')
+                action_link = f'=HYPERLINK("#{safe_q_sheet}!A{srow}","{safe_stitle}")'
 
             row_vals: list[Any] = [
                 _clean_display_text(grp.code, is_rtl=is_rtl) or None,
@@ -2632,10 +2728,12 @@ def _populate_summary_worksheet(
             _style_merged_range(ws, f"D{r_cur}:E{r_cur}", font=pal["data_font"], fill=z_fill, alignment=pal["align_center"], border=row_border)
 
             ws.merge_cells(f"F{r_cur}:G{r_cur}")
+            crit_disc = _excel_exact_criteria(f"A{r_cur}")
+            crit_unit = _excel_exact_criteria(f"D{r_cur}")
             cnt_cell = ws.cell(
                 row=r_cur,
                 column=6,
-                value=f"=COUNTIFS(${disc_let}${first_data_row}:${disc_let}${last_data_row},A{r_cur},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},D{r_cur})",
+                value=f"=COUNTIFS(${disc_let}${first_data_row}:${disc_let}${last_data_row},{crit_disc},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},{crit_unit})",
             )
             cnt_cell.number_format = "#,##0"
             _style_merged_range(ws, f"F{r_cur}:G{r_cur}", font=pal["data_font"], fill=z_fill, alignment=pal["align_center"], border=row_border)
@@ -2645,7 +2743,7 @@ def _populate_summary_worksheet(
             tot_cell = ws.cell(
                 row=r_cur,
                 column=8,
-                value=f"=ROUND(SUMIFS(${tot_let_s}${first_data_row}:${tot_let_s}${last_data_row},${disc_let}${first_data_row}:${disc_let}${last_data_row},A{r_cur},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},D{r_cur}),3)",
+                value=f"=ROUND(SUMIFS(${tot_let_s}${first_data_row}:${tot_let_s}${last_data_row},${disc_let}${first_data_row}:${disc_let}${last_data_row},{crit_disc},${unit_let_s}${first_data_row}:${unit_let_s}${last_data_row},{crit_unit}),3)",
             )
             tot_cell.number_format = "#,##0.00"
             _style_merged_range(ws, tot_rng, font=pal["group_font"], fill=z_fill, alignment=pal["align_num"], border=row_border)
@@ -2667,12 +2765,13 @@ def _populate_summary_worksheet(
         for _, g_links in plan_group_links:
             for gl in g_links:
                 grp = gl["group"]
-                gs = str((grp.metadata or {}).get("electrical_system") or "").strip()
-                gc = str((grp.metadata or {}).get("electrical_category") or "").strip()
+                gs = _clean_display_text(str((grp.metadata or {}).get("electrical_system") or ""), is_rtl=is_rtl)
+                gc = _clean_display_text(str((grp.metadata or {}).get("electrical_category") or ""), is_rtl=is_rtl)
+                gu = _clean_display_text(str(grp.unit or ""), is_rtl=is_rtl)
                 if gs and gc:
                     lst = sys_pairs_m.setdefault(gs, [])
-                    if (gc, grp.unit) not in lst:
-                        lst.append((gc, grp.unit))
+                    if (gc, gu) not in lst:
+                        lst.append((gc, gu))
         if sys_pairs_m:
             sr = last_section_end_row + 2
             st_rng = f"A{sr}:{last_col_letter}{sr}"
@@ -2685,7 +2784,11 @@ def _populate_summary_worksheet(
             _style_merged_range(ws, st_rng, font=pal["section_font"], fill=pal["no_fill"], alignment=Alignment(horizontal="right" if is_rtl else "left", vertical="center"), border=pal["notes_header_border"])
             elec_sys_title_rows.append(sr)
             sr += 1
-            for raw_sys in ("Normal", "Emergency", "CBS", "Uncategorized"):
+            canon_sys_m = ("Normal", "Emergency", "CBS", "Uncategorized")
+            ordered_sys_m = [s for s in canon_sys_m if s in sys_pairs_m] + sorted(
+                s for s in sys_pairs_m if s not in canon_sys_m
+            )
+            for raw_sys in ordered_sys_m:
                 pairs = sys_pairs_m.get(raw_sys)
                 if not pairs:
                     continue
@@ -2711,19 +2814,31 @@ def _populate_summary_worksheet(
                 for p_idx, (raw_cat, u_str) in enumerate(sorted(pairs)):
                     rb = pal["rollup_last_border"] if p_idx == len(pairs) - 1 else pal["data_border"]
                     loc_cat = _localize_electrical_category(raw_cat, is_rtl=is_rtl)
-                    ws.cell(row=sr, column=1, value=loc_sys).border = rb
-                    ws.cell(row=sr, column=1).font = pal["data_font"]
-                    ws.cell(row=sr, column=1).alignment = pal["align_center"]
-                    ws.cell(row=sr, column=2, value=loc_cat).border = rb
-                    ws.cell(row=sr, column=2).font = pal["data_font"]
-                    ws.cell(row=sr, column=2).alignment = reading_align
-                    ws.cell(row=sr, column=3, value=u_str).border = rb
-                    ws.cell(row=sr, column=3).font = pal["data_font"]
-                    ws.cell(row=sr, column=3).alignment = pal["align_center"]
+                    c_ms = ws.cell(row=sr, column=1)
+                    _set_safe_excel_text(c_ms, loc_sys, is_rtl=is_rtl)
+                    c_ms.border = rb
+                    c_ms.font = pal["data_font"]
+                    c_ms.alignment = pal["align_center"]
+
+                    c_mc = ws.cell(row=sr, column=2)
+                    _set_safe_excel_text(c_mc, loc_cat, is_rtl=is_rtl)
+                    c_mc.border = rb
+                    c_mc.font = pal["data_font"]
+                    c_mc.alignment = reading_align
+
+                    c_mu = ws.cell(row=sr, column=3)
+                    _set_safe_excel_text(c_mu, u_str, is_rtl=is_rtl)
+                    c_mu.border = rb
+                    c_mu.font = pal["data_font"]
+                    c_mu.alignment = pal["align_center"]
+
+                    crit_ma = _excel_exact_criteria(f"A{sr}")
+                    crit_mb = _excel_exact_criteria(f"B{sr}")
+                    crit_mc = _excel_exact_criteria(f"C{sr}")
                     cc_m = ws.cell(
                         row=sr,
                         column=4,
-                        value=f"=COUNTIFS(${sys_let_m}${first_data_row}:${sys_let_m}${last_data_row},A{sr},${cat_let_m}${first_data_row}:${cat_let_m}${last_data_row},B{sr},${unit_let_m}${first_data_row}:${unit_let_m}${last_data_row},C{sr})",
+                        value=f"=COUNTIFS(${sys_let_m}${first_data_row}:${sys_let_m}${last_data_row},{crit_ma},${cat_let_m}${first_data_row}:${cat_let_m}${last_data_row},{crit_mb},${unit_let_m}${first_data_row}:${unit_let_m}${last_data_row},{crit_mc})",
                     )
                     cc_m.font = pal["data_font"]
                     cc_m.alignment = pal["align_center"]
@@ -2732,7 +2847,7 @@ def _populate_summary_worksheet(
                     tc_m = ws.cell(
                         row=sr,
                         column=5,
-                        value=f"=ROUND(SUMIFS(${tot_let_m}${first_data_row}:${tot_let_m}${last_data_row},${sys_let_m}${first_data_row}:${sys_let_m}${last_data_row},A{sr},${cat_let_m}${first_data_row}:${cat_let_m}${last_data_row},B{sr},${unit_let_m}${first_data_row}:${unit_let_m}${last_data_row},C{sr}),3)",
+                        value=f"=ROUND(SUMIFS(${tot_let_m}${first_data_row}:${tot_let_m}${last_data_row},${sys_let_m}${first_data_row}:${sys_let_m}${last_data_row},{crit_ma},${cat_let_m}${first_data_row}:${cat_let_m}${last_data_row},{crit_mb},${unit_let_m}${first_data_row}:${unit_let_m}${last_data_row},{crit_mc}),3)",
                     )
                     tc_m.font = pal["group_font"]
                     tc_m.alignment = pal["align_num"]
@@ -2747,11 +2862,12 @@ def _populate_summary_worksheet(
 
     # Calm Organized Bottom Notes Section
     unit_lbl = _unit_label_from_scale(result.unit_scale_to_m, is_rtl=is_rtl)
+    clean_sum_mom = _clean_display_text(result.mom_standard, is_rtl=is_rtl)
     summary_notes: list[str] = [
         (
-            f"معيار القياس: {result.mom_standard}، وحدة القياس: {unit_lbl}."
+            f"معيار القياس: {clean_sum_mom}، وحدة القياس: {unit_lbl}."
             if is_rtl
-            else f"Method of Measurement: {result.mom_standard}, Drawing Unit: {unit_lbl}."
+            else f"Method of Measurement: {clean_sum_mom}, Drawing Unit: {unit_lbl}."
         ),
         (
             "القيم الزرقاء في عمود «عدد الأدوار» قابلة للتعديل المباشر وتتحدث معها الإجماليات تلقائياً."
@@ -2817,7 +2933,8 @@ def _populate_summary_worksheet(
         nr = notes_start_row + offset
         nr_rng = f"A{nr}:{last_col_letter}{nr}"
         ws.merge_cells(nr_rng)
-        ws[f"A{nr}"].value = f"\u200f• {note_txt}" if is_rtl else f"- {note_txt}"
+        bullet_prefix = "\u200f• " if is_rtl else "• "
+        _set_safe_excel_text(ws[f"A{nr}"], f"{bullet_prefix}{note_txt}", is_rtl=is_rtl)
         _style_merged_range(ws, nr_rng, font=pal["note_font"], fill=pal["no_fill"], alignment=reading_align, border=Border())
         notes_end_row = nr
 
@@ -3098,9 +3215,10 @@ def _populate_pre_delivery_validation_worksheet(
             q_sh = _quote_sheet_ref(str(sr["sheet_title"]))
             q1, q2 = int(sr["qa_start"]), int(sr["qa_end"])
             for lbl_q in dict.fromkeys(check_label_sets.get(c_no, [])):
-                esc_lbl = lbl_q.replace('"', '""')
-                cnt_terms.append(f'COUNTIFS({q_sh}!$B${q1}:$B${q2},"{esc_lbl}")')
-        c4 = ws.cell(row=r_cur, column=4, value=("=" + "+".join(cnt_terms)) if cnt_terms else "=0")
+                lit_crit = _excel_exact_literal_criteria(lbl_q)
+                cnt_terms.append(f"COUNTIFS({q_sh}!$B${q1}:$B${q2},{lit_crit})")
+        fallback_def = int(chk.get("defect_count", 0) or 0)
+        c4 = ws.cell(row=r_cur, column=4, value=("=" + "+".join(cnt_terms)) if cnt_terms else f"={fallback_def}")
         c4.font = pal["group_font"]
         c4.fill = z_fill
         c4.alignment = pal["align_center"]
@@ -3197,11 +3315,11 @@ def _populate_pre_delivery_validation_worksheet(
         ),
     }
 
-    # Gather active (tier, unit) rows preserving all 4 tiers explicitly
+    # Gather active (tier, unit) rows preserving all 4 tiers explicitly (deduplicated after display cleanup)
     tier_units: dict[str, list[str]] = {t: [] for t in ("Measured", "Calculated", "Estimated", "Unresolved")}
     for grp in result.groups:
         t = str(grp.quantity_provenance or "Measured")
-        u = str(grp.unit or "").strip()
+        u = _clean_display_text(str(grp.unit or ""), is_rtl=is_rtl)
         if t in tier_units and u and u not in tier_units[t]:
             tier_units[t].append(u)
 
@@ -3222,13 +3340,15 @@ def _populate_pre_delivery_validation_worksheet(
         z_fill = pal["zebra_fill"] if (p_idx % 2 == 1) else pal["no_fill"]
         loc_t = _localize_quantity_provenance(canon_t, is_rtl=is_rtl)
 
-        c1 = ws.cell(row=pr_cur, column=1, value=loc_t)
+        c1 = ws.cell(row=pr_cur, column=1)
+        _set_safe_excel_text(c1, loc_t, is_rtl=is_rtl)
         c1.font = pal["group_font"]
         c1.fill = z_fill
         c1.alignment = pal["align_center"]
         c1.border = rb
 
-        c2 = ws.cell(row=pr_cur, column=2, value=unit_val)
+        c2 = ws.cell(row=pr_cur, column=2)
+        _set_safe_excel_text(c2, unit_val, is_rtl=is_rtl)
         c2.font = pal["data_font"]
         c2.fill = z_fill
         c2.alignment = pal["align_center"]
@@ -3236,6 +3356,8 @@ def _populate_pre_delivery_validation_worksheet(
 
         cnt_parts: list[str] = []
         sum_parts: list[str] = []
+        crit_pa = _excel_exact_criteria(f"A{pr_cur}")
+        crit_pb = _excel_exact_criteria(f"B{pr_cur}")
         for sr in prov_sheets:
             q_sh = _quote_sheet_ref(str(sr["sheet_title"]))
             t1, t2 = int(sr["tbl_start"]), int(sr["tbl_end"])
@@ -3243,15 +3365,20 @@ def _populate_pre_delivery_validation_worksheet(
             hc_let = str(sr.get("handle_col") or "")
             uc = str(sr.get("unit_col") or "")
             nc = str(sr["net_col"])
+            fl_mult = float(sr.get("floor_multiplier", 1.0) or 1.0)
 
-            crit_pairs = [f"{q_sh}!${pc}${t1}:${pc}${t2},A{pr_cur}"]
+            crit_pairs = [f"{q_sh}!${pc}${t1}:${pc}${t2},{crit_pa}"]
             if unit_val != "-" and uc:
-                crit_pairs.append(f"{q_sh}!${uc}${t1}:${uc}${t2},B{pr_cur}")
+                crit_pairs.append(f"{q_sh}!${uc}${t1}:${uc}${t2},{crit_pb}")
             if hc_let:
                 crit_pairs.append(f'{q_sh}!${hc_let}${t1}:${hc_let}${t2},""')
             crit_str = ",".join(crit_pairs)
             cnt_parts.append(f"COUNTIFS({crit_str})")
-            sum_parts.append(f"SUMIFS({q_sh}!${nc}${t1}:${nc}${t2},{crit_str})")
+            base_sum = f"SUMIFS({q_sh}!${nc}${t1}:${nc}${t2},{crit_str})"
+            if abs(fl_mult - 1.0) > 1e-6:
+                sum_parts.append(f"({base_sum}*{round(fl_mult, 4):g})")
+            else:
+                sum_parts.append(base_sum)
 
         c3 = ws.cell(row=pr_cur, column=3, value=("=" + "+".join(cnt_parts)) if cnt_parts else "=0")
         c3.font = pal["data_font"]
@@ -3421,9 +3548,13 @@ def render_single_sheet_qto_excel(
 
     pal = _tufte_palette()
     wb = openpyxl.Workbook()
-    used_titles: set[str] = set()
+    used_titles: set[str] = {AUDIT_SHEET_NAME.lower(), "history"}
     active_plans = [p for p in (result.plan_sections or []) if p.groups]
-    is_multi = len(active_plans) >= 2 and not bool(spec.get("force_single_sheet", False))
+    has_single_plan_mult = (
+        len(active_plans) == 1
+        and abs(float(active_plans[0].floor_multiplier or 1.0) - 1.0) > 1e-6
+    )
+    is_multi = (len(active_plans) >= 2 or has_single_plan_mult) and not bool(spec.get("force_single_sheet", False))
     src_stems = ", ".join(Path(p).stem for p in result.source_files)
 
     audit_meta = result.audit_metadata or {}
@@ -3443,6 +3574,7 @@ def render_single_sheet_qto_excel(
             spec.get("banner_title")
             or (f"حصر الكميات - {src_stems}" if is_rtl else f"Quantity Take-Off - {src_stems}")
         ).strip()
+        single_mult = float(active_plans[0].floor_multiplier or 1.0) if active_plans else 1.0
         stats = _populate_qto_detail_worksheet(
             ws,
             groups=result.groups,
@@ -3465,6 +3597,7 @@ def render_single_sheet_qto_excel(
             electrical_qa_audit=top_qa_audit,
             fallback_ar_elec_disc=fallback_ar_elec_disc,
             is_primary_single_sheet=True,
+            floor_multiplier=single_mult,
         )
         detail_sheet_ranges.append(stats["sheet_range"])
         total_detail_rows = stats["detail_rows_rendered"]
@@ -3486,8 +3619,8 @@ def render_single_sheet_qto_excel(
             raw_tab = p_sec.tab_name or f"{idx:02d}_{p_sec.title}"
             ws_plan = wb.create_sheet(title=_sanitize_sheet_title(raw_tab, used_titles))
             p_heading = _clean_display_text(p_sec.title, is_rtl=is_rtl)
-            p_elec = list(elec_params_by_plan.get(p_sec.plan_id) or [])
-            p_qa = dict(qa_audit_by_plan.get(p_sec.plan_id) or {})
+            p_elec = list(elec_params_by_plan.get(p_sec.plan_id) or (top_elec_params if len(active_plans) == 1 else []))
+            p_qa = dict(qa_audit_by_plan.get(p_sec.plan_id) or (top_qa_audit if len(active_plans) == 1 else {}))
             stats = _populate_qto_detail_worksheet(
                 ws_plan,
                 groups=p_sec.groups,
@@ -3509,6 +3642,7 @@ def render_single_sheet_qto_excel(
                 electrical_disclosure=bool(p_elec or p_qa.get("active")),
                 electrical_qa_audit=p_qa,
                 fallback_ar_elec_disc=fallback_ar_elec_disc,
+                floor_multiplier=float(p_sec.floor_multiplier or 1.0),
             )
             detail_sheet_ranges.append(stats["sheet_range"])
             total_detail_rows += stats["detail_rows_rendered"]
@@ -3555,15 +3689,21 @@ def render_single_sheet_qto_excel(
         mom_standard=result.mom_standard,
         unit_scale_to_m=result.unit_scale_to_m,
     )
-    wb.properties.creator = f"{AUTHOR_NAME} (OpenQTO)"
-    wb.properties.lastModifiedBy = active_license.licensee or f"{AUTHOR_NAME} (OpenQTO)"
+    wb.properties.creator = _clean_display_text(f"{AUTHOR_NAME} (OpenQTO)", is_rtl=False)
+    wb.properties.lastModifiedBy = _clean_display_text(
+        active_license.licensee or f"{AUTHOR_NAME} (OpenQTO)", is_rtl=False
+    )
     wb.properties.title = _clean_display_text(
         str(spec.get("banner_title") or (f"حصر الكميات - {src_stems}" if is_rtl else f"Quantity Take-Off - {src_stems}")),
         is_rtl=is_rtl,
     )
-    wb.properties.subject = f"OpenQTO {active_license.status}"
-    wb.properties.description = f"{active_license.excel_footer_text(rtl=is_rtl)} · {COPYRIGHT_NOTICE}"
-    wb.properties.keywords = f"OpenQTO,{active_license.status},{active_license.license_id or 'FREE'},{AUTHOR_NAME}"
+    wb.properties.subject = _clean_display_text(f"OpenQTO {active_license.status}", is_rtl=False)
+    wb.properties.description = _clean_display_text(
+        f"{active_license.excel_footer_text(rtl=is_rtl)} · {COPYRIGHT_NOTICE}", is_rtl=is_rtl
+    )
+    wb.properties.keywords = _clean_display_text(
+        f"OpenQTO,{active_license.status},{active_license.license_id or 'FREE'},{AUTHOR_NAME}", is_rtl=False
+    )
     _populate_audit_provenance_worksheet(wb, provenance_props)
     wb.active = 0
 
