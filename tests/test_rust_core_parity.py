@@ -113,3 +113,32 @@ def test_rust_pdf_tokenizer_exact_parity_with_pure_python(sample: bytes) -> None
         assert next_pos > pos or pos == len(sample)
         pos = next_pos
     assert chunked == expected
+
+
+@pytest.mark.skipif(not HAS_RUST_CORE, reason="optional _openqto_core Rust extension not built")
+def test_rust_pdf_tokenizer_seeded_byte_fuzz_parity() -> None:
+    """Seeded 500-case adversarial byte-fuzz parity check against pure Python."""
+    rng = random.Random(20270102)
+    alphabet = (
+        b"0123456789.-+/%()<>[]\\*'\" \t\r\n\x0b\x0c"
+        b"abcdefABCDEFqQmMlLcChHSfWnTjBTETBDCEMC"
+        b"\x00\x7f\x80\xff"
+    )
+    for _ in range(500):
+        length = rng.randint(0, 128)
+        sample = bytes(rng.choices(alphabet, k=length))
+        expected = _py_tokenize_all(sample)
+        assert rust_tokenize_pdf_stream(sample) == expected
+        assert rust_count_pdf_tokens(sample) == len(expected)
+
+        step = rng.randint(1, 29)
+        chunked: list[bytes] = []
+        pos = 0
+        while pos < len(sample):
+            toks, next_pos = rust_tokenize_pdf_chunk_with_parens(
+                sample, pos, min(len(sample), pos + step)
+            )
+            chunked.extend(toks)
+            assert next_pos > pos
+            pos = next_pos
+        assert chunked == expected

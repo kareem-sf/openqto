@@ -21,3 +21,5 @@ Third-Party Open-Source Components (bundled in openqto-skill.zip or installed as
 - ifcopenshell (https://github.com/IfcOpenShell/IfcOpenShell, optional BIM extra): LGPL-3.0-or-later License
 - OpenCV (opencv-python-headless, optional PDF raster extra): Apache-2.0 License
 - RapidOCR & ONNX Runtime (optional PDF OCR extra): Apache-2.0 / MIT License
+- rstar (https://github.com/georust/rstar, optional Rust core extra): Dual-licensed MIT OR Apache-2.0 License
+- PyO3 (https://github.com/PyO3/pyo3, optional Rust core extra): Dual-licensed MIT OR Apache-2.0 License

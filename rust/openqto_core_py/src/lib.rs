@@ -3,7 +3,10 @@
 //! Zero hand-written `unsafe` code; all algorithmic logic lives in `#![forbid(unsafe_code)]`
 //! `openqto_core`. Heavy bulk-load, batch query, and stream scanning release the Python GIL.
 
-use openqto_core::pdf_tokens::{tokenize_pdf_chunk_ranges, tokenize_pdf_stream_ranges};
+use openqto_core::pdf_tokens::{
+    count_pdf_tokens as core_count_pdf_tokens, tokenize_pdf_chunk_ranges,
+    tokenize_pdf_stream_ranges,
+};
 use openqto_core::spatial::{DEFAULT_EPS, SpatialIndex};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -71,10 +74,10 @@ fn tokenize_pdf_stream(py: Python<'_>, raw_bytes: &[u8]) -> Vec<Py<PyBytes>> {
     out
 }
 
-/// Counts tokens in a PDF content stream entirely in Rust (zero Python object allocation).
+/// Counts tokens in a PDF content stream entirely in Rust (O(1) memory, zero Python allocation).
 #[pyfunction]
 fn count_pdf_tokens(py: Python<'_>, raw_bytes: &[u8]) -> usize {
-    py.detach(|| tokenize_pdf_stream_ranges(raw_bytes).len())
+    py.detach(|| core_count_pdf_tokens(raw_bytes))
 }
 
 #[pymodule]

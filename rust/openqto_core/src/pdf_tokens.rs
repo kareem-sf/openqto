@@ -29,7 +29,7 @@ const fn is_op_byte(b: u8) -> bool {
 #[must_use]
 pub fn skip_pdf_literal_string(data: &[u8], start: usize) -> usize {
     let n = data.len();
-    let mut pos = start + 1;
+    let mut pos = start.saturating_add(1).min(n);
     let mut depth: usize = 1;
     while pos < n && depth > 0 {
         let b = data[pos];
@@ -245,6 +245,24 @@ pub fn tokenize_pdf_stream(data: &[u8]) -> Vec<&[u8]> {
         .collect()
 }
 
+/// Counts PDF tokens in `data` with O(1) memory (zero heap allocation).
+#[must_use]
+pub fn count_pdf_tokens(data: &[u8]) -> usize {
+    let n = data.len();
+    let mut pos = 0;
+    let mut count = 0;
+    while pos < n {
+        match next_token_range(data, pos) {
+            Some((_ts, te)) => {
+                count += 1;
+                pos = te;
+            }
+            None => break,
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,5 +331,13 @@ mod tests {
             vec![&b"10"[..], &b"20"[..], &b"m"[..], &b"(unterminated\\"[..]]
         );
         assert_eq!(next_pos, stream.len());
+        assert_eq!(count_pdf_tokens(stream), 4);
+    }
+
+    #[test]
+    fn skip_literal_string_saturates_on_usize_max() {
+        let stream = b"(abc)";
+        assert_eq!(skip_pdf_literal_string(stream, usize::MAX), stream.len());
+        assert_eq!(skip_pdf_literal_string(b"", usize::MAX), 0);
     }
 }
