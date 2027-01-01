@@ -1,16 +1,19 @@
 """Lightweight, privacy-preserving release check and one-command GitHub self-updater for OpenQTO.
 
 Design principles:
+- 100% offline / zero telemetry by default: passive update notices during ``openqto inspect`` are strictly
+  opt-in via ``OPENQTO_CHECK_UPDATES=1`` (or run ``openqto update --check`` explicitly).
 - Zero telemetry: never transmits filenames, hashes, drawings, or machine identifiers.
 - Offline-safe: short socket timeout (0.75s) and local TTL caching (7 days on success, 24h on offline/error)
-  so air-gapped machines and sandboxed chat skills (ChatGPT / Claude / Gemini) never stall or fail.
-- Opt-out friendly: set ``OPENQTO_NO_UPDATE_CHECK=1`` to disable background release checks completely.
+  in a private user-owned cache directory (0o700 on POSIX).
+- Opt-out override: set ``OPENQTO_NO_UPDATE_CHECK=1`` to suppress passive checks even when opted in.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -64,7 +67,39 @@ def is_bundled_skill_runtime() -> bool:
     """Return True when running from the offline ``openqto-skill.zip`` vendor bundle."""
     if os.environ.get("OPENQTO_BUNDLED_SKILL", "").strip() == "1":
         return True
-    return "openqto_vendor_" in str(Path(__file__).resolve())
+    resolved_str = str(Path(__file__).resolve()).replace("\\", "/")
+    return "openqto_vendor_" in resolved_str or "/.cache/openqto/vendor_" in resolved_str
+
+
+def _ensure_private_parent(parent: Path) -> bool:
+    """Ensures ``parent`` is a non-symlink directory owned by the current UID with 0o700 permissions on POSIX."""
+    try:
+        if parent.is_symlink():
+            return False
+        if parent.exists():
+            if not parent.is_dir():
+                return False
+            if hasattr(os, "getuid"):
+                if parent.lstat().st_uid != os.getuid():
+                    return False
+                try:
+                    os.chmod(parent, 0o700)
+                except OSError:
+                    pass
+            return os.access(parent, os.W_OK)
+        parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if parent.is_symlink():
+            return False
+        if hasattr(os, "getuid"):
+            if parent.lstat().st_uid != os.getuid():
+                return False
+            try:
+                os.chmod(parent, 0o700)
+            except OSError:
+                pass
+        return os.access(parent, os.W_OK)
+    except OSError:
+        return False
 
 
 def _get_cache_path() -> Path:
@@ -81,21 +116,25 @@ def _get_cache_path() -> Path:
         candidates.append(Path.home() / ".cache" / "openqto" / "update_check.json")
     except Exception:
         pass
-    candidates.append(Path(tempfile.gettempdir()) / "openqto_update_check.json")
+    if hasattr(os, "getuid"):
+        candidates.append(
+            Path(tempfile.gettempdir()) / f"openqto_cache_{os.getuid()}" / "update_check.json"
+        )
+    else:
+        candidates.append(Path(tempfile.gettempdir()) / "openqto_cache" / "update_check.json")
 
     for path in candidates:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if os.access(path.parent, os.W_OK):
-                return path
-        except Exception:
-            continue
-    return Path(tempfile.gettempdir()) / "openqto_update_check.json"
+        if _ensure_private_parent(path.parent) and not path.is_symlink():
+            return path
+    uid_tag = str(os.getuid()) if hasattr(os, "getuid") else "user"
+    return Path(tempfile.mkdtemp(prefix=f"openqto_update_{uid_tag}_")) / "update_check.json"
 
 
 def _read_cache(cache_path: Path) -> dict[str, Any] | None:
     try:
-        if not cache_path.exists():
+        if not cache_path.exists() or cache_path.is_symlink():
+            return None
+        if hasattr(os, "getuid") and cache_path.lstat().st_uid != os.getuid():
             return None
         data = json.loads(cache_path.read_text(encoding="utf-8"))
         return data if isinstance(data, dict) else None
@@ -105,8 +144,19 @@ def _read_cache(cache_path: Path) -> dict[str, Any] | None:
 
 def _write_cache(cache_path: Path, payload: dict[str, Any]) -> None:
     try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        if cache_path.is_symlink():
+            return
+        cache_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if cache_path.parent.is_symlink():
+            return
+        if hasattr(os, "getuid") and cache_path.parent.lstat().st_uid != os.getuid():
+            return
         cache_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        if hasattr(os, "getuid"):
+            try:
+                os.chmod(cache_path, 0o600)
+            except OSError:
+                pass
     except Exception:
         pass
 
@@ -180,10 +230,17 @@ def check_for_updates(
     if use_cache:
         cached = _read_cache(cache_path)
         if cached is not None:
-            checked_at = float(cached.get("checked_at") or 0.0)
+            checked_at: float | None
+            try:
+                raw_ts = cached.get("checked_at")
+                checked_at = float(raw_ts) if raw_ts is not None else 0.0
+                if not math.isfinite(checked_at):
+                    checked_at = None
+            except (TypeError, ValueError):
+                checked_at = None
             was_ok = bool(cached.get("ok"))
             ttl = CHECK_TTL_SECONDS if was_ok else ERROR_TTL_SECONDS
-            if 0.0 <= (ts - checked_at) < ttl:
+            if checked_at is not None and 0.0 <= (ts - checked_at) < ttl:
                 if not was_ok:
                     return {
                         "reachable": False,
@@ -253,13 +310,21 @@ def check_for_updates(
 
 
 def maybe_get_update_notice() -> dict[str, Any] | None:
-    """Passive, non-blocking update check used by ``openqto inspect -o ...``.
+    """Strictly opt-in passive, non-blocking update check used by ``openqto inspect -o ...``.
 
-    Returns a compact notice dict ONLY when a newer release exists; otherwise ``None``.
+    Disabled by default to guarantee 100% offline / zero-telemetry operation.
+    Set ``OPENQTO_CHECK_UPDATES=1`` to enable passive release checks, or run
+    ``openqto update --check`` explicitly. Setting ``OPENQTO_NO_UPDATE_CHECK=1``
+    always suppresses passive checks.
     """
     if os.environ.get("OPENQTO_NO_UPDATE_CHECK", "").strip().lower() in {"1", "true", "yes"}:
         return None
-    if "PYTEST_CURRENT_TEST" in os.environ and os.environ.get("OPENQTO_ENABLE_UPDATE_CHECK_IN_TESTS") != "1":
+    explicit_opt_in = os.environ.get("OPENQTO_CHECK_UPDATES", "").strip().lower() in {"1", "true", "yes"}
+    test_opt_in = (
+        "PYTEST_CURRENT_TEST" in os.environ
+        and os.environ.get("OPENQTO_ENABLE_UPDATE_CHECK_IN_TESTS", "").strip() == "1"
+    )
+    if not (explicit_opt_in or test_opt_in):
         return None
 
     info = check_for_updates(timeout=PASSIVE_TIMEOUT_SECONDS, use_cache=True)

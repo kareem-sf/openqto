@@ -75,6 +75,7 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         conv_warns = inspection.conversion_info.get("warnings") or []
         if conv_warns:
             summary["conversion_warnings"] = conv_warns
+        # Strictly opt-in via OPENQTO_CHECK_UPDATES=1 (returns None with 0 network calls by default)
         update_notice = maybe_get_update_notice()
         if update_notice is not None:
             summary["update_notice"] = update_notice
