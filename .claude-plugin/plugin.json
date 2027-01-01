@@ -1,6 +1,6 @@
 {
   "name": "openqto",
-  "version": "0.0.10",
+  "version": "0.0.11",
   "description": "OpenQTO: Prompt-first deterministic AutoCAD (DWG/DXF), PDF & BIM (IFC) Quantity Take-Off for Engineers",
   "author": {
     "name": "Kareem Safwat",

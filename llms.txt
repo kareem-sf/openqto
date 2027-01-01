@@ -1,4 +1,4 @@
-# OpenQTO (v0.0.10)
+# OpenQTO (v0.0.11)
 > Prompt-first deterministic 2D AutoCAD (DWG/DXF including 2D electrical vertical drops, section risers, native ACAD_TABLE DB schedules, and wire-core expansion), accelerated PDF construction drawings (vector, flattened 0-layer electrical symbol discovery, exploded-dash emergency arc stitching, multi-DB zone proposals, drawn circuit graph tracing, hybrid, scanned blueprints, multi-page/multi-PDF packets, electrical lighting PDF drops, Normal/Emergency/CBS SUMIFS summaries, hardened TPN DB load schedule parsing, and Plan-vs-DB visual QA), 4-tier quantity provenance (`Measured`, `Calculated`, `Estimated=0`, `Unresolved`), 6-check Pre-Delivery Electrical Validation Soft Gate, 3D OpenBIM (IFC2x3/IFC4/IFC4.3), standalone offline bilingual interactive HTML reports (`QTO_Report.html` with 2D Proof Lens and 3D Cutaway), and Executive Excel workbooks with live KPI strips and native BarCharts for Quantity Surveyors and Engineers.
 
 ## 1-Line Agent Bootstrap Protocol (Start Here When an Engineer Pastes This Repo URL)
