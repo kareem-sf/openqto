@@ -2161,6 +2161,72 @@ def test_excel_html_and_visualizer_hardening_html_qa_live_04_nan_gate_and_multip
     assert len(qa_flags) == 2
     assert {f["plan_id"] for f in qa_flags} == {"PLAN_A", "PLAN_B"}
 
+    # Closed lightbox image must NOT carry empty src=""
+    assert 'id="lb-img" src=""' not in html_txt
+    assert 'id="lb-img" alt="Proof preview"' in html_txt
+    assert 'img.removeAttribute("src")' in html_txt
+
+
+def test_html_renderer_offline_thmanyah_font_embedding_and_confinement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Valid local WOFF2 Thmanyah fonts embed as offline @font-face; symlinks & non-WOFF2 are rejected."""
+    font_dir = tmp_path / "thmanyah"
+    font_dir.mkdir()
+    outside_font = tmp_path / "outside.woff2"
+    outside_font.write_bytes(b"wOF2" + b"\x00" * 64)
+
+    # Valid WOFF2 regular & display bold
+    (font_dir / "thmanyahsans-Regular.woff2").write_bytes(b"wOF2" + b"SANS_REG_DATA")
+    (font_dir / "thmanyahserifdisplay-Bold.woff2").write_bytes(b"wOF2" + b"DISP_BOLD_DATA")
+    # Invalid magic header -> must be ignored
+    (font_dir / "thmanyahsans-Bold.woff2").write_bytes(b"NOTWOFF2" + b"\x00" * 32)
+    # Symlink escape -> must be ignored
+    (font_dir / "thmanyahsans-Light.woff2").symlink_to(outside_font)
+
+    monkeypatch.setenv("OPENQTO_ARABIC_FONT_DIR", str(font_dir))
+    res = QTOResult(
+        calculation_id="CALC-FONT-01",
+        source_files=["Plan.dxf"],
+        source_sha256="a" * 64,
+        inspection_sha256="b" * 64,
+        mom_standard="POMI",
+        mom_rules_applied={},
+        coding_system="CSI",
+        approval_mode="STRICT_EITL",
+        unit_scale_to_m=1.0,
+        groups=[
+            QTOGroupSummary(
+                group_key="G1",
+                code="03 30 00",
+                title="بلاطة خرسانة",
+                discipline="إنشائي",
+                location_storey="الأرضي",
+                layer_or_class="S-SLAB",
+                measurement_mode="closed_polygon_area",
+                unit="m2",
+                item_count=1,
+                gross_total=100.0,
+                deduction_total=0.0,
+                net_total=100.0,
+                dimension_source="CAD",
+                decision_source="STRICT_EITL",
+            )
+        ],
+        ledger_rows=[],
+        quarantined_defects=[],
+        excluded_layers=[],
+        deferred_layers=[],
+    )
+    out_html = tmp_path / "ar_thmanyah.html"
+    render_qto_html_report(res, out_html, sheet_spec={"rtl": True})
+    txt = out_html.read_text(encoding="utf-8")
+    assert '@font-face{font-family:"Thmanyah Sans";font-style:normal;font-weight:400;' in txt
+    assert '@font-face{font-family:"Thmanyah Serif Display";font-style:normal;font-weight:700;' in txt
+    # Rejected invalid magic (weight 700 Sans) and rejected symlink (weight 300 Sans)
+    assert 'font-family:"Thmanyah Sans";font-style:normal;font-weight:700;' not in txt
+    assert 'font-family:"Thmanyah Sans";font-style:normal;font-weight:300;' not in txt
+
 
 def test_excel_html_and_visualizer_hardening_visualizer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

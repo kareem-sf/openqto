@@ -23,6 +23,7 @@ import base64
 import html
 import json
 import math
+import os
 import re
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -257,6 +258,102 @@ _ALLOWED_INLINE_IMAGE_MIMES: dict[str, str] = {
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
 }
+
+
+_MAX_INLINE_FONT_BYTES = 256 * 1024  # 256 KB cap per embedded offline WOFF2 weight
+_THMANYAH_FONT_SPECS: tuple[tuple[str, int, str], ...] = (
+    ("Thmanyah Sans", 300, "thmanyahsans-Light.woff2"),
+    ("Thmanyah Sans", 400, "thmanyahsans-Regular.woff2"),
+    ("Thmanyah Sans", 500, "thmanyahsans-Medium.woff2"),
+    ("Thmanyah Sans", 700, "thmanyahsans-Bold.woff2"),
+    ("Thmanyah Serif Display", 400, "thmanyahserifdisplay-Regular.woff2"),
+    ("Thmanyah Serif Display", 500, "thmanyahserifdisplay-Medium.woff2"),
+    ("Thmanyah Serif Display", 700, "thmanyahserifdisplay-Bold.woff2"),
+)
+_OFFLINE_FONT_CSS_CACHE: dict[tuple[Any, ...], str] = {}
+
+
+def _build_offline_arabic_font_css(sheet_spec: dict[str, Any] | None = None) -> str:
+    """Optionally embeds local offline Thmanyah WOFF2 @font-face rules when available.
+
+    Resolution order:
+    1. ``sheet_spec["arabic_font_dir"]`` (explicit caller path)
+    2. ``OPENQTO_ARABIC_FONT_DIR`` environment variable
+    3. Standard user-local font directories (``~/.local/share/fonts/thmanyah``,
+       ``~/Library/Fonts/thmanyah``, ``~/.fonts/thmanyah``)
+
+    Strictly enforces allowlisted filenames, symlink rejection, directory confinement,
+    ``wOF2`` magic header validation, and a 256 KB per-weight size cap. Returns ``""``
+    when no local Thmanyah WOFF2 files are installed (preserving zero-network portability).
+    """
+    candidates: list[Path] = []
+    if isinstance(sheet_spec, dict) and str(sheet_spec.get("arabic_font_dir") or "").strip():
+        candidates.append(Path(str(sheet_spec["arabic_font_dir"]).strip()))
+    env_dir = os.environ.get("OPENQTO_ARABIC_FONT_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    home = Path.home()
+    candidates.extend(
+        [
+            home / ".local" / "share" / "fonts" / "thmanyah",
+            home / "Library" / "Fonts" / "thmanyah",
+            home / ".fonts" / "thmanyah",
+        ]
+    )
+
+    for raw_dir in candidates:
+        try:
+            base_dir = raw_dir.expanduser().resolve()
+            if not base_dir.is_dir():
+                continue
+        except Exception:
+            continue
+
+        sig_parts: list[tuple[str, int, int]] = []
+        valid_files: list[tuple[str, int, Path]] = []
+        for fam, weight, fname in _THMANYAH_FONT_SPECS:
+            fpath = base_dir / fname
+            try:
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                resolved = fpath.resolve()
+                if not resolved.is_relative_to(base_dir):
+                    continue
+                st = resolved.stat()
+                if st.st_size <= 4 or st.st_size > _MAX_INLINE_FONT_BYTES:
+                    continue
+                sig_parts.append((fname, st.st_mtime_ns, st.st_size))
+                valid_files.append((fam, weight, resolved))
+            except Exception:
+                continue
+
+        if not valid_files:
+            continue
+
+        cache_key = (str(base_dir), tuple(sig_parts))
+        cached = _OFFLINE_FONT_CSS_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+        rules: list[str] = []
+        for fam, weight, resolved in valid_files:
+            try:
+                raw = resolved.read_bytes()
+                if raw[:4] != b"wOF2":
+                    continue
+                b64 = base64.b64encode(raw).decode("ascii")
+                rules.append(
+                    f'@font-face{{font-family:"{fam}";font-style:normal;font-weight:{weight};'
+                    f'font-display:swap;src:url("data:font/woff2;base64,{b64}") format("woff2");}}'
+                )
+            except Exception:
+                continue
+
+        if rules:
+            css = "\n" + "\n".join(rules) + "\n"
+            _OFFLINE_FONT_CSS_CACHE[cache_key] = css
+            return css
+    return ""
 
 
 def _encode_png_data_uri(path: Path) -> str | None:
@@ -2212,20 +2309,28 @@ html[dir="rtl"] .lb-step-btn svg { transform: scaleX(-1); }
   }
   #site-header, .no-print, #zoom-loupe, #lightbox-modal, .launch-cobalt-glow { display: none !important; }
   main { padding: 0 !important; }
+  .container { gap: 18px !important; }
+  .hero-section { gap: 10px !important; }
+  .report-title { font-size: 24px !important; line-height: 1.25 !important; }
+  .kpi-strip { padding-block: 10px !important; }
   .stage-bezel { padding: 0 !important; background: transparent !important; box-shadow: none !important; }
   .stage-inner, .table-shell {
     background: #FFFFFF !important;
     border-color: #E7E2DA !important;
     box-shadow: none !important;
   }
-  .stage-2d-grid { grid-template-columns: 1fr !important; padding: 12px !important; }
+  .stage-2d-grid { grid-template-columns: 1fr !important; padding: 10px !important; }
   .specimen-col { grid-column: auto !important; }
-  .specimen-well { min-height: 220px !important; }
+  .specimen-well { min-height: 160px !important; }
+  .specimen-img { max-height: 270px !important; }
   .table-shell { overflow: visible !important; }
   .drawer-ledger-wrap { max-height: none !important; overflow: visible !important; }
   table { width: 100% !important; table-layout: auto !important; }
-  th, td { padding: 6px 8px !important; font-size: 11px !important; }
+  th, td { padding: 5px 8px !important; font-size: 11px !important; }
   th { white-space: normal !important; }
+  .split-section { gap: 14px !important; }
+  .notes-section { gap: 10px !important; }
+  footer { padding: 10px 0 !important; }
   tr, .kpi-strip, .note-col { break-inside: avoid; }
 }
 
@@ -3312,6 +3417,8 @@ _REPORT_JS = r"""
   }
 
   function closeLightbox() {
+    const img = document.getElementById("lb-img");
+    if (img) img.removeAttribute("src");
     document.getElementById("lightbox-modal").hidden = true;
   }
 
@@ -3450,6 +3557,7 @@ def render_qto_html_report(
     favicon_uri = _favicon_data_uri()
     hdr_logo = _inline_brand_svg("hdr", "nav-logo-mark")
     ftr_logo = _inline_brand_svg("ftr", "footer-logo-mark")
+    offline_font_css = _build_offline_arabic_font_css(sheet_spec)
 
     doc_html = (
         "<!DOCTYPE html>\n"
@@ -3459,7 +3567,7 @@ def render_qto_html_report(
         '  <meta name="viewport" content="width=device-width, initial-scale=1.0">\n'
         f"  <title>{safe_title} - OpenQTO</title>\n"
         f'  <link rel="icon" type="image/svg+xml" href="{favicon_uri}">\n'
-        f"  <style>{_REPORT_CSS}</style>\n"
+        f"  <style>{offline_font_css}{_REPORT_CSS}</style>\n"
         "</head>\n"
         "<body>\n"
         '  <div class="page-shell">\n'
@@ -3609,7 +3717,7 @@ def render_qto_html_report(
         "    </div>\n"
         '    <div class="lb-stage">\n'
         '      <button type="button" id="lb-prev" class="lb-step-btn lb-prev" aria-label="Previous proof"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>\n'
-        '      <img id="lb-img" src="" alt="Proof preview">\n'
+        '      <img id="lb-img" alt="Proof preview">\n'
         '      <button type="button" id="lb-next" class="lb-step-btn lb-next" aria-label="Next proof"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></button>\n'
         "    </div>\n"
         '    <div id="lb-counter" dir="ltr"></div>\n'
