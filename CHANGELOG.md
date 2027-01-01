@@ -2,6 +2,22 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.11] - 2027-01-01
+
+### Added
+- **7-Discipline Randomized Multi-Seed Eval Harness (`benchmarks/multi_discipline_eval/`)**:
+  - Added randomized cross-discipline ground-truth evaluation suites covering Architectural & Arabic RTL, Civil & Structural, Electrical, MEP HVAC & Plumbing, Infrastructure & Facade, and Adversarial Stress (`906 / 909` total, `100.00%` core across 3 seeds vs. `492 / 909` / `54.13%` in `v0.0.10`, `+45.54 pp`; generalized to `1,488 / 1,493` / `100.00%` core across 5 seeds including 2 unseen seeds).
+- **Offline Arabic PDF Typography & Compact Print Layout (`openqto/html_renderer.py`)**:
+  - Added secure offline local WOFF2 `@font-face` embedding hook for `Thmanyah Sans` and `Thmanyah Serif Display` (allowlisted filenames, symlink rejection, directory confinement, `256 KB` per-weight cap, `wOF2` header validation, zero outbound network requests), lazy lightbox `src` clearing, and compact 2-page A4 print spacing.
+
+### Security
+- **Zero-Pickle Cache, Sandbox Hardening & Formula/Path Safety (`14 / 14` review findings closed)**:
+  - Removed `pickle` completely from cache deserialization (`OQ-B1`), enforced UID-scoped `0o700` private cache directories with symlink rejection across adapters/converters/streams, enforced Zip Slip and symlink rejection in archive unpacking and deliverable packaging, bounded zlib/PNG/ZIP decompression sizes, enforced `perpetual_fallback=False` licensing checks, locked update checks to strictly opt-in offline defaults (`OPENQTO_CHECK_UPDATES=1`), confined HTML proof paths with `allow_nan=False` XSS-safe JSON serialization, and hardened Excel `SUMIFS` wildcard, `HYPERLINK`, and reserved-sheet sanitization.
+
+### Fixed
+- **Cross-Discipline Geometry, BIM/IFC, PDF & Electrical Hardening (`78 / 78` defects closed)**:
+  - Hardened pure-Python 2D polygon/opening/boolean fallback parity (`_geom_compat.py`, `geometry_ops.py`), IFC STEP fallback and BRep handling (`_ifc_step_fallback.py`, `ifc_adapter.py`), Arabic RTL shaping (`arabic_text.py`), PDF vector/scale/raster/text extraction (`pdf_stream.py`, `pdf_scale.py`, `pdf_raster.py`, `pdf_text.py`), electrical circuit/DB reconciliation (`electrical.py`, `electrical_pdf.py`), hollow polygon hole visualization (`visualizer.py`), and immediate bilingual cutaway DOM synchronization (`QA-LIVE-04`). Verified `124 / 124` default and pure-Python `pytest`, `12 / 12` EITL, `19 / 19` real-world corpus files, and `3,057` LibreOffice Excel formulas with `0` errors.
+
 ## [0.0.10] - 2026-12-31
 
 ### Added
