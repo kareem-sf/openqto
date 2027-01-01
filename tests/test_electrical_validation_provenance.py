@@ -6,7 +6,7 @@ Verifies:
 2. Real-world Excel-exported TPN Lighting DB Load Schedule PDF normalization: multi-row merged headers
    (RCBO / WIRE SIZE (mm2) CU/PVC / CONTROLLED BY / LOAD (WATT) [R | Y | B]), header-inherited single-core wire specs
    with bare cell values (2.5mm2 / - for SPARE and FUTURE LOAD), 3-phase Section+Phase IDs (1 R .. 12 B) bound to
-   panel titles (DB-G-1L style), compound luminaire count expressions (8 x 1 x 40 + 6 x 1 x 25 = 14), and hard guard
+   panel titles (DB-GF-01 style), compound luminaire count expressions (8 x 1 x 40 + 6 x 1 x 25 = 14), and hard guard
    against 0-circuit GENERIC fallback reporting false PASS.
 3. Two new deterministic detectors: UNLINKED_CIRCUIT_TO_DB and SYSTEM_TYPE_MIXING (with locked rule permitting
    self-contained battery-pack emergency luminaires on Normal lighting circuits while flagging true Normal vs EDB/CBS
@@ -147,7 +147,7 @@ def _recalc_libreoffice(xlsx_path: Path) -> openpyxl.Workbook:
 def _build_anonymized_tpn_db_pdf(
     out_pdf: Path,
     *,
-    panel_id: str = "DB-G-1L",
+    panel_id: str = "DB-GF-01",
     circuits: list[tuple[str, str, str, str, str, str, str, str, str]] | None = None,
 ) -> Path:
     """Generates an anonymized Excel-exported TPN Lighting DB Load Schedule PDF with multi-row merged headers.
@@ -328,7 +328,7 @@ def test_tpn_db_schedule_multi_row_headers_header_specs_phase_ids_and_compound_c
     assert parse_compound_luminaire_count("SPARE") is None
 
     # 2. Full PDF ingestion of anonymized TPN Lighting DB Load Schedule (verify BOTH default AND pure-Python pypdf fallback!)
-    tpn_pdf = _build_anonymized_tpn_db_pdf(tmp_path / "DB_TPN_Schedule.pdf", panel_id="DB-G-1L")
+    tpn_pdf = _build_anonymized_tpn_db_pdf(tmp_path / "DB_TPN_Schedule.pdf", panel_id="DB-GF-01")
     for force_pure_pypdf in (False, True):
         if force_pure_pypdf:
             monkeypatch.setattr(pdf_text_mod, "HAS_PYPDFIUM2", False)
@@ -337,7 +337,7 @@ def test_tpn_db_schedule_multi_row_headers_header_specs_phase_ids_and_compound_c
         elec_scheds = [s for s in insp.intelligence.schedules if s.schedule_type == "ELECTRICAL_DB"]
         assert len(elec_scheds) == 1, f"Expected 1 ELECTRICAL_DB schedule (pure={force_pure_pypdf}), got: {[(s.schedule_type, s.title, s.headers) for s in insp.intelligence.schedules]}"
         sc = elec_scheds[0]
-        assert "DB-G-1L" in sc.title.upper()
+        assert "DB-GF-01" in sc.title.upper()
         assert len(sc.unparsed_rows) == 0, f"Unexpected unparsed rows (pure={force_pure_pypdf}): {sc.unparsed_rows}"
 
         by_ckt = {c["circuit_no"]: c for c in sc.electrical_circuits}
@@ -347,7 +347,7 @@ def test_tpn_db_schedule_multi_row_headers_header_specs_phase_ids_and_compound_c
         assert len(active_ckts) == 5
         assert len(spare_ckts) == 2
 
-        assert by_ckt["1 R"]["panel_id"] == "DB-G-1L"
+        assert by_ckt["1 R"]["panel_id"] == "DB-GF-01"
         assert by_ckt["1 R"]["conductor_basis"] == "single_core_wire"
         assert by_ckt["1 R"]["core_size_mm2"] == 2.5
         assert by_ckt["1 R"]["points_count"] == 14
@@ -385,7 +385,7 @@ def test_tpn_db_schedule_multi_row_headers_header_specs_phase_ids_and_compound_c
             "status": "MAPPED",
             "discipline": "Electrical",
             "measurement_mode": "raw_length",
-            "panel_id": "DB-G-1L",
+            "panel_id": "DB-GF-01",
             "circuit_no": "1 R",
         }
     }
@@ -575,13 +575,13 @@ def _build_6check_lighting_packet(tmp_path: Path, *, clean: bool) -> dict[str, P
     ops.append(_pdf_text(18.0, 178.0, "20.00 m", 9.0))
     ops.append(_pdf_text(60.0, 392.0, "GROUND FLOOR LIGHTING LAYOUT PLAN - SCALE 1:100", 11.0))
     ops.append(_pdf_text(60.0, 378.0, "ROUTING = 3.20m   MH = 1.20m", 8.5))
-    ops.append(_pdf_text(65.0, 110.0, "NDB-G-1L", 9.0))
-    ops.append(_pdf_text(65.0, 220.0, "EDB-G-1L", 9.0))
+    ops.append(_pdf_text(65.0, 110.0, "NDB-GF-01", 9.0))
+    ops.append(_pdf_text(65.0, 220.0, "EDB-GF-01", 9.0))
     if not clean:
-        ops.append(_pdf_text(148.0, 225.0, "HR TO EDB-G-1L", 8.0))
+        ops.append(_pdf_text(148.0, 225.0, "HR TO EDB-GF-01", 8.0))
     ops.append("EMC\n")
 
-    # Normal Circuit NDB-G-1L / 1 R: drawn continuous from NDB-G-1L (65,110) -> (265,110) = 20.00 m
+    # Normal Circuit NDB-GF-01 / 1 R: drawn continuous from NDB-GF-01 (65,110) -> (265,110) = 20.00 m
     ops.append("/OC /OC_N_WIRE BDC\n0.0 0.35 0.85 RG 0.9 w\n")
     ops.append(_pdf_line(65.0, 110.0, 265.0, 110.0))
     ops.append("EMC\n")
@@ -601,9 +601,9 @@ def _build_6check_lighting_packet(tmp_path: Path, *, clean: bool) -> dict[str, P
         ops.append(_pdf_rect(sx - 1.5, 102.0, 3.0, 3.0, "f"))
     ops.append("EMC\n")
 
-    # Emergency Circuit EDB-G-1L / 1 Y:
-    # Clean: drawn continuous from EDB-G-1L (65,220) -> (265,220) = 20.00 m, 4 fixtures (matches 4 x 1 x 40 = 4)
-    # Defective: stops at x=145 (8.00 m short of EDB-G-1L -> HOMERUN_NOT_DRAWN), 3 fixtures vs 4 in DB (COUNT MISMATCH), and CBS-tagged fixture (SYSTEM_TYPE_MIXING)
+    # Emergency Circuit EDB-GF-01 / 1 Y:
+    # Clean: drawn continuous from EDB-GF-01 (65,220) -> (265,220) = 20.00 m, 4 fixtures (matches 4 x 1 x 40 = 4)
+    # Defective: stops at x=145 (8.00 m short of EDB-GF-01 -> HOMERUN_NOT_DRAWN), 3 fixtures vs 4 in DB (COUNT MISMATCH), and CBS-tagged fixture (SYSTEM_TYPE_MIXING)
     ops.append("/OC /OC_EM_WIRE BDC\n0.85 0.1 0.1 RG 0.9 w\n")
     em_x0 = 65.0 if clean else 145.0
     ops.append(_pdf_line(em_x0, 220.0, 265.0, 220.0))
@@ -637,14 +637,14 @@ def _build_6check_lighting_packet(tmp_path: Path, *, clean: bool) -> dict[str, P
     if not clean:
         # Check #3 defect: active DB circuit 1 B missing on drawing!
         ndb_ckts.append(("1", "B", "10A", "2.5mm2", "LIGHT 5 x 1 x 40", "SW's", "", "", "200"))
-    ndb_pdf = _build_anonymized_tpn_db_pdf(tmp_path / f"NDB_{'clean' if clean else 'defective'}.pdf", panel_id="NDB-G-1L", circuits=ndb_ckts)
+    ndb_pdf = _build_anonymized_tpn_db_pdf(tmp_path / f"NDB_{'clean' if clean else 'defective'}.pdf", panel_id="NDB-GF-01", circuits=ndb_ckts)
 
     # TPN Emergency DB schedule
     edb_ckts = [
         ("1", "Y", "10A", "2.5mm2", "EMERGENCY LIGHT 4 x 1 x 40", "SW's", "", "160", ""),
         ("2", "Y", "10A", "-", "FUTURE LOAD", "", "", "", ""),
     ]
-    edb_pdf = _build_anonymized_tpn_db_pdf(tmp_path / f"EDB_{'clean' if clean else 'defective'}.pdf", panel_id="EDB-G-1L", circuits=edb_ckts)
+    edb_pdf = _build_anonymized_tpn_db_pdf(tmp_path / f"EDB_{'clean' if clean else 'defective'}.pdf", panel_id="EDB-GF-01", circuits=edb_ckts)
 
     sec_ops = (
         "q\n0 0 0 RG 0 0 0 rg 0.5 w\n"
@@ -695,8 +695,8 @@ def _run_packet_cli(
     _ = capsys.readouterr()
     insp = json.loads(insp_path.read_text(encoding="utf-8"))
     elec_scheds = [s for s in insp["intelligence"]["schedules"] if s["schedule_type"] == "ELECTRICAL_DB"]
-    ndb_sid = next(s["schedule_id"] for s in elec_scheds if "NDB-G-1L" in s["title"].upper())
-    edb_sid = next(s["schedule_id"] for s in elec_scheds if "EDB-G-1L" in s["title"].upper())
+    ndb_sid = next(s["schedule_id"] for s in elec_scheds if "NDB-GF-01" in s["title"].upper())
+    edb_sid = next(s["schedule_id"] for s in elec_scheds if "EDB-GF-01" in s["title"].upper())
 
     disps: dict[str, Any] = {lp["name"]: {"status": "EXCLUDED"} for lp in insp["layers_or_classes"]}
     disps["E-LTG-1R-SW"] = {
@@ -707,7 +707,7 @@ def _run_packet_cli(
         "location": "الدور الأرضي" if is_rtl else "Ground Floor",
         "measurement_mode": "electrical_device_drop",
         "electrical_system": "Normal",
-        "panel_id": "NDB-G-1L",
+        "panel_id": "NDB-GF-01",
         "circuit_no": "1 R",
         "routing_elevation_m": 3.20,
         "mounting_elevation_m": 1.20,
@@ -724,7 +724,7 @@ def _run_packet_cli(
         "location": "الدور الأرضي" if is_rtl else "Ground Floor",
         "measurement_mode": "entity_count",
         "electrical_system": "Normal",
-        "panel_id": "NDB-G-1L",
+        "panel_id": "NDB-GF-01",
         "circuit_no": "1 R",
     }
     disps["E-LTG-1R-SCEM"] = {
@@ -736,7 +736,7 @@ def _run_packet_cli(
         "measurement_mode": "entity_count",
         "electrical_system": "Normal",
         "self_contained_emergency": True,
-        "panel_id": "NDB-G-1L",
+        "panel_id": "NDB-GF-01",
         "circuit_no": "1 R",
     }
     disps["E-LTG-1R-WIRE"] = {
@@ -747,7 +747,7 @@ def _run_packet_cli(
         "location": "الدور الأرضي" if is_rtl else "Ground Floor",
         "measurement_mode": "electrical_circuit_wire",
         "schedule_ref": ndb_sid,
-        "panel_id": "NDB-G-1L",
+        "panel_id": "NDB-GF-01",
         "circuit_no": "1 R",
         "electrical_system": "Normal",
         "conductor_basis": "single_core_wire",
@@ -764,7 +764,7 @@ def _run_packet_cli(
         "location": "الدور الأرضي" if is_rtl else "Ground Floor",
         "measurement_mode": "entity_count",
         "electrical_system": "Emergency" if clean else "CBS",  # Planted Check #6 SYSTEM_TYPE_MIXING on defective!
-        "panel_id": "EDB-G-1L",
+        "panel_id": "EDB-GF-01",
         "circuit_no": "1 Y",
     }
     disps["E-LTG-EM1-WIRE"] = {
@@ -775,7 +775,7 @@ def _run_packet_cli(
         "location": "الدور الأرضي" if is_rtl else "Ground Floor",
         "measurement_mode": "electrical_circuit_wire",
         "schedule_ref": edb_sid,
-        "panel_id": "EDB-G-1L",
+        "panel_id": "EDB-GF-01",
         "circuit_no": "1 Y",
         "electrical_system": "Emergency",
         "conductor_basis": "single_core_wire",
@@ -1207,14 +1207,14 @@ def test_negative_guards_non_elec_ref_schedule_ref_bbox_isolation_and_ar_self_co
                 },
                 {
                     "schedule_id": "REF_2_PDF_SCHED_1_1",
-                    "title": "NDB-G-1L",
+                    "title": "NDB-GF-01",
                     "schedule_type": "ELECTRICAL_DB",
                     "bbox": [5.0, 10.0, 200.0, 260.0],  # Separate --ref file bbox overlapping plan DB anchor at (65, 220)!
                     "source_file": "DB_Load_Schedule.pdf",
                     "ref_id": "REF_2",
                     "electrical_circuits": [
                         {
-                            "panel_id": "NDB-G-1L",
+                            "panel_id": "NDB-GF-01",
                             "circuit_no": "1 R",
                             "conductor_basis": "single_core_wire",
                             "parse_status": "PARSED",
@@ -1227,7 +1227,7 @@ def test_negative_guards_non_elec_ref_schedule_ref_bbox_isolation_and_ar_self_co
         },
     }
     texts = [
-        DecodedTextEntity("T1", "PDF_TEXT", "NDB-G-1L", 65.0, 220.0, 3.0, True, False, "unicode"),
+        DecodedTextEntity("T1", "PDF_TEXT", "NDB-GF-01", 65.0, 220.0, 3.0, True, False, "unicode"),
     ]
     items_by_layer = {
         "E-NDB-WIRE": [ExtractedGeomItem("W1", "W1", "E-NDB-WIRE", "PDF_LINE", "curve_or_line", line, line.length, 0.0, False)],
@@ -1238,7 +1238,7 @@ def test_negative_guards_non_elec_ref_schedule_ref_bbox_isolation_and_ar_self_co
             "status": "MAPPED",
             "discipline": "أعمال كهربائية",
             "measurement_mode": "entity_count",
-            "panel_id": "NDB-G-1L",
+            "panel_id": "NDB-GF-01",
             "circuit_no": "1 R",
             "title": "كشاف طوارئ ببطارية مدمجة",
         },
@@ -1247,7 +1247,7 @@ def test_negative_guards_non_elec_ref_schedule_ref_bbox_isolation_and_ar_self_co
             "discipline": "أعمال كهربائية",
             "measurement_mode": "electrical_circuit_wire",
             "schedule_ref": "REF_2_PDF_SCHED_1_1",
-            "panel_id": "NDB-G-1L",
+            "panel_id": "NDB-GF-01",
             "circuit_no": "1 R",
             "electrical_system": "Normal",
             "linked_fixture_layers": ["E-NDB-AR-SCEM"],
@@ -1267,7 +1267,7 @@ def test_negative_guards_non_elec_ref_schedule_ref_bbox_isolation_and_ar_self_co
     # Arabic self-contained emergency luminaire on Normal circuit MUST NOT trigger SYSTEM_TYPE_MIXING!
     assert "SYSTEM_TYPE_MIXING" not in codes
     assert qa_rep["pre_delivery_validation"]["self_contained_emergency_permitted_count"] >= 1
-    # --ref bbox [5,10,200,260] MUST NOT mask primary plan anchor 'NDB-G-1L' at (65, 220) -> HOMERUN_NOT_DRAWN detected!
+    # --ref bbox [5,10,200,260] MUST NOT mask primary plan anchor 'NDB-GF-01' at (65, 220) -> HOMERUN_NOT_DRAWN detected!
     assert any(f["sub_code"] == "HOMERUN_NOT_DRAWN" for f in qa_rep["flags"])
 
 
@@ -1284,7 +1284,7 @@ def test_review_fix_1_db_schedule_unextracted_ignores_legends_and_revision_block
             "status": "MAPPED",
             "discipline": "Electrical",
             "measurement_mode": "entity_count",
-            "panel_id": "NDB-G-1L",
+            "panel_id": "NDB-GF-01",
             "circuit_no": "1 R",
         },
         "E-LTG-WIRE": {
@@ -1292,7 +1292,7 @@ def test_review_fix_1_db_schedule_unextracted_ignores_legends_and_revision_block
             "discipline": "Electrical",
             "measurement_mode": "electrical_circuit_wire",
             "schedule_ref": "REF_1_DB",
-            "panel_id": "NDB-G-1L",
+            "panel_id": "NDB-GF-01",
             "circuit_no": "1 R",
             "electrical_system": "Normal",
             "linked_fixture_layers": ["E-LTG-FIX"],
@@ -1304,13 +1304,13 @@ def test_review_fix_1_db_schedule_unextracted_ignores_legends_and_revision_block
             "schedules": [
                 {
                     "schedule_id": "REF_1_DB",
-                    "title": "NDB-G-1L LOAD SCHEDULE",
+                    "title": "NDB-GF-01 LOAD SCHEDULE",
                     "schedule_type": "ELECTRICAL_DB",
                     "source_file": "DB_Load_Schedule.pdf",
                     "ref_id": "REF_1",
                     "electrical_circuits": [
                         {
-                            "panel_id": "NDB-G-1L",
+                            "panel_id": "NDB-GF-01",
                             "circuit_no": "1 R",
                             "conductor_basis": "single_core_wire",
                             "parse_status": "PARSED",
@@ -1361,10 +1361,10 @@ def test_review_fix_2_system_mixing_catches_db_conflict_and_standalone_fixture_l
     from openqto.electrical import extract_electrical_db_circuits
     from openqto.models import ExtractedSchedule
 
-    # Trigger (a): NDB-G-1L with unmapped CBS circuit 1 Y -> extract_electrical_db_circuits marks CONFLICT -> Check #6 flags it
+    # Trigger (a): NDB-GF-01 with unmapped CBS circuit 1 Y -> extract_electrical_db_circuits marks CONFLICT -> Check #6 flags it
     sc_conflict = ExtractedSchedule(
         schedule_id="DB_CONFLICT_S1",
-        title="NDB-G-1L",
+        title="NDB-GF-01",
         schedule_type="ELECTRICAL_DB",
         headers=["CIR.", "PHASE", "RCBO 2P (AMPS)", "WIRE SIZE (mm2) CU/PVC", "DESCRIPTION"],
         rows=[
@@ -1397,7 +1397,7 @@ def test_review_fix_2_system_mixing_catches_db_conflict_and_standalone_fixture_l
                 "status": "MAPPED",
                 "discipline": "Electrical",
                 "measurement_mode": "electrical_circuit_wire",
-                "panel_id": "NDB-G-1L",
+                "panel_id": "NDB-GF-01",
                 "circuit_no": "1 R",
                 "electrical_system": "Normal",
             }
@@ -1411,7 +1411,7 @@ def test_review_fix_2_system_mixing_catches_db_conflict_and_standalone_fixture_l
     assert chk6_a["status"] == "ACTION REQUIRED"
     assert any(f["code"] == "SYSTEM_TYPE_MIXING" and f["circuit_no"] == "1 Y" for f in qa_a["flags"])
 
-    # Trigger (b): Standalone fixture/drop layer (no circuit_wire_layers) tagged CBS on Emergency DB circuit EDB-G-1L/1 Y
+    # Trigger (b): Standalone fixture/drop layer (no circuit_wire_layers) tagged CBS on Emergency DB circuit EDB-GF-01/1 Y
     fix_g = box(2.0, 2.0, 3.0, 3.0)
     qa_b, _, _ = reconcile_plan_vs_db_schedules(
         inspection_dict={
@@ -1419,11 +1419,11 @@ def test_review_fix_2_system_mixing_catches_db_conflict_and_standalone_fixture_l
                 "schedules": [
                     {
                         "schedule_id": "EDB_S1",
-                        "title": "EDB-G-1L",
+                        "title": "EDB-GF-01",
                         "schedule_type": "ELECTRICAL_DB",
                         "electrical_circuits": [
                             {
-                                "panel_id": "EDB-G-1L",
+                                "panel_id": "EDB-GF-01",
                                 "circuit_no": "1 Y",
                                 "conductor_basis": "single_core_wire",
                                 "parse_status": "PARSED",
@@ -1441,7 +1441,7 @@ def test_review_fix_2_system_mixing_catches_db_conflict_and_standalone_fixture_l
                 "status": "MAPPED",
                 "discipline": "Electrical",
                 "measurement_mode": "electrical_device_drop",
-                "panel_id": "EDB-G-1L",
+                "panel_id": "EDB-GF-01",
                 "circuit_no": "1 Y",
                 "electrical_system": "CBS",
             }

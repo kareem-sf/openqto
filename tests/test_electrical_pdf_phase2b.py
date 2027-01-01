@@ -238,31 +238,31 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
     Ground truth (1:100 scale -> unit_scale_to_m = 0.100, i.e., 10 mm paper = 1.00 m real):
     - Symbols:
       * SYM_L01 (6 total): 3 in Wing 1 on solid Normal 1R (0 deg, 90 deg, +45 deg) + 2 on shared-trunk + 1 orphan (Check #1).
-      * SYM_D01 (3 total): circular downlights in Wing 1 on exploded-dash Emergency 1R/EDB-G-01.
+      * SYM_D01 (3 total): circular downlights in Wing 1 on exploded-dash Emergency 1R/EDB-GF-01.
       * SYM_D02 (2 total): identical-shape circular downlights in Wing 2 on solid Normal 1Y (Check #5: DB says 4 pts!).
-      * SYM_D03 (2 total): identical-shape circular downlights (self-contained battery emergency on Normal 1R/DB-G-1L, permitted!).
+      * SYM_D03 (2 total): identical-shape circular downlights (self-contained battery emergency on Normal 1R/DB-GF-01, permitted!).
       * SYM_U01 (2 total): untagged linear battens on boundary short tag 3B.
     - Drawn Inter-Fixture Circuits (exact CAD lengths):
-      * DB-G-1L / 1R (Normal solid, short tag "1R" in Wing 1):
+      * DB-GF-01 / 1R (Normal solid, short tag "1R" in Wing 1):
         (50,150)->(90,150)->(90,190)->(110,190) = 40 + 40 + 20 = 100.0 mm = 10.00 m exact! (Plus homerun arrow at (50,150), 0.00 m added).
         Also connects the 2 D03 self-contained luminaires? Keep 1R connecting 3 L01 + 2 D03 = 5 pts (DB = 5 pts -> matches!)
         Actually let's wire:
           (50,150) [L01@0deg] -> (90,150) [L01@90deg] -> (90,190) [L01@+45deg] -> (110,190) [D03] -> (130,190) [D03]
           Wait: total length = 40 + 40 + 20 + 20 = 120.0 mm = 12.00 m exact (5 luminaires: 3 L01 + 2 D03)!
-      * EDB-G-01 / 1R (Emergency exploded-dash, explicit rotated +45 deg tag "1R/EDB-G-01"):
+      * EDB-GF-01 / 1R (Emergency exploded-dash, explicit rotated +45 deg tag "1R/EDB-GF-01"):
         (50,105) [D01] -> (90,105) [D01] -> (130,105) [D01] = 80.0 mm = 8.00 m exact!
         Plus terminal homerun arrow at (48,105) + "CONDUIT UP" callout near (131,105) -> 0.00 m added!
-      * DB-G-2L / 1Y (Normal solid, short tag "1Y" in Wing 2):
+      * DB-GF-02 / 1Y (Normal solid, short tag "1Y" in Wing 2):
         (250,150) [D02] -> (300,150) [D02] = 50.0 mm = 5.00 m exact! (2 pts on plan vs 4 pts in DB -> Check #5 mismatch!)
-      * EDB-G-01 / 2R (Planted Check #6 SYSTEM_TYPE_MIXING):
-        Solid Normal wire in Wing 1 tagged "2R/EDB-G-01" connecting 2 L01? Let's use 2 dedicated D04 fixtures (240? No, Wing 1 at (60,70)->(90,70) = 3.00 m) so Check #6 fires SYSTEM_TYPE_MIXING cleanly!
+      * EDB-GF-01 / 2R (Planted Check #6 SYSTEM_TYPE_MIXING):
+        Solid Normal wire in Wing 1 tagged "2R/EDB-GF-01" connecting 2 L01? Let's use 2 dedicated D04 fixtures (240? No, Wing 1 at (60,70)->(90,70) = 3.00 m) so Check #6 fires SYSTEM_TYPE_MIXING cleanly!
       * Shared-trunk ambiguity (AMBIGUOUS_CIRCUIT_ASSIGNMENT, 0.00 m):
-        Solid wire (120,70)->(160,70) with BOTH tags "2R/DB-G-1L" and "2Y/DB-G-1L" -> quarantined at 0.00 m!
+        Solid wire (120,70)->(160,70) with BOTH tags "2R/DB-GF-01" and "2Y/DB-GF-01" -> quarantined at 0.00 m!
       * Zone-boundary ambiguity (AMBIGUOUS_BOUNDARY -> AMBIGUOUS_CIRCUIT_ASSIGNMENT, 0.00 m):
         Thick 0.65 mm zone divider at x = 200 mm (y=40..240); solid wire (190,215)->(210,215) connecting 2 untagged battens
         with short tag "3B" right at (200,218) straddling the zone divider -> quarantined at 0.00 m!
       * Orphan L01 fixture at (320,75) with zero connected wire -> Check #1 UNASSIGNED_SYMBOL!
-      * Missing DB circuit DB-G-1L / 3R in schedule absent from plan -> Check #3 MISSING_PLAN_CIRCUIT!
+      * Missing DB circuit DB-GF-01 / 3R in schedule absent from plan -> Check #3 MISSING_PLAN_CIRCUIT!
     """
     s: list[str] = []
 
@@ -284,13 +284,13 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
     s.append("0 0 0 RG 1.85 w\n")
     s.append(_pdf_line(200, 42, 200, 238))
     s.append("0 0 0 rg\n")
-    s.append(_pdf_text(60, 226, "ZONE 1 - DB-G-1L / EDB-G-01", size=7.5))
-    s.append(_pdf_text(255, 226, "ZONE 2 - DB-G-2L", size=7.5))
+    s.append(_pdf_text(60, 226, "ZONE 1 - DB-GF-01 / EDB-GF-01", size=7.5))
+    s.append(_pdf_text(255, 226, "ZONE 2 - DB-GF-02", size=7.5))
 
     # 4. Pure-black electrical foreground (lw = 0.20 mm = 0.57 pt)
     s.append("0 0 0 RG 0 0 0 rg 0.57 w\n")
 
-    # 4A. Circuit DB-G-1L / 1R (Normal solid, 12.00 m exact, 3 rotated L01 + 2 self-contained D03)
+    # 4A. Circuit DB-GF-01 / 1R (Normal solid, 12.00 m exact, 3 rotated L01 + 2 self-contained D03)
     s.append(_pdf_rot_rect(50, 150, 6.0, 2.4, 0.0))
     s.append(_pdf_text(50, 154, "L01", size=5.5))
     s.append(_pdf_rot_rect(90, 150, 6.0, 2.4, 90.0))
@@ -307,7 +307,7 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
     s.append(_pdf_triangle(41.5, 150, 180.0))
     s.append(_pdf_text(38, 153.5, "1R", size=6.0))
 
-    # 4B. Circuit EDB-G-01 / 1R (Exploded-dash Emergency, 0 PDF `d` ops, 8.00 m exact, 3 D01 downlights)
+    # 4B. Circuit EDB-GF-01 / 1R (Exploded-dash Emergency, 0 PDF `d` ops, 8.00 m exact, 3 D01 downlights)
     s.append(_pdf_circle(50, 105, 1.8))
     s.append(_pdf_text(50, 108.5, "D01", size=5.5))
     s.append(_pdf_circle(90, 105, 1.8))
@@ -315,13 +315,13 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
     s.append(_pdf_circle(130, 105, 1.8))
     s.append(_pdf_text(130, 108.5, "D01", size=5.5))
     s.append(_pdf_exploded_dashed_polyline([(50, 105), (90, 105), (130, 105)], dash_mm=1.6, gap_mm=1.4))
-    # Homerun arrow at left + rotated +45 deg explicit tag "1R/EDB-G-01" + "CONDUIT UP" at right
+    # Homerun arrow at left + rotated +45 deg explicit tag "1R/EDB-GF-01" + "CONDUIT UP" at right
     s.append(_pdf_exploded_dashed_polyline([(42, 105), (50, 105)], dash_mm=1.6, gap_mm=1.4))
     s.append(_pdf_triangle(40.5, 105, 180.0))
-    s.append(_pdf_text(36, 108.5, "1R/EDB-G-01", size=6.0, deg=45.0))
+    s.append(_pdf_text(36, 108.5, "1R/EDB-GF-01", size=6.0, deg=45.0))
     s.append(_pdf_text(133, 103, "CONDUIT UP", size=5.5))
 
-    # 4C. Circuit DB-G-2L / 1Y (Normal solid in Wing 2, 5.00 m exact, 2 D02 downlights vs 4 in DB -> Check #5 mismatch)
+    # 4C. Circuit DB-GF-02 / 1Y (Normal solid in Wing 2, 5.00 m exact, 2 D02 downlights vs 4 in DB -> Check #5 mismatch)
     s.append(_pdf_circle(250, 150, 1.8))
     s.append(_pdf_text(250, 153.5, "D02", size=5.5))
     s.append(_pdf_circle(300, 150, 1.8))
@@ -331,13 +331,13 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
     s.append(_pdf_triangle(241.5, 150, 180.0))
     s.append(_pdf_text(238, 153.5, "1Y", size=6.0))
 
-    # 4D. Planted Check #6 SYSTEM_TYPE_MIXING: solid Normal wire explicitly tagged "2R/EDB-G-01"
+    # 4D. Planted Check #6 SYSTEM_TYPE_MIXING: solid Normal wire explicitly tagged "2R/EDB-GF-01"
     s.append(_pdf_rot_rect(55, 70, 6.0, 2.4, 0.0))
     s.append(_pdf_text(55, 74, "L01", size=5.5))
     s.append(_pdf_rot_rect(85, 70, 6.0, 2.4, 0.0))
     s.append(_pdf_text(85, 74, "L01", size=5.5))
     s.append(_pdf_line(55, 70, 85, 70))
-    s.append(_pdf_text(66, 65, "2R/EDB-G-01", size=6.0))
+    s.append(_pdf_text(66, 65, "2R/EDB-GF-01", size=6.0))
 
     # 4E. Planted shared-trunk ambiguity (AMBIGUOUS_CIRCUIT_ASSIGNMENT, 0.00 m guessed)
     s.append(_pdf_rot_rect(125, 70, 6.0, 2.4, 0.0))
@@ -347,10 +347,10 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
     s.append(_pdf_line(125, 70, 165, 70))
     s.append(_pdf_line(125, 70, 125, 62))
     s.append(_pdf_triangle(125, 60.5, -90.0))
-    s.append(_pdf_text(119, 58, "2R/DB-G-1L", size=5.5))
+    s.append(_pdf_text(119, 58, "2R/DB-GF-01", size=5.5))
     s.append(_pdf_line(165, 70, 165, 62))
     s.append(_pdf_triangle(165, 60.5, -90.0))
-    s.append(_pdf_text(161, 58, "2Y/DB-G-1L", size=5.5))
+    s.append(_pdf_text(161, 58, "2Y/DB-GF-01", size=5.5))
 
     # 4F. Planted zone-boundary short tag "3B" straddling x=200 divider + 2 untagged linear battens (SYM_U01)
     s.append(_pdf_rot_rect(185, 212, 8.0, 1.6, 0.0))
@@ -364,7 +364,7 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
 
     plan_pdf = _write_flat_pdf(tmp_path / "Flattened_MultiWing_Lighting.pdf", 420.0, 297.0, "".join(s))
 
-    # 5. Matching TPN DB Load Schedule PDF (3 schedules: DB-G-1L, DB-G-2L, EDB-G-01)
+    # 5. Matching TPN DB Load Schedule PDF (3 schedules: DB-GF-01, DB-GF-02, EDB-GF-01)
     db_stream = (
         _draw_pdf_table(
             15.0,
@@ -379,7 +379,7 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
                 ["3 R", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 1 Store Missing", "3"],
                 ["4 R", "1P 10A RCBO", "-", "SPARE", "0"],
             ],
-            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-G-1L (NORMAL)",
+            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-GF-01 (NORMAL)",
         )
         + _draw_pdf_table(
             15.0,
@@ -391,7 +391,7 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
                 ["1 Y", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 2 Corridor", "4"],
                 ["2 B", "1P 10A RCBO", "-", "SPARE", "0"],
             ],
-            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-G-2L (NORMAL)",
+            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-GF-02 (NORMAL)",
         )
         + _draw_pdf_table(
             15.0,
@@ -403,7 +403,7 @@ def _build_calibrated_multi_wing_flattened_packet(tmp_path: Path) -> dict[str, P
                 ["1 R", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Emergency Wing 1 Exit Path", "3"],
                 ["2 R", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Emergency Wing 1 South", "2"],
             ],
-            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - EDB-G-01 (EMERGENCY)",
+            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - EDB-GF-01 (EMERGENCY)",
         )
     )
     db_pdf = _write_flat_pdf(tmp_path / "DB_Schedules_MultiWing.pdf", 210.0, 297.0, db_stream)
@@ -488,17 +488,17 @@ def test_rotated_baseline_45deg_and_90deg_circuit_tag_reassembly_dual_engines(tm
     """Verifies +/-45 deg and 90 deg fragmented Tm circuit/DB tags reassemble intact in pypdfium2 AND pypdf fallback."""
     # Emit fragmented rotated baseline spans along +45 deg, -45 deg, and 90 deg
     s = ["0 0 0 rg\n"]
-    # +45 deg fragmented "3B/" + "EDB-G" + "-02"
+    # +45 deg fragmented "3B/" + "EDB-GF" + "-02"
     c45 = math.cos(math.radians(45.0))
     s45 = math.sin(math.radians(45.0))
     s.append(_pdf_text(40.0, 40.0, "3B/", size=7.0, deg=45.0))
-    s.append(_pdf_text(40.0 + 3.8 * c45, 40.0 + 3.8 * s45, "EDB-G", size=7.0, deg=45.0))
-    s.append(_pdf_text(40.0 + 11.4 * c45, 40.0 + 11.4 * s45, "-02", size=7.0, deg=45.0))
-    # -45 deg fragmented "4Y/" + "DB-G-2L"
+    s.append(_pdf_text(40.0 + 3.8 * c45, 40.0 + 3.8 * s45, "EDB-GF", size=7.0, deg=45.0))
+    s.append(_pdf_text(40.0 + 12.6 * c45, 40.0 + 12.6 * s45, "-02", size=7.0, deg=45.0))
+    # -45 deg fragmented "4Y/" + "DB-GF-02"
     s.append(_pdf_text(120.0, 120.0, "4Y/", size=7.0, deg=-45.0))
-    s.append(_pdf_text(120.0 + 3.8 * c45, 120.0 - 3.8 * s45, "DB-G-2L", size=7.0, deg=-45.0))
-    # 90 deg intact vertical tag "1R/EDB-G-01"
-    s.append(_pdf_text(180.0, 60.0, "1R/EDB-G-01", size=7.0, deg=90.0))
+    s.append(_pdf_text(120.0 + 3.8 * c45, 120.0 - 3.8 * s45, "DB-GF-02", size=7.0, deg=-45.0))
+    # 90 deg intact vertical tag "1R/EDB-GF-01"
+    s.append(_pdf_text(180.0, 60.0, "1R/EDB-GF-01", size=7.0, deg=90.0))
 
     pdf_p = _write_flat_pdf(tmp_path / "Rotated_Tags.pdf", 250.0, 200.0, "".join(s))
     reader = PdfReader(str(pdf_p))
@@ -509,9 +509,9 @@ def test_rotated_baseline_45deg_and_90deg_circuit_tag_reassembly_dual_engines(tm
 
     for label, spans in (("main_engine", spans_main), ("pypdf_fallback", spans_pypdf)):
         texts = [sp.text.replace(" ", "").upper() for sp in spans]
-        assert any("3B/EDB-G-02" in t for t in texts), f"{label} missed +45 deg tag: {texts}"
-        assert any("4Y/DB-G-2L" in t for t in texts), f"{label} missed -45 deg tag: {texts}"
-        assert any("1R/EDB-G-01" in t for t in texts), f"{label} missed 90 deg tag: {texts}"
+        assert any("3B/EDB-GF-02" in t for t in texts), f"{label} missed +45 deg tag: {texts}"
+        assert any("4Y/DB-GF-02" in t for t in texts), f"{label} missed -45 deg tag: {texts}"
+        assert any("1R/EDB-GF-01" in t for t in texts), f"{label} missed 90 deg tag: {texts}"
         for sp in spans:
             assert sp.x1_mm >= sp.x0_mm and sp.y1_mm >= sp.y0_mm
 
@@ -536,7 +536,7 @@ def test_calibrated_multi_wing_flattened_lighting_pdf_symbols_circuits_and_6chec
         schedules=db_insp.intelligence.schedules,
         legend_schedules=leg_insp.intelligence.schedules,
         unit_scale_to_m=0.100,
-        confirmed_zone_bindings={"ZONE_1": "DB-G-1L", "ZONE_2": "DB-G-2L"},
+        confirmed_zone_bindings={"ZONE_1": "DB-GF-01", "ZONE_2": "DB-GF-02"},
     )
     assert disc.active is True
     assert disc.discovery_mode == "LEGEND_ANCHORED"
@@ -556,23 +556,23 @@ def test_calibrated_multi_wing_flattened_lighting_pdf_symbols_circuits_and_6chec
     assert total_lum == 17
 
     # 2. Drawn circuit tracing accuracy: <= 0.50% length error on BOTH solid Normal and exploded-dash Emergency!
-    # Unambiguous DB-G-1L / 1 R (12.00 m + 0.70 m homerun stub = 12.70 m drawn)
-    c_1r = next(c for c in disc.traced_circuits if c.panel_id == "DB-G-1L" and c.circuit_no == "1 R" and not c.is_ambiguous)
+    # Unambiguous DB-GF-01 / 1 R (12.00 m + 0.70 m homerun stub = 12.70 m drawn)
+    c_1r = next(c for c in disc.traced_circuits if c.panel_id == "DB-GF-01" and c.circuit_no == "1 R" and not c.is_ambiguous)
     assert c_1r.wire_style == "SOLID"
     assert c_1r.fixture_count == 5  # 3 L01 + 2 D03
     assert c_1r.has_homerun_arrow is True
     assert abs(c_1r.drawn_length_m - 12.70) / 12.70 <= 0.005, f"Solid 1 R length drift: {c_1r.drawn_length_m}"
 
-    # Unambiguous EDB-G-01 / 1 R (exploded-dash Emergency, 0 PDF d-ops! 8.00 m + 0.80 m stub = 8.80 m)
-    c_em = next(c for c in disc.traced_circuits if c.panel_id == "EDB-G-01" and c.circuit_no == "1 R" and not c.is_ambiguous)
+    # Unambiguous EDB-GF-01 / 1 R (exploded-dash Emergency, 0 PDF d-ops! 8.00 m + 0.80 m stub = 8.80 m)
+    c_em = next(c for c in disc.traced_circuits if c.panel_id == "EDB-GF-01" and c.circuit_no == "1 R" and not c.is_ambiguous)
     assert c_em.wire_style == "DASHED"
     assert c_em.fixture_count == 3  # 3 D01
     assert c_em.has_homerun_arrow is True
     assert c_em.has_conduit_up_stub is True
     assert abs(c_em.drawn_length_m - 8.80) / 8.80 <= 0.005, f"Exploded-dash Emergency length drift: {c_em.drawn_length_m}"
 
-    # Unambiguous DB-G-2L / 1 Y (5.00 m + 0.70 m stub = 5.70 m, 2 D02 vs 4 in DB)
-    c_1y = next(c for c in disc.traced_circuits if c.panel_id == "DB-G-2L" and c.circuit_no == "1 Y" and not c.is_ambiguous)
+    # Unambiguous DB-GF-02 / 1 Y (5.00 m + 0.70 m stub = 5.70 m, 2 D02 vs 4 in DB)
+    c_1y = next(c for c in disc.traced_circuits if c.panel_id == "DB-GF-02" and c.circuit_no == "1 Y" and not c.is_ambiguous)
     assert c_1y.fixture_count == 2
     assert abs(c_1y.drawn_length_m - 5.70) / 5.70 <= 0.005
 
@@ -809,7 +809,7 @@ def test_phase2b_end_to_end_en_and_arabic_rtl_excel_libreoffice_and_zip_proofs(
             "flattened_pdf_electrical": {
                 "enabled": True,
                 "gallery_confirmed": True,
-                "zone_db_bindings": {"ZONE_1": "DB-G-1L", "ZONE_2": "DB-G-2L"},
+                "zone_db_bindings": {"ZONE_1": "DB-GF-01", "ZONE_2": "DB-GF-02"},
                 "auto_emit_symbol_counts": True,
                 "auto_emit_traced_circuits": True,
             },
@@ -971,7 +971,7 @@ def test_legend_anchor_rejects_db_and_section_and_enforces_strict_eitl_gallery(
     """Regressions #1 & #7: DB/Section/unmatched refs stay VISUAL_GALLERY; gallery_confirmed requires STRICT_EITL."""
     pkt = _build_calibrated_multi_wing_flattened_packet(tmp_path)
 
-    # 1. --ref DB schedule explicitly titled "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-G-1L"
+    # 1. --ref DB schedule explicitly titled "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-GF-01"
     ltg_db_stream = _draw_pdf_table(
         15.0,
         265.0,
@@ -982,7 +982,7 @@ def test_legend_anchor_rejects_db_and_section_and_enforces_strict_eitl_gallery(
             ["1", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 1", "5"],
             ["1 R", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 1 Lighting", "5"],
         ],
-        "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-G-1L",
+        "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-GF-01",
     )
     ltg_db_pdf = _write_flat_pdf(tmp_path / "Lighting_DB_Schedule.pdf", 210.0, 297.0, ltg_db_stream)
 
@@ -1068,7 +1068,7 @@ def test_legend_anchor_rejects_db_and_section_and_enforces_strict_eitl_gallery(
         legend_schedules=[
             {
                 "schedule_type": "ELECTRICAL_DB",
-                "title": "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-G-1L",
+                "title": "LIGHTING DISTRIBUTION BOARD SCHEDULE - DB-GF-01",
                 "headers": ["CKT NO", "LOAD DESCRIPTION"],
                 "rows": [{"CKT NO": "1", "LOAD DESCRIPTION": "Normal Wing 1"}],
             }
@@ -1094,9 +1094,9 @@ def test_unconfirmed_multi_db_short_tag_emits_zero_calculated_wire_or_cpc(
         "0 0 0 RG 1.85 w\n",
         _pdf_line(200, 40, 200, 240),
         "0 0 0 rg\n",
-        _pdf_text(55, 225, "ZONE 1 - DB-G-1L", size=7.5),
-        _pdf_text(255, 225, "ZONE 2 - DB-G-2L", size=7.5),
-        # Circuit in ZONE 1 with UNCONFIRMED short tag "2R" (DB-G-1L has 2R=SPARE; DB-G-2L has 2R=active 4x1C 4.0mm2)
+        _pdf_text(55, 225, "ZONE 1 - DB-GF-01", size=7.5),
+        _pdf_text(255, 225, "ZONE 2 - DB-GF-02", size=7.5),
+        # Circuit in ZONE 1 with UNCONFIRMED short tag "2R" (DB-GF-01 has 2R=SPARE; DB-GF-02 has 2R=active 4x1C 4.0mm2)
         "0 0 0 RG 0 0 0 rg 0.57 w\n",
         _pdf_circle(60, 150, 1.8),
         _pdf_text(60, 153.5, "D01", size=5.5),
@@ -1120,7 +1120,7 @@ def test_unconfirmed_multi_db_short_tag_emits_zero_calculated_wire_or_cpc(
                 ["1 R", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 1 Office", "2"],
                 ["2 R", "1P 10A RCBO", "-", "SPARE", "0"],
             ],
-            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-G-1L (NORMAL)",
+            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-GF-01 (NORMAL)",
         )
         + _draw_pdf_table(
             15.0,
@@ -1132,7 +1132,7 @@ def test_unconfirmed_multi_db_short_tag_emits_zero_calculated_wire_or_cpc(
                 ["1 Y", "1P 10A RCBO", "2x1C 2.5mm2 + 1x2.5mm2 CPC", "Normal Wing 2 Lobby", "2"],
                 ["2 R", "1P 16A RCBO", "4x1C 4.0mm2 + 1x4.0mm2 CPC", "Normal Wing 2 Lighting", "2"],
             ],
-            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-G-2L (NORMAL)",
+            "ELECTRICAL DISTRIBUTION BOARD SCHEDULE - DB-GF-02 (NORMAL)",
         )
     )
     db_pdf = _write_flat_pdf(tmp_path / "Unconf_ShortTag_DB.pdf", 210.0, 297.0, db_stream)
@@ -1200,22 +1200,22 @@ def test_open_space_x_crossing_4_segments_stays_two_separate_circuits(tmp_path: 
     s: list[str] = [
         "0 0 0 RG 0 0 0 rg 0.57 w\n",
         _pdf_text(20, 220, "LIGHTING LAYOUT - SCALE 1:100", size=9.0),
-        # Horizontal circuit 1R/DB-G-1L: (50,100) -> (100,100) -> (150,100) = 100 mm = 10.0 m
+        # Horizontal circuit 1R/DB-GF-01: (50,100) -> (100,100) -> (150,100) = 100 mm = 10.0 m
         _pdf_circle(50, 100, 1.8),
         _pdf_text(50, 104, "D01", size=5.5),
         _pdf_circle(150, 100, 1.8),
         _pdf_text(150, 104, "D01", size=5.5),
         _pdf_line(50, 100, 100, 100),
         _pdf_line(100, 100, 150, 100),
-        _pdf_text(62, 95, "1R/DB-G-1L", size=5.5),
-        # Vertical circuit 1Y/DB-G-1L: (100,50) -> (100,100) -> (100,150) = 100 mm = 10.0 m (4 segments meet at (100,100))
+        _pdf_text(62, 95, "1R/DB-GF-01", size=5.5),
+        # Vertical circuit 1Y/DB-GF-01: (100,50) -> (100,100) -> (100,150) = 100 mm = 10.0 m (4 segments meet at (100,100))
         _pdf_circle(100, 50, 1.8),
         _pdf_text(104, 50, "D02", size=5.5),
         _pdf_circle(100, 150, 1.8),
         _pdf_text(104, 150, "D02", size=5.5),
         _pdf_line(100, 50, 100, 100),
         _pdf_line(100, 100, 100, 150),
-        _pdf_text(103, 128, "1Y/DB-G-1L", size=5.5, deg=90.0),
+        _pdf_text(103, 128, "1Y/DB-GF-01", size=5.5, deg=90.0),
     ]
     pdf_p = _write_flat_pdf(tmp_path / "X_Crossing_4Seg.pdf", 250.0, 250.0, "".join(s))
     ad = PDFAdapter([pdf_p])
@@ -1229,9 +1229,9 @@ def test_open_space_x_crossing_4_segments_stays_two_separate_circuits(tmp_path: 
     )
     assert all(not c.is_ambiguous for c in disc.traced_circuits)
     by_tag = {(c.panel_id, c.circuit_no): c for c in disc.traced_circuits}
-    assert ("DB-G-1L", "1 R") in by_tag and ("DB-G-1L", "1 Y") in by_tag
-    assert abs(by_tag[("DB-G-1L", "1 R")].drawn_length_m - 10.0) <= 0.05
-    assert abs(by_tag[("DB-G-1L", "1 Y")].drawn_length_m - 10.0) <= 0.05
+    assert ("DB-GF-01", "1 R") in by_tag and ("DB-GF-01", "1 Y") in by_tag
+    assert abs(by_tag[("DB-GF-01", "1 R")].drawn_length_m - 10.0) <= 0.05
+    assert abs(by_tag[("DB-GF-01", "1 Y")].drawn_length_m - 10.0) <= 0.05
 
 
 def test_monochrome_black_normal_homerun_stub_never_merges_with_emergency_dashed(tmp_path: Path) -> None:
@@ -1252,10 +1252,10 @@ def test_monochrome_black_normal_homerun_stub_never_merges_with_emergency_dashed
         _pdf_line(60, 120, 106, 120),
         _pdf_line(54, 120, 60, 120),
         _pdf_triangle(52.5, 120, 180.0),
-        _pdf_text(44, 124, "1R/DB-G-1L", size=5.5),
+        _pdf_text(44, 124, "1R/DB-GF-01", size=5.5),
         # Emergency DASHED circuit (8.6 m exploded-dash) touching the same fixture (60,120)
         _pdf_exploded_dashed_polyline([(60, 120), (60, 34)], dash_mm=1.6, gap_mm=1.4),
-        _pdf_text(63, 68, "1R/EDB-G-01", size=5.5, deg=90.0),
+        _pdf_text(63, 68, "1R/EDB-GF-01", size=5.5, deg=90.0),
         # Second monochrome shared fixture pair with UNQUALIFIED short tag "3R" (tests 1-edge guard without explicit DB!)
         _pdf_circle(160, 180, 1.8),
         _pdf_text(163, 183, "D01", size=5.5),
@@ -1268,7 +1268,7 @@ def test_monochrome_black_normal_homerun_stub_never_merges_with_emergency_dashed
         _pdf_triangle(152.5, 180, 180.0),
         _pdf_text(147, 184, "3R", size=5.5),
         _pdf_exploded_dashed_polyline([(160, 180), (160, 150)], dash_mm=1.6, gap_mm=1.4),
-        _pdf_text(163, 158, "3R/EDB-G-01", size=5.5, deg=90.0),
+        _pdf_text(163, 158, "3R/EDB-GF-01", size=5.5, deg=90.0),
         # Also verify an isolated 1-edge short (5 mm) dark emergency arrow stub on a DASHED-only fixture still attaches cleanly!
         _pdf_circle(160, 110, 1.8),
         _pdf_text(160, 114, "D03", size=5.5),
@@ -1277,7 +1277,7 @@ def test_monochrome_black_normal_homerun_stub_never_merges_with_emergency_dashed
         _pdf_exploded_dashed_polyline([(160, 110), (200, 110)], dash_mm=1.6, gap_mm=1.4),
         _pdf_line(155, 110, 160, 110),
         _pdf_triangle(153.5, 110, 180.0),
-        _pdf_text(145, 115, "2R/EDB-G-01", size=5.5),
+        _pdf_text(145, 115, "2R/EDB-GF-01", size=5.5),
     ]
     pdf_p = _write_flat_pdf(tmp_path / "Monochrome_Shared_Fixture.pdf", 250.0, 250.0, "".join(s))
     ad = PDFAdapter([pdf_p])
@@ -1291,16 +1291,16 @@ def test_monochrome_black_normal_homerun_stub_never_merges_with_emergency_dashed
     )
     assert all(not c.is_ambiguous for c in disc.traced_circuits)
     by_tag = {(c.panel_id, c.circuit_no): c for c in disc.traced_circuits}
-    assert ("DB-G-1L", "1 R") in by_tag
-    assert ("EDB-G-01", "1 R") in by_tag
-    assert ("EDB-G-01", "2 R") in by_tag
-    assert ("EDB-G-01", "3 R") in by_tag
+    assert ("DB-GF-01", "1 R") in by_tag
+    assert ("EDB-GF-01", "1 R") in by_tag
+    assert ("EDB-GF-01", "2 R") in by_tag
+    assert ("EDB-GF-01", "3 R") in by_tag
     assert any(c.circuit_no == "3 R" and c.wire_style == "SOLID" for c in disc.traced_circuits)
-    assert by_tag[("DB-G-1L", "1 R")].wire_style == "SOLID"
-    assert by_tag[("EDB-G-01", "1 R")].wire_style == "DASHED"
-    assert abs(by_tag[("DB-G-1L", "1 R")].drawn_length_m - 5.20) <= 0.15
-    assert abs(by_tag[("EDB-G-01", "1 R")].drawn_length_m - 8.60) <= 0.15
-    assert by_tag[("EDB-G-01", "2 R")].has_homerun_arrow is True
+    assert by_tag[("DB-GF-01", "1 R")].wire_style == "SOLID"
+    assert by_tag[("EDB-GF-01", "1 R")].wire_style == "DASHED"
+    assert abs(by_tag[("DB-GF-01", "1 R")].drawn_length_m - 5.20) <= 0.15
+    assert abs(by_tag[("EDB-GF-01", "1 R")].drawn_length_m - 8.60) <= 0.15
+    assert by_tag[("EDB-GF-01", "2 R")].has_homerun_arrow is True
 
 
 def test_compact_text_stream_preserves_cross_chunk_ctm_and_embedded_et_string(tmp_path: Path) -> None:
@@ -1324,7 +1324,7 @@ def test_compact_text_stream_preserves_cross_chunk_ctm_and_embedded_et_string(tm
     # Chunk 2: BT..ET block containing string literal "ET", escaped parens, and nested parens
     s2 = DecodedStreamObject()
     s2.set_data(
-        b"BT /F1 10 Tf 20 20 Td (PANEL ET 01) Tj 0 -15 Td (3B/EDB-G-02) Tj "
+        b"BT /F1 10 Tf 20 20 Td (PANEL ET 01) Tj 0 -15 Td (3B/EDB-GF-02) Tj "
         b"0 -15 Td (A (ET) \\) q) Tj ET\n"
     )
     page[NameObject("/Contents")] = ArrayObject([writer._add_object(s1), writer._add_object(s2)])
@@ -1345,7 +1345,7 @@ def test_compact_text_stream_preserves_cross_chunk_ctm_and_embedded_et_string(tm
         assert abs(fs.y0_mm - cs.y0_mm) < 0.01
     texts = [s.text for s in compact_spans]
     assert "PANEL ET 01" in texts
-    assert "3B/EDB-G-02" in texts
+    assert "3B/EDB-GF-02" in texts
     assert "A (ET) ) q" in texts
 
 
@@ -1382,7 +1382,7 @@ def test_cli_separate_sheet_spec_rtl_localizes_phase2b_boq_rows(
                 "flattened_pdf_electrical": {
                     "enabled": True,
                     "gallery_confirmed": True,
-                    "zone_db_bindings": {"ZONE_1": "DB-G-1L", "ZONE_2": "DB-G-2L"},
+                    "zone_db_bindings": {"ZONE_1": "DB-GF-01", "ZONE_2": "DB-GF-02"},
                     "auto_emit_symbol_counts": True,
                     "auto_emit_traced_circuits": True,
                 },
@@ -1460,7 +1460,7 @@ def test_db_family_key_never_collides_distinct_normal_dbs() -> None:
 
     assert _db_family_key("DB-N-01") != _db_family_key("DB-S-01")
     assert _db_family_key("DB-N-01") == _db_family_key("EDB-N-01")
-    assert _db_family_key("DB-G-1L") == _db_family_key("EDB-G-01")
+    assert _db_family_key("DB-GF-01") == _db_family_key("EDB-GF-01")
     assert _db_family_key("DB-1") == _db_family_key("CBS-01")
 
     texts = [

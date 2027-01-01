@@ -26,8 +26,17 @@ ELECTRICAL_DB_KEYWORDS: tuple[str, ...] = (
     "smdb",
     "mdb",
     "msb",
+    "edb",
+    "ndb",
+    "emdb",
+    "ldb",
+    "cbs",
+    "panelboard",
+    "switchboard",
     "distribution",
     "circuit",
+    "ckt",
+    "cct",
     "breaker",
     "rcbo",
     "isolator",
@@ -40,6 +49,10 @@ ELECTRICAL_DB_KEYWORDS: tuple[str, ...] = (
     "mccb",
     "phase",
     "watt",
+    "kw",
+    "kva",
+    "amp",
+    "amps",
     "load",
     "لوحة",
     "لوحه",
@@ -55,8 +68,19 @@ ELECTRICAL_DB_KEYWORDS: tuple[str, ...] = (
     "مغذي",
 )
 
+_GENERIC_NON_STRICT_DB_KEYWORDS: frozenset[str] = frozenset({"panel", "load", "distribution", "لوحة", "لوحه"})
+_NON_ELECTRICAL_SCHED_TITLE_RE = re.compile(
+    r"(?:\b(?:precast|structural|concrete|rebar|reinforcement|footing|column|beam|slab|foundation|"
+    r"curtain[\s\-]*wall|cladding|glazing|door|window|finish(?:es)?|room|furniture|acoustic|"
+    r"gypsum|drywall|hvac|chiller|duct|plumbing|sanitary|drainage)\b)",
+    re.IGNORECASE,
+)
+
 PANEL_ID_RE = re.compile(
-    r"\b((?:S?MDB|MSB|EMDB|ELDB|EMLP|EDB|NDB|NLDB|CBS|CB[\-_]?DB|LDB|DB|LP|PP|MCC|PNL|PANEL)[\-_]?[A-Z0-9]+(?:[\-_][A-Z0-9]+)*)\b",
+    r"\b("
+    r"(?:EM|E|N|L|P|S|M|CB)[\-_](?:L?DB|LP|PP|PNL)(?:[\-_][A-Z0-9]+)*"
+    r"|(?:S?MDB|MSB|EMDB|ELDB|EMLP|EDB|NDB|NLDB|CBS|CB[\-_]?DB|LDB|DB|LP|PP|MCC|PNL|PANEL)[\-_]?[A-Z0-9]+(?:[\-_][A-Z0-9]+)*"
+    r")\b",
     re.IGNORECASE,
 )
 
@@ -77,6 +101,10 @@ SELF_CONTAINED_EMERGENCY_RE = re.compile(
     r"(?:self[\s\-_]*contained|integral[\s\-_]*battery|internal[\s\-_]*battery|battery[\s\-_]*pack|"
     r"autonomous[\s\-_]*emerg|\b[123]\s*h(?:r|rs|our|ours)?\.?\s*battery|"
     r"بطاري(?:ة|ه)\s*مدمج(?:ة|ه)|بطاري(?:ة|ه)\s*ذاتي(?:ة|ه)|شحن\s*ذاتي)",
+    re.IGNORECASE,
+)
+_EXPLICIT_QTY_PREFIX_RE = re.compile(
+    r"(?<![\d.])(\d+)\s*(?:nos?\.?|pcs?\.?|pts?\.?|fixtures?|fittings?|luminaires?|units?|sets?|كشاف(?:ات)?|وحد(?:ة|ات|ه)|نقط(?:ة|ه)|نقاط)(?![a-zA-Z])",
     re.IGNORECASE,
 )
 _COMPOUND_LUM_TERM_3F_RE = re.compile(
@@ -102,7 +130,7 @@ COMPOUND_MULTI_RUN_RE = re.compile(
 
 # Explicit single-core and multi-core classification markers
 SINGLE_CORE_EXPLICIT_RE = re.compile(
-    r"(?:\b\d+\s*[xX×*]\s*1\s*C\b|\b\d+\s*[xX×*]\s*\(\s*1\s*[xX×*]\s*\d+|\bsingle[\s\-]*core\b|\b1\s*C\b|"
+    r"(?:\b\d+\s*[xX×*]\s*1\s*C\b|\b\d+\s*[xX×*]\s*\(\s*1\s*(?:[xX×*]|C\s*[xX×*\-\s]*)\s*\d+|\bsingle[\s\-]*core\b|\b1\s*C\b|"
     r"\bwires?\b|\bpvc\s+wire|\bthhn\b|\bthwn\b|\bnyaf\b|\bh07v\b|\bin\s+(?:\d+\s*mm\s*)?(?:pvc|emt|u?pvc|gi|hdpe)?\s*conduit\b|"
     r"قلب\s*واحد|1\s*قلب|أحاد[يى]\s*القلب|احاد[يى]\s*القلب|سلك\s*مفرد|أسلاك\s*مفردة|اسلاك\s*مفردة|أسلاك|اسلاك|داخل\s*ماسورة|بماسورة)",
     re.IGNORECASE,
@@ -120,7 +148,7 @@ NX1C_SIZE_RE = re.compile(
     re.IGNORECASE,
 )
 NX_PAREN_1X_SIZE_RE = re.compile(
-    r"(\d+)\s*[xX×*]\s*\(\s*1\s*[xX×*]\s*(\d+(?:\.\d+)?)\s*(?:mm2|mm²|مم2|مم²)?\s*\)",
+    r"(\d+)\s*[xX×*]\s*\(\s*1\s*(?:[xX×*]|C\s*(?:[xX×*\-\s]+)?)\s*(\d+(?:\.\d+)?)\s*(?:mm2|mm²|مم2|مم²|sq\.?\s*mm)?\s*\)",
     re.IGNORECASE,
 )
 NC_X_SIZE_RE = re.compile(
@@ -132,22 +160,27 @@ N_X_SIZE_RE = re.compile(
     re.IGNORECASE,
 )
 REDUCED_NEUTRAL_RE = re.compile(
-    r"(\d+)\s*[xX×*]\s*(\d+(?:\.\d+)?)\s*\+\s*(\d+)\s*[xX×*]\s*(\d+(?:\.\d+)?)\s*(?:mm2|mm²|مم2|مم²)",
+    r"(\d+)\s*(?:[xX×*]|C\s*[xX×*\-\s]*)\s*(\d+(?:\.\d+)?)\s*(?:mm2|mm²|مم2|مم²|sq\.?\s*mm)?\s*\+\s*(\d+)\s*(?:[xX×*]|C\s*[xX×*\-\s]*)\s*(\d+(?:\.\d+)?)\s*(?:mm2|mm²|مم2|مم²|sq\.?\s*mm)",
     re.IGNORECASE,
 )
 
 # CPC / Earth suffix separator (require explicit x/C separator when optional core count is present so "35mm2" never splits into "3x5")
+_CPC_KW_STR = r"(?:(?<![A-Za-z])(?:cpc|ecc|earth|pe|gnd|e)(?![A-Za-z])|أرضي|ارضي|تأريض|تاريض)"
 _CPC_COUNT_SIZE_RE_STR = (
-    r"(?<!\d)(?:(\d+)\s*(?:[xX×*]\s*(?:1\s*C\s*[xX×*\-\s]*)?|C\s*[xX×*\-\s]*))?"
-    r"(\d+(?:\.\d+)?)\s*(?:mm2|mm²|مم2|مم²|sq\.?\s*mm)?"
+    r"(?<!\d)(?:(\d+)\s*(?:[xX×*]\s*(?:\(\s*1\s*(?:[xX×*]|C\s*(?:[xX×*\-\s]+)?)\s*|1\s*C\s*[xX×*\-\s]*)?|C\s*[xX×*\-\s]*))?"
+    r"(\d+(?:\.\d+)?)(?!\s*mm(?!\s*(?:2|²))\b)\s*(?:mm2|mm²|مم2|مم²|sq\.?\s*mm)?\s*\)?"
 )
 CPC_SPLIT_RE = re.compile(
-    r"\+\s*(?:(?:cpc|ecc|earth|pe|gnd|e|أرضي|ارضي|تأريض|تاريض)\s*[:\-]?\s*)?"
+    r"^\+\s*(?:" + _CPC_KW_STR + r"\s*[:\-]?\s*)?"
     + _CPC_COUNT_SIZE_RE_STR
-    + r"\s*(?:cpc|ecc|earth|pe|gnd|e|أرضي|ارضي|تأريض|تاريض)?",
+    + r"\s*(?:" + _CPC_KW_STR + r")?",
     re.IGNORECASE,
 )
-CPC_KEYWORD_RE = re.compile(r"(?:\b(?:cpc|ecc|earth|pe|gnd|e)\b|أرضي|ارضي|تأريض|تاريض)", re.IGNORECASE)
+CPC_BARE_RE = re.compile(
+    r"^\+\s*(?:(\d+)\s*(?:[xX×*]\s*(?:1\s*C\s*)?|C\s*)?)?" + _CPC_KW_STR,
+    re.IGNORECASE,
+)
+CPC_KEYWORD_RE = re.compile(_CPC_KW_STR, re.IGNORECASE)
 
 # Conduit extraction (e.g., "in 20mm PVC conduit", "25mm EMT", "Ø20mm PVC"); never match cable cross-section "25mm2"!
 CONDUIT_RE = re.compile(
@@ -181,7 +214,19 @@ _COL_CONDUCTOR = (
 _COL_CPC = ("cpc", "earth", "ecc", "pe", "ground", "earthing", "أرضي", "ارضي", "تأريض", "تاريض")
 _COL_CONDUIT = ("conduit", "raceway", "tray", "pipe", "duct", "ماسورة", "مواسير", "مجرى", "مجري")
 _COL_BREAKER = ("breaker", "rcbo", "mcb", "mccb", "rating", "amp", "amps", "cb", "قاطع", "أمبير", "امبير")
-_COL_DESC = ("description", "desc", "load", "service", "area", "zone", "البيان", "الوصف", "الحمل", "الخدمة")
+_COL_DESC = (
+    "load description",
+    "description",
+    "desc",
+    "الوصف",
+    "البيان",
+    "الخدمة",
+    "service",
+    "area",
+    "zone",
+    "load",
+    "الحمل",
+)
 _COL_POINTS = (
     "points",
     "pts",
@@ -278,9 +323,11 @@ def parse_compound_luminaire_count(raw_text: str) -> int | None:
     """Deterministically sums luminaire counts from real-world compound DB expressions like '8 x 1 x 40 + 6 x 1 x 25' -> 14.
 
     Supports:
+    - Explicit quantity prefixes: `8 Nos. 2x18W LED` -> 8
     - 3-factor luminaire notation: `<qty> x <lamps_per_fitting> x <wattage>` (e.g., `8 x 1 x 40 + 6 x 1 x 25` -> 14, `10 x 2 x 18W` -> 10)
-    - 2-factor explicit wattage notation: `<qty> x <wattage>W` (e.g., `8 x 40W + 6 x 25W` -> 14)
-    Strictly rejects cable specs (`4 x 1 x 2.5mm2`), fixture dimensions (`600x600x40W`, `1200 x 300 x 36W`),
+    - 2-factor explicit wattage notation: `<qty> x <wattage>W` (e.g., `8 x 40W + 6 x 25W` -> 14, `8x40W` -> 8)
+    Strictly rejects standalone luminaire lamp-tube ratings (`2x18W`, `3x14W LED`, `4x18W`, `2x36W`),
+    cable specs (`4 x 1 x 2.5mm2`), fixture dimensions (`600x600x40W`, `1200 x 300 x 36W`),
     room/physical dimensions (`3 x 4 x 3 m`, `3 x 1 x 400 mm`), and spare labels.
     """
     s = _normalize_spec_text(raw_text)
@@ -293,13 +340,19 @@ def parse_compound_luminaire_count(raw_text: str) -> int | None:
     ):
         return None
 
-    total = 0
-    matched_any = False
+    seg_matches: list[tuple[int, str]] = []
     for part in s.split("+"):
         seg = part.strip()
         if not seg:
             continue
-        # Scan all 3-factor terms first and mask every matched span (including rejected physical dimensions
+        # 1. Explicit quantity prefix ("8 Nos. 2x18W LED", "6 Fixtures 4x18W") takes precedence over lamp-tube rating
+        m_qty = _EXPLICIT_QTY_PREFIX_RE.search(seg)
+        if m_qty:
+            qty = int(m_qty.group(1))
+            if 1 <= qty <= 5000:
+                seg_matches.append((qty, "explicit_qty"))
+                continue
+        # 2. Scan all 3-factor terms first and mask every matched span (including rejected physical dimensions
         # like '600x600x40W' or '1200 x 300 x 36W') so 2-factor matching never consumes their trailing pair.
         masked = list(seg)
         seg_matched_3f = False
@@ -310,21 +363,28 @@ def parse_compound_luminaire_count(raw_text: str) -> int | None:
             for pos_i in range(m3.start(), m3.end()):
                 masked[pos_i] = " "
             if 1 <= qty <= 5000 and 1 <= lamps <= 24 and 1.0 <= watts <= 5000.0:
-                total += qty
-                matched_any = True
+                seg_matches.append((qty, "3f"))
                 seg_matched_3f = True
         if seg_matched_3f:
             continue
+        # 3. 2-factor "<N> x <W>W" match on unmasked remainder
         rem_seg = "".join(masked)
         m2 = _COMPOUND_LUM_TERM_2F_RE.search(rem_seg)
         if m2:
             qty = int(m2.group(1))
             watts = float(m2.group(2))
             if 1 <= qty <= 5000 and 1.0 <= watts <= 5000.0:
-                total += qty
-                matched_any = True
+                seg_matches.append((qty, "2f"))
                 continue
-    return total if matched_any and total > 0 else None
+
+    if not seg_matches:
+        return None
+    # Never interpret a single standalone 1..4 lamp-tube luminaire rating ("2x18W", "3x14W LED", "4x18W", "2x36W")
+    # as a circuit fixture quantity count.
+    if len(seg_matches) == 1 and seg_matches[0][1] == "2f" and seg_matches[0][0] <= 4:
+        return None
+    total = sum(q for q, _k in seg_matches)
+    return total if total > 0 else None
 
 
 def classify_electrical_system(
@@ -425,18 +485,40 @@ def _parse_points_count(raw_val: str) -> int | None:
 
 
 def is_electrical_db_schedule(title: str, headers: Sequence[str]) -> bool:
-    """Deterministically identifies electrical panel/DB/feeder schedules from title and column headers."""
-    blob = f"{title} {' '.join(headers)}".lower()
+    """Deterministically identifies electrical panel/DB/feeder schedules from title and column headers.
+
+    Requires at least one strictly electrical keyword (never classifying generic structural/architectural
+    tables such as 'PRECAST PANEL LOAD SCHEDULE' with 'LOAD (kN)' as ELECTRICAL_DB).
+    """
+    title_l = str(title or "").lower()
+    hdr_blob = " ".join(str(h or "") for h in headers).lower()
+    blob = f"{title_l} {hdr_blob}"
+
     hits = 0
+    strict_hits = 0
     for kw in ELECTRICAL_DB_KEYWORDS:
+        matched = False
         if kw.isascii():
             if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", blob):
-                hits += 1
+                matched = True
         elif kw in blob:
+            matched = True
+        if matched:
             hits += 1
-    if hits >= 2:
+            if kw not in _GENERIC_NON_STRICT_DB_KEYWORDS:
+                strict_hits += 1
+
+    # Also recognize an explicit electrical panel ID in the schedule title (e.g., "DB-GF-01", "NDB-L1", "EM-DB")
+    has_panel_id = bool(PANEL_ID_RE.search(normalize_arabic_indic_digits(str(title or ""))))
+    if has_panel_id and not _NON_ELECTRICAL_SCHED_TITLE_RE.search(title_l):
+        strict_hits += 1
+
+    # Reject non-electrical structural/architectural schedule titles unless strong electrical columns exist
+    if _NON_ELECTRICAL_SCHED_TITLE_RE.search(title_l) and strict_hits < 2:
+        return False
+
+    if strict_hits >= 1 and hits >= 2:
         return True
-    hdr_blob = " ".join(headers).lower()
     has_ckt = any(k in hdr_blob for k in ("circuit", "ckt", "cct", "feeder", "دائرة", "دوائر", "مغذي"))
     has_cond = any(k in hdr_blob for k in ("cable", "wire", "conductor", "كابل", "سلك", "أسلاك"))
     return has_ckt and has_cond
@@ -451,7 +533,7 @@ def _normalize_spec_text(raw: str) -> str:
 
 
 def _extract_cpc_part(spec: str, cpc_hint: str = "") -> tuple[str, str, int, float | None]:
-    """Splits an explicit trailing CPC/Earth specification from the main conductor string."""
+    """Splits an explicit trailing CPC/Earth specification (including bare '+ E' / '+ CPC') from the main conductor string."""
     cpc_spec = ""
     cpc_count = 0
     cpc_size: float | None = None
@@ -466,21 +548,33 @@ def _extract_cpc_part(spec: str, cpc_hint: str = "") -> tuple[str, str, int, flo
             cpc_size = float(m_h.group(2))
             sz_str = f"{cpc_size:g}"
             cpc_spec = f"{cpc_count}x{sz_str}mm2"
+        elif CPC_KEYWORD_RE.search(norm_hint):
+            cpc_count = 1
+            cpc_size = None
+            cpc_spec = "1xE"
 
-    # Next check trailing inline '+ 1x2.5mm2 CPC' / '+ 35mm2 CPC' / '+ 1C x 35mm2 ECC' / '+ 1x16mm2 E'
+    # Next check trailing inline '+ 1x2.5mm2 CPC' / '+ 35mm2 CPC' / '+ 1x(1x4mm2) E' / '+1x4mm2E' / bare '+ E'
     # Split from the right so reduced-neutral cables ("3x70 + 1x35 mm2 XLPE/SWA/PVC + 1x35mm2 CPC") keep their neutral intact!
     # Require explicit CPC/earth keyword on the trailing term so untagged "+ 1x1C 35mm2" is never silently misclassified as CPC.
     if "+" in spec:
         left, right = spec.rsplit("+", 1)
         left, right = left.strip(), right.strip()
         if CPC_KEYWORD_RE.search(right):
-            m_c = CPC_SPLIT_RE.search("+" + right)
+            m_c = CPC_SPLIT_RE.match("+" + right)
             if m_c:
                 cpc_count = int(m_c.group(1) or 1)
                 cpc_size = float(m_c.group(2))
                 cpc_spec = f"{cpc_count}x{cpc_size:g}mm2"
                 tail_after = right[m_c.end() - 1 :].strip(" ,;()")
                 main_part = left + (f" {tail_after}" if tail_after else "")
+            else:
+                m_b = CPC_BARE_RE.match("+" + right)
+                if m_b:
+                    cpc_count = int(m_b.group(1) or 1)
+                    cpc_size = None
+                    cpc_spec = f"{cpc_count}xE"
+                    tail_after = right[m_b.end() - 1 :].strip(" ,;()")
+                    main_part = left + (f" {tail_after}" if tail_after else "")
 
     return main_part.strip(), cpc_spec, cpc_count, cpc_size
 
@@ -625,6 +719,9 @@ def parse_conductor_spec(
         core_count = int(m_p1.group(1))
         core_size_mm2 = float(m_p1.group(2))
         has_single = True
+    elif m_rn and has_multi:
+        core_count = int(m_rn.group(1)) + int(m_rn.group(3))
+        core_size_mm2 = float(m_rn.group(2))
     elif m_nc:
         n_c = int(m_nc.group(1))
         core_size_mm2 = float(m_nc.group(2))
@@ -634,12 +731,19 @@ def parse_conductor_spec(
         else:
             core_count = n_c
             has_multi = True
-    elif m_rn and has_multi:
-        core_count = int(m_rn.group(1)) + int(m_rn.group(3))
-        core_size_mm2 = float(m_rn.group(2))
     elif m_nx:
         core_count = int(m_nx.group(1))
         core_size_mm2 = float(m_nx.group(2))
+    elif cpc_size is not None and re.search(r"(?:mm2|mm²|مم2|مم²|sq\.?\s*mm)", norm, re.IGNORECASE):
+        # Shared trailing mm2 unit with CPC term (e.g., "2x2.5 + 1x2.5mm2 CPC in 20mm PVC conduit")
+        m_nx_shared = re.search(
+            r"(?<!\d)(\d+)\s*[xX×*]\s*(\d+(?:\.\d+)?)(?!\s*(?:mm(?!\s*(?:2|²))|cm|m|w|a|v)\b)",
+            main_part,
+            re.IGNORECASE,
+        )
+        if m_nx_shared:
+            core_count = int(m_nx_shared.group(1))
+            core_size_mm2 = float(m_nx_shared.group(2))
 
     if core_count is None or core_size_mm2 is None or core_count <= 0 or core_size_mm2 <= 0:
         # Header-inherited bare size cell (e.g., cell '2.5mm2' under unambiguous 'WIRE SIZE (mm2) CU/PVC' header)
@@ -657,6 +761,12 @@ def parse_conductor_spec(
                     if inferred_cores is None:
                         inferred_cores = _infer_cores_from_pole_text(brk_hdr_norm)
                     if inferred_cores is not None:
+                        if cpc_count > 0 and cpc_size is None:
+                            if bare_sz <= 16.0:
+                                cpc_size = bare_sz
+                                cpc_spec = f"{cpc_count}x{bare_sz:g}mm2 (E)"
+                            else:
+                                cpc_spec = f"{cpc_count}xE"
                         return {
                             "conductor_spec_raw": f"{raw_clean} ({hdr_norm})" if hdr_norm else raw_clean,
                             "conductor_basis": "single_core_wire",
@@ -698,6 +808,14 @@ def parse_conductor_spec(
             f"Compound or reduced-neutral single-core spec '{raw_clean}' requires explicit confirmation per conductor size.",
             conduit_val,
         )
+    # Bare '+ E' / '+ CPC' without explicit size: follow IEC 60364-5-54 same-size rule up to 16mm2,
+    # and keep size unset for >16mm2 while preserving cpc_core_count = 1.
+    if cpc_count > 0 and cpc_size is None:
+        if core_size_mm2 <= 16.0:
+            cpc_size = core_size_mm2
+            cpc_spec = f"{cpc_count}x{core_size_mm2:g}mm2 (E)"
+        else:
+            cpc_spec = f"{cpc_count}xE"
     return {
         "conductor_spec_raw": raw_clean,
         "conductor_basis": basis,
@@ -713,17 +831,19 @@ def parse_conductor_spec(
 
 
 def _match_column_key(headers: Sequence[str], keywords: tuple[str, ...], *, exclude: set[str] | None = None) -> str | None:
+    """Matches column headers using keyword-priority outer loop so exact columns beat earlier generic columns."""
     excl = exclude or set()
-    for h in headers:
-        if h in excl:
-            continue
-        hl = normalize_arabic_indic_digits(h).lower().strip()
-        for kw in keywords:
-            if kw.isascii():
-                if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", hl):
+    norm_headers = [(h, normalize_arabic_indic_digits(h).lower().strip()) for h in headers if h not in excl]
+    for kw in keywords:
+        if kw.isascii():
+            pat = re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])")
+            for h, hl in norm_headers:
+                if pat.search(hl):
                     return h
-            elif kw in hl:
-                return h
+        else:
+            for h, hl in norm_headers:
+                if kw in hl:
+                    return h
     return None
 
 
@@ -760,18 +880,19 @@ def extract_electrical_db_circuits(schedule: ExtractedSchedule) -> tuple[list[di
     col_conduit = _match_column_key(headers, _COL_CONDUIT, exclude=used_cols)
     if col_conduit:
         used_cols.add(col_conduit)
-    col_cond = _match_column_key(headers, _COL_CONDUCTOR, exclude=used_cols)
-    if col_cond:
-        used_cols.add(col_cond)
+    # Match col_breaker BEFORE col_cond so headers like 'BREAKER SIZE (A)' never hijack the conductor column!
     col_breaker = _match_column_key(headers, _COL_BREAKER, exclude=used_cols)
     if col_breaker:
         used_cols.add(col_breaker)
+    col_cond = _match_column_key(headers, _COL_CONDUCTOR, exclude=used_cols)
+    if col_cond:
+        used_cols.add(col_cond)
     col_desc = _match_column_key(headers, _COL_DESC, exclude=used_cols)
     if col_desc:
         used_cols.add(col_desc)
     col_points = _match_column_key(headers, _COL_POINTS, exclude=used_cols)
 
-    # Extract fallback panel_id from table title (e.g., "DISTRIBUTION BOARD SCHEDULE - DB-GF-01" or "DB-G-1L")
+    # Extract fallback panel_id from table title (e.g., "DISTRIBUTION BOARD SCHEDULE - DB-GF-01" or "DB-L1")
     m_title_panel = PANEL_ID_RE.search(normalize_arabic_indic_digits(schedule.title))
     default_panel_id = m_title_panel.group(1).upper() if m_title_panel else (schedule.title.strip()[:32] or schedule.schedule_id)
 
@@ -799,11 +920,15 @@ def extract_electrical_db_circuits(schedule: ExtractedSchedule) -> tuple[list[di
         ckt_no = str(row.get(col_ckt, "") or "").strip() if col_ckt else ""
         if col_phase and raw_phase:
             if ckt_no:
-                last_cir_num = ckt_no
+                base_cir = re.sub(r"[\s\-]*(?:R|Y|B|L1|L2|L3)$", "", ckt_no, flags=re.IGNORECASE).strip()
+                last_cir_num = base_cir or ckt_no
             elif last_cir_num and raw_phase.upper() in ("R", "Y", "B", "L1", "L2", "L3"):
                 ckt_no = last_cir_num
-            if ckt_no and not re.search(rf"(?:\s|-){re.escape(raw_phase)}$", ckt_no, re.IGNORECASE):
-                ckt_no = f"{ckt_no} {raw_phase}".strip()
+            if ckt_no:
+                if re.search(rf"(?:\d|\s|-){re.escape(raw_phase)}$", ckt_no, re.IGNORECASE):
+                    ckt_no = re.sub(rf"(\d)({re.escape(raw_phase)})$", r"\1 \2", ckt_no, flags=re.IGNORECASE)
+                else:
+                    ckt_no = f"{ckt_no} {raw_phase}".strip()
         if not ckt_no:
             # Fallback to first non-empty identifier column if circuit header was unnamed (Col_1)
             for h in headers[:3]:
@@ -1052,10 +1177,16 @@ def attach_reference_inspections(
                 legend_schedules=ref_insp.intelligence.schedules,
                 legend_texts=ref_texts,
                 ref_view_titles=[v.title for v in ref_insp.views if getattr(v, "title", None)],
+                ref_view_types=[str(getattr(v, "view_type", "") or "") for v in ref_insp.views],
             )
             if ref_tpls:
                 merged_tpls = dict(epd.get("legend_templates") or {})
-                merged_tpls.update(ref_tpls)
+                for tk, tv in ref_tpls.items():
+                    # Never overwrite an existing verified table-derived template with a plain-text match
+                    if tk not in merged_tpls or (
+                        merged_tpls[tk].get("source") != "table" and tv.get("source") == "table"
+                    ):
+                        merged_tpls[tk] = tv
                 epd["legend_templates"] = merged_tpls
                 matched_clusters = 0
                 for cl in epd.get("symbol_clusters") or []:
@@ -1089,29 +1220,72 @@ def attach_reference_inspections(
     return primary
 
 
-def _norm_ckt_token(val: str) -> str:
+def _norm_panel_token(val: str) -> str:
     return re.sub(r"[\s]+", "", _normalize_spec_text(val)).upper()
 
 
+def canonicalize_circuit_id(val: str) -> str:
+    """Canonicalizes electrical circuit IDs so zero-padded & hyphenated variants reconcile deterministically.
+
+    Examples:
+        '01 R' == '1 R' == '1R'   -> '1R'
+        'C-01' == 'C01' == 'C1' == 'CKT-01' -> 'C1'
+        'L-01' == 'L1'            -> 'L1'
+    """
+    s = re.sub(r"\s+", "", _normalize_spec_text(val)).upper()
+    if not s:
+        return ""
+    m_ph = re.fullmatch(r"0*(\d+)([RYB])", s)
+    if m_ph:
+        return f"{int(m_ph.group(1))}{m_ph.group(2)}"
+    m_ckt = re.fullmatch(r"(?:CKT|CIR|CCT)[-_]?0*(\d+)([RYB]?)", s)
+    if m_ckt:
+        return f"C{int(m_ckt.group(1))}{m_ckt.group(2)}"
+    m_alnum = re.fullmatch(r"([A-Z]{1,3})[-_]?0*(\d+)([RYB]?)", s)
+    if m_alnum:
+        return f"{m_alnum.group(1)}{int(m_alnum.group(2))}{m_alnum.group(3)}"
+    m_num = re.fullmatch(r"0*(\d+)", s)
+    if m_num:
+        return str(int(m_num.group(1)))
+    return s
+
+
+def _norm_ckt_token(val: str) -> str:
+    return canonicalize_circuit_id(val)
+
+
+_NON_ELEC_DISC_PREFIX_RE = re.compile(
+    r"^(?:a|s|m|p|c|g|i|h|arch|str|struct|mech|hvac|plumb|civ|land|site)[_\-\s]",
+    re.IGNORECASE,
+)
 _NON_SYMBOL_LAYER_RE = re.compile(
     r"(?:^|[_\-\s])(?:wire|wiring|cable|cbl|conduit|cond|tray|ladder|trunking|busduct|"
     r"text|txt|anno|annot|dim|dims|grid|border|title|hatch|note|notes|legend|label|tag|"
+    r"pipe|piping|duct|plumb|hvac|stair|stairs|detail|section|elev|wall|slab|col|column|beam|footing|door|window|furn|"
     r"مواسير|ماسورة|كابل|كابلات|أسلاك|اسلاك|نص|أبعاد)(?:$|[_\-\s0-9])",
+    re.IGNORECASE,
+)
+_NON_ELEC_COMPOUND_RE = re.compile(
+    r"(?:light[_\-\s]*(?:well|shaft|court)|sky[_\-\s]*light|day[_\-\s]*light|"
+    r"exit[_\-\s]*(?:stair|stairs|door|doors|ramp|corridor|route|path|gate|lobby))",
     re.IGNORECASE,
 )
 
 
 def _is_electrical_symbol_layer_name(lname: str) -> bool:
-    low = (lname or "").lower()
-    if _NON_SYMBOL_LAYER_RE.search(low):
+    low = (lname or "").lower().strip()
+    if not low:
+        return False
+    if _NON_ELEC_DISC_PREFIX_RE.search(low) or _NON_SYMBOL_LAYER_RE.search(low) or _NON_ELEC_COMPOUND_RE.search(low):
         return False
     return bool(
         re.search(
             r"(?:^|[_\-\s])(ltg|light|lum|fix|fixture|lamp|sw|switch|sock|socket|outl|outlet|recept|"
-            r"dev|device|sensor|det|detector|alarm|exit|cbs|emerg|em|orphan|unassigned|"
+            r"dev|device|sensor|detector|alarm|exit[_\-\s]*sign|cbs|emerg|em|orphan|unassigned|"
             r"انارة|إنارة|كشاف|مفتاح|بريزة|مخرج|حساس)(?:$|[_\-\s0-9])",
             low,
         )
+        or re.search(r"^(?:e|el|elec|fa)[_\-\s].*(?:^|[_\-\s])(?:det|exit)(?:$|[_\-\s0-9])", low)
     )
 
 
@@ -1291,8 +1465,8 @@ def reconcile_plan_vs_db_schedules(
         for ckt in sc.get("electrical_circuits") or []:
             if not isinstance(ckt, dict):
                 continue
-            pid = _norm_ckt_token(str(ckt.get("panel_id") or ""))
-            cno = _norm_ckt_token(str(ckt.get("circuit_no") or ""))
+            pid = _norm_panel_token(str(ckt.get("panel_id") or ""))
+            cno = canonicalize_circuit_id(str(ckt.get("circuit_no") or ""))
             if not cno:
                 continue
             if pid:
@@ -1352,7 +1526,7 @@ def reconcile_plan_vs_db_schedules(
     for te in plan_texts:
         raw_t = _normalize_spec_text(str(te.text))
         tx, ty = float(te.x), float(te.y)
-        norm_t = _norm_ckt_token(raw_t)
+        norm_t = _norm_panel_token(raw_t)
 
         # Panel anchor detection (e.g. "NDB-GF", "PANEL EDB-GF", "DB: CBS-01")
         for pid in known_panels:
@@ -1367,7 +1541,7 @@ def reconcile_plan_vs_db_schedules(
         matched_panel_tag = False
         for pid, pat in panel_callout_res:
             for m_pc in pat.finditer(raw_t):
-                c_tok = _norm_ckt_token(m_pc.group(1))
+                c_tok = canonicalize_circuit_id(m_pc.group(1))
                 if c_tok and (pid, c_tok) not in seen_text_ckts:
                     seen_text_ckts.add((pid, c_tok))
                     plan_text_circuits.append(
@@ -1376,7 +1550,7 @@ def reconcile_plan_vs_db_schedules(
                     matched_panel_tag = True
         if not matched_panel_tag:
             for m_ck in _EXPLICIT_CKT_TAG_RE.finditer(raw_t):
-                c_tok = _norm_ckt_token(m_ck.group(1))
+                c_tok = canonicalize_circuit_id(m_ck.group(1))
                 if c_tok and ("", c_tok) not in seen_text_ckts:
                     seen_text_ckts.add(("", c_tok))
                     plan_text_circuits.append(
@@ -1485,8 +1659,8 @@ def reconcile_plan_vs_db_schedules(
     for _lname, cfg in sorted(dispositions.items()):
         if not isinstance(cfg, dict) or str(cfg.get("status", "")).upper() != "MAPPED":
             continue
-        pid = _norm_ckt_token(str(cfg.get("panel_id") or ""))
-        cno = _norm_ckt_token(str(cfg.get("circuit_no") or ""))
+        pid = _norm_panel_token(str(cfg.get("panel_id") or ""))
+        cno = canonicalize_circuit_id(str(cfg.get("circuit_no") or ""))
         for ldrop in cfg.get("linked_drop_layers") or []:
             ld_str = str(ldrop)
             linked_symbol_layers.add(ld_str)
@@ -1513,8 +1687,8 @@ def reconcile_plan_vs_db_schedules(
         mode = str(cfg.get("measurement_mode", "")).strip()
         if status != "MAPPED":
             continue
-        pid = _norm_ckt_token(str(cfg.get("panel_id") or ""))
-        cno = _norm_ckt_token(str(cfg.get("circuit_no") or ""))
+        pid = _norm_panel_token(str(cfg.get("panel_id") or ""))
+        cno = canonicalize_circuit_id(str(cfg.get("circuit_no") or ""))
         if mode in ("entity_count", "block_count") and cno:
             linked_symbol_layers.add(lname)
             if pid or (lname, cno) not in panel_linked_fixture_ckts:
@@ -1533,6 +1707,19 @@ def reconcile_plan_vs_db_schedules(
             circuit_wire_layers.append((lname, cfg, l_lines))
 
     def _discrete_symbol_geoms(lname: str, cfg: dict[str, Any] | None = None) -> list[Any]:
+        sym_cid = str((cfg or {}).get("symbol_cluster_id") or "").strip()
+        if sym_cid and phase2b_active:
+            cl_geoms: list[Any] = []
+            for sym in getattr(phase2b_discovery, "symbol_instances", []) or []:
+                if getattr(sym, "cluster_id", "") == sym_cid:
+                    bb = getattr(sym, "bbox_mm", None)
+                    if bb and len(bb) == 4 and bb[2] > bb[0] and bb[3] > bb[1]:
+                        cl_geoms.append(box(float(bb[0]), float(bb[1]), float(bb[2]), float(bb[3])))
+                    else:
+                        c_pt = getattr(sym, "centroid_mm", None)
+                        if c_pt and len(c_pt) >= 2:
+                            cl_geoms.append(Point(float(c_pt[0]), float(c_pt[1])))
+            return cl_geoms
         brefs = brefs_by_layer.get(lname, [])
         if brefs:
             bfilt = (cfg or {}).get("block_filter")
@@ -1590,12 +1777,13 @@ def reconcile_plan_vs_db_schedules(
     reported_unmatched: set[tuple[str, str]] = set()
     reported_unlinked_db: set[tuple[str, str, str]] = set()
     for lname, cfg, l_lines in circuit_wire_layers:
-        pid = _norm_ckt_token(str(cfg.get("panel_id") or ""))
-        cno = _norm_ckt_token(str(cfg.get("circuit_no") or ""))
+        pid = _norm_panel_token(str(cfg.get("panel_id") or ""))
+        cno = canonicalize_circuit_id(str(cfg.get("circuit_no") or ""))
         sched_ref = str(cfg.get("schedule_ref") or "").strip()
         pos = _geom_centroid_raw(l_lines[0]) if l_lines else None
         b_all = [g.bounds for g in l_lines]
         bbox_r = [min(b[0] for b in b_all), min(b[1] for b in b_all), max(b[2] for b in b_all), max(b[3] for b in b_all)] if b_all else None
+        has_wire_geom = any(float(getattr(g, "length", 0.0) or 0.0) > 1e-6 for g in l_lines)
 
         if not cno:
             if not pid and not sched_ref:
@@ -1617,7 +1805,9 @@ def reconcile_plan_vs_db_schedules(
 
         db_match = _lookup_db_circuit(pid, cno)
         if db_match is not None:
-            matched_db_keys.add((db_match["norm_panel"], db_match["norm_circuit"]))
+            # Guard Check #3: a mapped electrical_circuit_wire layer with 0 drawn wire geometry MUST NOT satisfy Check #3!
+            if has_wire_geom:
+                matched_db_keys.add((db_match["norm_panel"], db_match["norm_circuit"]))
             if not db_match.get("norm_panel") and not pid:
                 ul_key = ("", cno, lname)
                 if ul_key not in reported_unlinked_db:
@@ -1724,6 +1914,23 @@ def reconcile_plan_vs_db_schedules(
         p2b_traced = list(getattr(phase2b_discovery, "traced_circuits", []))
         sheet_has_dashed_emerg = any(tc.wire_style == "DASHED" for tc in p2b_traced)
 
+        # Prevent false PASS (6/6) on Checks #2, #3, #5 when Phase 2B traces circuits with 0 DB schedules supplied!
+        if p2b_traced and not db_circuits_active and not has_unextracted_db:
+            unex_pos = [
+                plan_minx + (plan_maxx - plan_minx) * 0.12,
+                plan_maxy - (plan_maxy - plan_miny) * 0.10,
+            ]
+            _add_flag(
+                code="DB_SCHEDULE_UNEXTRACTED",
+                severity="HIGH",
+                schedule_id="NO_DB_SCHEDULE_ATTACHED",
+                position_raw=unex_pos,
+                message=(
+                    f"No parsed DB load schedule is attached (--ref DB schedule missing) while {len(p2b_traced)} "
+                    "traced electrical plan circuit(s) were discovered. Checks #2, #3, and #5 require DB schedule verification instead of PASS."
+                ),
+            )
+
         for tc in p2b_traced:
             w_geoms = [p2b_edge_by_id[eid].to_linestring() for eid in tc.edge_ids if eid in p2b_edge_by_id]
             f_geoms = [
@@ -1757,7 +1964,7 @@ def reconcile_plan_vs_db_schedules(
                     or f"AMBIGUOUS_CIRCUIT_ASSIGNMENT on traced circuit '{tc.circuit_id}' ({tc.raw_tag}); quarantined at 0.00 m guessed.",
                 )
             elif tc.binding_status in ("UNLINKED", "ZONE_PROPOSED_UNCONFIRMED") or not tc.circuit_no:
-                ul_key = (_norm_ckt_token(tc.panel_id), _norm_ckt_token(tc.circuit_no), tc.circuit_id)
+                ul_key = (_norm_panel_token(tc.panel_id), canonicalize_circuit_id(tc.circuit_no), tc.circuit_id)
                 if ul_key not in reported_unlinked_db:
                     reported_unlinked_db.add(ul_key)
                     reason_u = (
@@ -1777,8 +1984,8 @@ def reconcile_plan_vs_db_schedules(
                         message=f"Traced circuit '{tc.circuit_id}' ({tc.raw_tag or 'untagged'}) is unlinked to a parent DB ({reason_u}).",
                     )
             else:
-                pid_n = _norm_ckt_token(tc.panel_id)
-                cno_n = _norm_ckt_token(tc.circuit_no)
+                pid_n = _norm_panel_token(tc.panel_id)
+                cno_n = canonicalize_circuit_id(tc.circuit_no)
                 db_m = _lookup_db_circuit(pid_n, cno_n)
                 if db_m is not None:
                     dkey_m = (db_m["norm_panel"], db_m["norm_circuit"])
@@ -1816,16 +2023,17 @@ def reconcile_plan_vs_db_schedules(
                                     f"SYSTEM_TYPE_MIXING: fixture '{sym_f.label}' ({sym_f.electrical_system_hint}) connected to '{db_sys_m}' circuit '{db_m.get('panel_id')}/{db_m.get('circuit_no')}'.",
                                 )
                             )
-                    if db_sys_m == "Normal" and tc.wire_style == "DASHED" and not (tc.fixture_ids and all_sc_on_norm):
+                    if db_sys_m == "Normal" and tc.wire_style in ("DASHED", "MIXED") and not (tc.fixture_ids and all_sc_on_norm):
+                        style_tag = "Emergency (DASHED) on Normal" if tc.wire_style == "DASHED" else "Emergency (MIXED) on Normal"
                         p2b_mixing_flags.append(
                             (
                                 db_m["norm_panel"],
                                 db_m["norm_circuit"],
-                                "Emergency (DASHED) on Normal",
+                                style_tag,
                                 tc.circuit_id,
                                 pos_tc,
                                 w_geoms[:20],
-                                f"SYSTEM_TYPE_MIXING: dashed emergency wire style traced on Normal DB circuit '{db_m.get('panel_id')}/{db_m.get('circuit_no')}'.",
+                                f"SYSTEM_TYPE_MIXING: {tc.wire_style.lower()} emergency wire style traced on Normal DB circuit '{db_m.get('panel_id')}/{db_m.get('circuit_no')}'.",
                             )
                         )
                     elif db_sys_m == "Emergency" and tc.wire_style == "SOLID" and sheet_has_dashed_emerg:
@@ -1854,6 +2062,24 @@ def reconcile_plan_vs_db_schedules(
                             position_raw=pos_tc,
                             geoms=(w_geoms[:25] + f_geoms[:15]),
                             message=f"Traced plan circuit '{tc.panel_id}/{tc.circuit_no}' ({tc.circuit_id}) does not match any active circuit in the DB load schedule.",
+                        )
+                else:
+                    ul_key = (pid_n, cno_n, tc.circuit_id)
+                    if ul_key not in reported_unlinked_db:
+                        reported_unlinked_db.add(ul_key)
+                        _add_flag(
+                            code="UNLINKED_CIRCUIT_TO_DB",
+                            severity="HIGH",
+                            panel_id=tc.panel_id,
+                            circuit_no=tc.circuit_no or tc.raw_tag,
+                            electrical_system=tc.electrical_system_hint,
+                            layer_or_class=tc.circuit_id,
+                            position_raw=pos_tc,
+                            geoms=(w_geoms[:25] + f_geoms[:15]),
+                            message=(
+                                f"Traced plan circuit '{tc.panel_id}/{tc.circuit_no}' ({tc.circuit_id}) cannot be verified "
+                                "against a parent DB load schedule because no DB schedule was attached."
+                            ),
                         )
 
             # Check #4: Terminal schematic homerun arrows (LOCKED: HOMERUN_NOT_DRAWN, 0.00 m added, NO ESTIMATED_ROUTE!)
@@ -2115,8 +2341,8 @@ def reconcile_plan_vs_db_schedules(
     for lname, cfg, l_lines in circuit_wire_layers:
         if not l_lines:
             continue
-        pid = _norm_ckt_token(str(cfg.get("panel_id") or ""))
-        cno = _norm_ckt_token(str(cfg.get("circuit_no") or ""))
+        pid = _norm_panel_token(str(cfg.get("panel_id") or ""))
+        cno = canonicalize_circuit_id(str(cfg.get("circuit_no") or ""))
         db_match = _lookup_db_circuit(pid, cno) if cno else None
         eff_panel = pid or (db_match["norm_panel"] if db_match else "")
         eff_sys = str(cfg.get("electrical_system") or (db_match.get("electrical_system") if db_match else "") or "")
@@ -2295,8 +2521,8 @@ def reconcile_plan_vs_db_schedules(
         return str(cls_s.get("system") or "Uncategorized"), str(cls_s.get("source") or "NONE"), is_sc
 
     for lname, cfg, l_lines in circuit_wire_layers:
-        pid = _norm_ckt_token(str(cfg.get("panel_id") or ""))
-        cno = _norm_ckt_token(str(cfg.get("circuit_no") or ""))
+        pid = _norm_panel_token(str(cfg.get("panel_id") or ""))
+        cno = canonicalize_circuit_id(str(cfg.get("circuit_no") or ""))
         db_match = _lookup_db_circuit(pid, cno) if cno else None
         eff_panel = pid or (db_match["norm_panel"] if db_match else "")
         wire_sys, wire_src, _ = _resolve_cfg_sys_info(lname, cfg)
@@ -2463,8 +2689,8 @@ def reconcile_plan_vs_db_schedules(
             continue
         if str(fl_cfg.get("measurement_mode", "")).strip() not in ("entity_count", "block_count", "electrical_device_drop"):
             continue
-        pid = _norm_ckt_token(str(fl_cfg.get("panel_id") or ""))
-        cno = _norm_ckt_token(str(fl_cfg.get("circuit_no") or ""))
+        pid = _norm_panel_token(str(fl_cfg.get("panel_id") or ""))
+        cno = canonicalize_circuit_id(str(fl_cfg.get("circuit_no") or ""))
         if not cno:
             continue
         db_match = _lookup_db_circuit(pid, cno)
