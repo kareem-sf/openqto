@@ -9,7 +9,7 @@
 
 <p align="center">
   <a href="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/kareem-sf/openqto/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.11" src="assets/brand/svg/badge_release.svg"></a>
+  <a href="https://github.com/kareem-sf/openqto/releases/latest"><img alt="Release v0.0.12" src="assets/brand/svg/badge_release.svg"></a>
   <a href="LICENSE"><img alt="License" src="assets/brand/svg/badge_license.svg"></a>
 </p>
 

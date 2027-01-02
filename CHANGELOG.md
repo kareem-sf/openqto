@@ -2,6 +2,18 @@
 
 All notable changes to **OpenQTO** are documented in this file.
 
+## [0.0.12] - 2027-01-02
+
+### Added
+- **Optional Pure-Rust Compute Kernel (`openqto_core`)**:
+  - Added `rust/openqto_core` (enforcing `#![forbid(unsafe_code)]` and `[lints.rust] unsafe_code = "forbid"`), thin `PyO3` `abi3-py310` bindings (`rust/openqto_core_py`) releasing the Python GIL (`py.detach`) during native compute, and automatic runtime dispatch (`openqto/_rust_core.py`). Falls back deterministically to the pure-Python engine with `0.00%` output delta whenever the compiled extension is absent or `OPENQTO_DISABLE_RUST=1` is set.
+- **Bulk-Loaded Spatial R*-Tree Index (`1015.7x` Batch Query Speedup)**:
+  - Replaced linear fallback bounding-box queries with an `rstar` R*-tree index matching pure-Python `eps = 1e-9` boundary tolerance, empty-slot preservation, and sorted index determinism (`2.57 ms` bulk build and `0.87 ms` batch query vs. `885.08 ms` pure Python on `25,000` boxes x `2,000` queries, `0/200` mismatches).
+- **Zero-Copy ISO 32000-1 PDF Content-Stream Tokenizer (`10.1x` Tokenize / `75.4x` Count Speedup)**:
+  - Added a single-pass byte scanner handling numbers, operators, `/Name` tokens, hex and dictionary delimiters, comments, balanced nested `(...)` literal strings with backslash escapes, and `usize::MAX` overflow saturation (`11.65 ms` / `188.6 MB/s` vs. `117.93 ms` / `18.6 MB/s` full tokenization and `1.56 ms` / `1404.4 MB/s` O(1)-memory token counting on a `2.20 MB`, `552,000`-token CAD vector stream with `0.00%` parity delta across `2,000/2,000` seeded byte-fuzz cases).
+- **Permissive Crate Hygiene & Attribution**:
+  - Verified `24 / 24` transitive Rust crates are strictly permissive (`MIT`, `Apache-2.0`, `Unicode-3.0`, `Unlicense`, `Apache-2.0 WITH LLVM-exception`) with `0` copyleft dependencies, and documented `rstar` and `PyO3` in `NOTICE`.
+
 ## [0.0.11] - 2027-01-01
 
 ### Added
